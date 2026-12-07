@@ -1,0 +1,28 @@
+node_modules/
+dist/
+coverage/
+*.log
+
+# Environment files (never commit real secrets; keep .env.example)
+.env
+.env.*
+!.env.example
+.env.local
+.env.*.local
+
+# Local runtime SQLite databases (strictly excluded from repository; historical data/*.{json,csv} remain tracked)
+data/mvp/
+data/mvp/*.sqlite
+data/mvp/*.sqlite-wal
+data/mvp/*.sqlite-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Vercel local CLI metadata
+.vercel/
+
+# OS / Editor temporary artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini

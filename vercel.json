@@ -1,0 +1,83 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "outputDirectory": "public",
+  "functions": {
+    "api/[...route].ts": {
+      "maxDuration": 30,
+      "includeFiles": "data/spike02d_*.json"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/execute/:path*",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/execute",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/build/:path*",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/build",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/submit/:path*",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/submit",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/sign/:path*",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/sign",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/wallet/:path*",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/wallet",
+      "destination": "/api/[...route]"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "no-referrer"
+        },
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        }
+      ]
+    }
+  ]
+}

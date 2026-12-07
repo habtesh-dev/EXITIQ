@@ -1,0 +1,30 @@
+{
+  "name": "exitiq-mvp-v0-1",
+  "version": "0.1.0",
+  "private": true,
+  "description": "EXITIQ MVP v0.1: Independent Solana Exit-Sensitivity Intelligence (offline simulated mode + read-only Historical Technical Spike 02D archive).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "experiment:quotes": "tsx src/experiments/quote-validation.ts",
+    "experiment:spike02a": "tsx src/experiments/spike02a-sensitivity.ts",
+    "experiment:spike02b": "tsx src/experiments/spike02b-sensitivity.ts",
+    "experiment:spike02d": "tsx src/experiments/spike02d-live-runner.ts",
+    "mvp:start": "tsx src/mvp/start-server.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}

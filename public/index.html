@@ -1,0 +1,1100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EXITIQ — Live Perpetual Position Exit Intelligence (Phoenix Read-Only)</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="alternate icon" type="image/x-icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link">Skip to main content</a>
+    <!-- Dynamic Top Data-Source Status Strip -->
+    <div id="top-mode-banner" class="mode-strip mode-live-perps" role="alert">
+      <div class="mode-strip-inner">
+        <span class="mode-dot" aria-hidden="true"></span>
+        <strong id="top-mode-banner-title">LIVE PHOENIX PERPS · READ-ONLY ORDER-BOOK INTELLIGENCE</strong>
+        <span class="mode-sep" aria-hidden="true">·</span>
+        <span id="top-mode-banner-detail">
+          Live read-only Phoenix Perpetuals API (perp-api.phoenix.trade) · Hypothetical position estimates only · No wallet or trade execution
+        </span>
+      </div>
+    </div>
+
+    <!-- Primary Institutional Header & 5-Tab Navigation -->
+    <header class="site-header">
+      <div class="header-inner">
+        <div class="header-brand-row">
+          <button type="button" id="brand-home-btn" class="brand-link" aria-label="EXITIQ Live Perpetuals Workspace">
+            <img src="/favicon.svg" alt="" width="34" height="34" class="brand-mark-svg" aria-hidden="true" />
+            <span class="brand-text">
+              <span class="brand-name" aria-label="EXITIQ"><span class="wordmark-exit">EXIT</span><span class="wordmark-iq">IQ</span></span>
+              <span class="brand-tagline">Independent Exit Intelligence</span>
+            </span>
+          </button>
+
+          <nav class="primary-nav" role="tablist" aria-label="Primary navigation">
+            <button type="button" id="nav-perps" class="nav-tab active" role="tab" aria-selected="true" data-view="perps">
+              <span class="nav-live-dot" aria-hidden="true"></span>
+              Perps Exit (Live)
+            </button>
+            <button type="button" id="nav-markets" class="nav-tab" role="tab" aria-selected="false" data-view="markets">
+              Markets
+            </button>
+            <button type="button" id="nav-saved" class="nav-tab" role="tab" aria-selected="false" data-view="saved">
+              Saved <span id="nav-saved-count" class="v4-nav-count">0</span>
+            </button>
+            <button type="button" id="nav-assessment" class="nav-tab" role="tab" aria-selected="false" data-view="assessment">
+              Spot Exit
+            </button>
+            <button type="button" id="nav-historical" class="nav-tab" role="tab" aria-selected="false" data-view="historical">
+              Historical
+            </button>
+            <button type="button" id="nav-overview" class="nav-tab" role="tab" aria-selected="false" data-view="overview">
+              Overview
+            </button>
+          </nav>
+
+          <div class="header-status" aria-label="Application data status">
+            <span id="top-mode-badge" class="status-pill pill-live-perps">LIVE PHOENIX</span>
+            <span id="top-live-pill" class="status-pill pill-live-perps">PHOENIX API: LIVE (READ-ONLY)</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content" class="page-shell" tabindex="-1" aria-live="polite">
+      <div id="global-error-banner" class="alert-banner alert-danger hidden" role="alert"></div>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 1: OVERVIEW (V2 INSTITUTIONAL ALIGNMENT)                    -->
+      <!-- ================================================================ -->
+      <section id="view-overview" class="view-section v2-overview hidden" aria-labelledby="overview-heading">
+        <!-- 1. V2 Institutional Product Masthead -->
+        <section class="v2-surface v2-ov-masthead">
+          <div class="v2-ov-masthead-grid">
+            <div class="v2-ov-lead-col">
+              <span class="v2-kicker">EXITIQ · Independent Solana Exit Intelligence</span>
+              <h1 id="overview-heading">Know your exit before you need it.</h1>
+              <p class="v2-ov-lead">
+                Built for perpetuals traders, DeFi funds, vaults, and market-risk analysts. EXITIQ walks live read-only
+                Phoenix perpetual order books to quantify visible closing depth, VWAP exit friction, level concentration,
+                and adverse-market stress — with zero wallet access, zero execution, and zero fabricated risk scores.
+              </p>
+              <div class="v2-ov-actions">
+                <button type="button" id="cta-open-perps" class="btn btn-primary btn-lg">
+                  Open Live Perps Workspace →
+                </button>
+                <button type="button" id="cta-start-assessment" class="btn btn-secondary">
+                  Spot Exit (Simulated)
+                </button>
+                <button type="button" id="cta-open-historical" class="btn btn-ghost">
+                  Historical Spike 02D
+                </button>
+                <button type="button" id="cta-open-learn" class="btn btn-ghost">
+                  Methodology
+                </button>
+              </div>
+            </div>
+
+            <aside class="v2-ov-boundary-col" aria-label="Operating boundaries and data sources">
+              <div class="v2-ov-boundary-head">
+                <span class="v2-kicker">Operating Boundaries &amp; Data Sources</span>
+              </div>
+              <ul class="v2-ov-boundary-list">
+                <li>
+                  <span class="status-indicator dot-teal" aria-hidden="true"></span>
+                  <div>
+                    <div class="v2-ov-boundary-title">
+                      <strong>Live Phoenix Perpetuals</strong>
+                      <span class="tag-sm tag-clean">Primary · Read-Only</span>
+                    </div>
+                    <p>Real-time public REST snapshots from <code>perp-api.phoenix.trade</code> for resting CLOB levels, mark price, funding, and stress analysis.</p>
+                  </div>
+                </li>
+                <li>
+                  <span class="status-indicator dot-amber" aria-hidden="true"></span>
+                  <div>
+                    <div class="v2-ov-boundary-title">
+                      <strong>Spot Exit Assessment</strong>
+                      <span class="tag-sm tag-sim">Secondary · Simulated</span>
+                    </div>
+                    <p>Deterministic offline simulator for JUP, RAY, and JitoSOL routing regimes — zero live Jupiter calls.</p>
+                  </div>
+                </li>
+                <li>
+                  <span class="status-indicator dot-blue" aria-hidden="true"></span>
+                  <div>
+                    <div class="v2-ov-boundary-title">
+                      <strong>Historical Research · Spike 02D</strong>
+                      <span class="tag-sm tag-hist">Secondary · Archive</span>
+                    </div>
+                    <p>Audited read-only <code>2026-12-05 UTC</code> observations for JUP and RAY — preserved historical records, not live quotes.</p>
+                  </div>
+                </li>
+                <li>
+                  <span class="status-indicator dot-slate" aria-hidden="true"></span>
+                  <div>
+                    <div class="v2-ov-boundary-title">
+                      <strong>Independent Intelligence · Zero Execution</strong>
+                      <span class="tag-sm">Read-Only</span>
+                    </div>
+                    <p>No wallet connection, no private keys, no transaction signing, and no order submission anywhere in EXITIQ.</p>
+                  </div>
+                </li>
+              </ul>
+            </aside>
+          </div>
+
+          <div class="v2-ov-proof-strip" aria-label="Core workspace metrics">
+            <div class="v2-ov-proof-cell">
+              <span class="v2-metric-label">Live Phoenix Coverage</span>
+              <strong class="v2-ov-proof-val">115 Markets</strong>
+              <span class="v2-metric-sub">Slot-anchored CLOB depth</span>
+            </div>
+            <div class="v2-ov-proof-cell">
+              <span class="v2-metric-label">Sensitivity &amp; Stress</span>
+              <strong class="v2-ov-proof-val">0.25x – 4x</strong>
+              <span class="v2-metric-sub">Size curve &amp; 3 adverse shocks</span>
+            </div>
+            <div class="v2-ov-proof-cell">
+              <span class="v2-metric-label">Evidence Discipline</span>
+              <strong class="v2-ov-proof-val">5 Dimensions</strong>
+              <span class="v2-metric-sub">Traceable · No 0–100 score</span>
+            </div>
+            <div class="v2-ov-proof-cell">
+              <span class="v2-metric-label">Execution Posture</span>
+              <strong class="v2-ov-proof-val">100% Read-Only</strong>
+              <span class="v2-metric-sub">No wallet · Not a guaranteed fill</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Dominant Entry Point: Live Phoenix Perpetuals Scenarios -->
+        <section class="v2-surface v2-ov-perps-band" aria-labelledby="overview-perps-heading">
+          <div class="v2-ov-band-head">
+            <div>
+              <span class="v2-kicker">Primary Workspace · Live Phoenix Perpetuals</span>
+              <h2 id="overview-perps-heading">Launch a live perpetual exit &amp; stress diagnostic</h2>
+            </div>
+            <span class="badge badge-live-perps">LIVE PHOENIX CLOB · READ-ONLY</span>
+          </div>
+          <div class="v2-ov-launcher-grid">
+            <button type="button" class="v2-ov-launcher-cell" data-perp-demo-sym="SOL" data-perp-demo-side="long" data-perp-demo-notional="500000" data-perp-demo-lev="5">
+              <div class="v2-ov-launcher-top">
+                <span class="scenario-mkt">SOL-PERP</span>
+                <span class="tag-sm tag-clean">LONG · 5x</span>
+              </div>
+              <div class="v2-ov-launcher-notional">$500,000</div>
+              <p class="v2-ov-launcher-desc">Benchmark bid-side close: inspect live resting bids, VWAP friction, 0.25x–4x scaling, and drawdown stress.</p>
+              <span class="v2-ov-launcher-cta">Launch in Perps Workspace →</span>
+            </button>
+            <button type="button" class="v2-ov-launcher-cell" data-perp-demo-sym="SOL" data-perp-demo-side="short" data-perp-demo-notional="500000" data-perp-demo-lev="5">
+              <div class="v2-ov-launcher-top">
+                <span class="scenario-mkt">SOL-PERP</span>
+                <span class="tag-sm tag-excl">SHORT · 5x</span>
+              </div>
+              <div class="v2-ov-launcher-notional">$500,000</div>
+              <p class="v2-ov-launcher-desc">Ask-side short cover: examine resting asks, bid/ask asymmetry, and upside price-shock margin sensitivity.</p>
+              <span class="v2-ov-launcher-cta">Launch in Perps Workspace →</span>
+            </button>
+            <button type="button" class="v2-ov-launcher-cell" data-perp-demo-sym="JUP" data-perp-demo-side="long" data-perp-demo-notional="50000" data-perp-demo-lev="5">
+              <div class="v2-ov-launcher-top">
+                <span class="scenario-mkt">JUP-PERP</span>
+                <span class="tag-sm tag-clean">LONG · 5x</span>
+              </div>
+              <div class="v2-ov-launcher-notional">$50,000</div>
+              <p class="v2-ov-launcher-desc">Thinner ecosystem CLOB: contrast Top-3 level concentration and severe stress friction against SOL.</p>
+              <span class="v2-ov-launcher-cta">Launch in Perps Workspace →</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- 3. Core Analytical Framework (Hairline-Divided Matrix) -->
+        <section class="v2-surface v2-ov-framework" aria-labelledby="overview-framework-heading">
+          <div class="v2-ov-band-head">
+            <div>
+              <span class="v2-kicker">Analytical Architecture</span>
+              <h2 id="overview-framework-heading">Core analytical framework</h2>
+            </div>
+            <span class="v2-ov-band-note">Independent order-book &amp; routing intelligence — not an exchange or price ticker</span>
+          </div>
+          <div class="v2-ov-matrix-6">
+            <article class="v2-ov-matrix-cell">
+              <h3>Live CLOB Order-Book Walking</h3>
+              <p>Walks resting Phoenix Bids (Long close) or Asks (Short close) to estimate VWAP close price, spread, walk impact, and verified taker fees.</p>
+            </article>
+            <article class="v2-ov-matrix-cell">
+              <h3>Adverse Stress &amp; Depth Haircuts</h3>
+              <p>Tests how coverage, exit friction, unrealized PnL, and illustrative single-position margin buffers degrade under simultaneous price shocks and thinned books.</p>
+            </article>
+            <article class="v2-ov-matrix-cell">
+              <h3>Book &amp; Counterparty Concentration</h3>
+              <p>Measures Top-1/3/5 level concentration on perpetual CLOBs and single-maker RFQ dependency on spot routes so fragile liquidity is never obscured.</p>
+            </article>
+            <article class="v2-ov-matrix-cell">
+              <h3>Position-Size Sensitivity (0.25x – 4x)</h3>
+              <p>Plots nonlinear closing friction across scaled notionals and flags exact thresholds where visible book depth drops below 100% coverage.</p>
+            </article>
+            <article class="v2-ov-matrix-cell">
+              <h3>Traceable Evidence · No 0–100 Scores</h3>
+              <p>Replaces opaque composite scores with explicit resilience dimensions, verifiable slot metadata, and clear non-guaranteed execution disclosures.</p>
+            </article>
+            <article class="v2-ov-matrix-cell">
+              <h3>Audited Empirical Grounding</h3>
+              <p>Preserves read-only Technical Spike 02D JUP &amp; RAY datasets so perpetual and spot analytics remain anchored to primary Solana evidence.</p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 4. Secondary Modules: Historical Research & Offline Spot Simulator -->
+        <div class="v2-ov-secondary-section">
+          <div class="v2-ov-secondary-label">
+            <span class="v2-kicker">Secondary Research &amp; Offline Simulation Modules</span>
+          </div>
+          <div class="v2-ov-secondary-grid">
+            <article class="v2-surface v2-ov-sec-card">
+              <div class="v2-ov-sec-head">
+                <span class="v2-kicker kicker-blue">Historical Research · Spike 02D Archive</span>
+                <span class="badge badge-historical">ARCHIVED · NOT LIVE</span>
+              </div>
+              <div class="v2-ov-sec-body">
+                <h3>39 of 40 large JUP &amp; RAY quotes depended on a single private market maker</h3>
+                <p>
+                  In our audited read-only experiment (<code>2026-12-05 UTC</code>, 180/180 HTTP 200 responses across JUP → USDC and
+                  RAY → USDC at ~$10k–$53k), default routing consistently shifted away from public AMM aggregators into one
+                  private RFQ counterparty (<code>FkaLnX</code>). Only 1 of 40 large brackets remained pure non-RFQ AMM.
+                </p>
+                <div class="v2-ov-sec-footer">
+                  <button type="button" id="overview-historical-link" class="btn btn-secondary">
+                    Open Historical Research Archive →
+                  </button>
+                </div>
+              </div>
+            </article>
+
+            <article class="v2-surface v2-ov-sec-card">
+              <div class="v2-ov-sec-head">
+                <span class="v2-kicker kicker-amber">Spot Exit Intelligence · Offline Simulated</span>
+                <span class="badge badge-sim">SIMULATED · OFFLINE</span>
+              </div>
+              <div class="v2-ov-sec-body">
+                <h3>Explore simulated Solana spot routing regimes</h3>
+                <p>
+                  Launch a pre-configured offline simulated spot assessment to inspect RFQ maker concentration,
+                  public AMM routing, and hybrid stress quarantine.
+                </p>
+                <div class="v2-ov-spot-list">
+                  <button type="button" class="v2-ov-spot-row" data-demo-pair="jup_usdc" data-demo-size="250000" data-demo-scenario="single_maker_rfq_concentrated" data-demo-sweeps="6">
+                    <span><strong>250,000 JUP → USDC</strong> · Single Private Market Maker (RFQ)</span>
+                    <span class="arrow" aria-hidden="true">→</span>
+                  </button>
+                  <button type="button" class="v2-ov-spot-row" data-demo-pair="ray_usdc" data-demo-size="50000" data-demo-scenario="pure_non_rfq_amm" data-demo-sweeps="8">
+                    <span><strong>50,000 RAY → USDC</strong> · Public AMM Pools Only</span>
+                    <span class="arrow" aria-hidden="true">→</span>
+                  </button>
+                  <button type="button" class="v2-ov-spot-row" data-demo-pair="jup_usdc" data-demo-size="50000" data-demo-scenario="high_churn_hybrid_stress" data-demo-sweeps="6">
+                    <span><strong>50,000 JUP → USDC</strong> · Stressed &amp; Unstable Routing</span>
+                    <span class="arrow" aria-hidden="true">→</span>
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 1B: LIVE PHOENIX PERPS EXIT WORKSPACE (DEFAULT AT /)        -->
+      <!-- ================================================================ -->
+      <section id="view-perps" class="view-section perps-v2" aria-labelledby="perps-page-heading">
+        <!-- 0. Cohesive Product Purpose & Workflow Ribbon -->
+        <div class="v4-product-bar">
+          <div class="v4-product-intro">
+            <h1 id="perps-page-heading" class="v4-product-title">Perpetual Exit Intelligence</h1>
+            <span class="v4-product-sub">Estimate closing cost, visible depth, concentration &amp; stress on live Phoenix books before you trade — read-only, zero execution.</span>
+          </div>
+          <div class="v4-product-actions">
+            <button type="button" id="perps-open-markets-btn" class="btn btn-secondary btn-compact">
+              Explore Markets
+            </button>
+            <button type="button" id="perps-open-saved-btn" class="btn btn-secondary btn-compact">
+              <span>Saved (<span id="perps-bar-saved-count">0</span>)</span>
+            </button>
+            <button type="button" id="perps-focus-builder-btn" class="btn btn-primary btn-compact">
+              Analyze an Exit
+            </button>
+          </div>
+        </div>
+
+        <!-- 1. Clean 2-Tier Market Overview Band -->
+        <section class="v2-surface v2-market-band" aria-label="Live Phoenix market overview">
+          <div class="v2-market-top">
+            <div class="v2-market-identity">
+              <label for="perps-market-select" class="sr-only">Select Phoenix perpetual market</label>
+              <select id="perps-market-select" class="v2-market-select">
+                <option value="SOL">SOL · Loading live Phoenix markets…</option>
+              </select>
+              <div id="perps-quick-markets" class="v2-market-pills" aria-label="Featured Phoenix markets">
+                <button type="button" class="v2-chip preset-btn" data-perp-sym="SOL">SOL</button>
+                <button type="button" class="v2-chip preset-btn" data-perp-sym="BTC">BTC</button>
+                <button type="button" class="v2-chip preset-btn" data-perp-sym="ETH">ETH</button>
+                <button type="button" class="v2-chip preset-btn" data-perp-sym="JUP">JUP</button>
+                <button type="button" class="v2-chip preset-btn" data-perp-sym="RAY">RAY</button>
+              </div>
+              <button type="button" id="perps-quick-search-btn" class="v4-search-trigger" title="Browse &amp; search all live Phoenix markets (Press /)">
+                <span>Search markets…</span>
+                <kbd>/</kbd>
+              </button>
+            </div>
+
+            <div class="v2-market-meta-actions">
+              <div id="perps-market-freshness-meta" class="v2-freshness-meta">
+                <span class="muted-caption">Connecting to perp-api.phoenix.trade…</span>
+              </div>
+              <button type="button" id="perps-refresh-btn" class="btn btn-secondary btn-compact">
+                Refresh Live
+              </button>
+            </div>
+          </div>
+
+          <!-- 5-Column Spacious Hairline-Divided Market Telemetry Strip -->
+          <div id="perps-market-bar" class="perps-telemetry-bar v2-market-metrics">
+            <p class="empty-inline" style="padding:14px 20px;">Loading live Phoenix perpetual order book, mark price, and funding…</p>
+          </div>
+        </section>
+
+        <!-- 2. Balanced 2-Column Main Assessment Workspace (336px Position Builder + ~980px Exit Report) -->
+        <div class="v2-workspace-grid">
+          <!-- Left Rail: Hypothetical Position Builder -->
+          <aside class="v2-ticket-rail" aria-label="Hypothetical position builder">
+            <form id="perps-form" class="v2-surface v2-ticket-form" novalidate>
+              <div class="v2-ticket-head">
+                <div>
+                  <span class="v2-kicker">Hypothetical Position</span>
+                  <h2>Position Builder</h2>
+                </div>
+                <span class="tag-sm tag-clean">Read-Only</span>
+              </div>
+
+              <div class="v2-ticket-body">
+                <p class="v4-builder-note">Model closing a hypothetical position on live Phoenix depth — no wallet connected, no order placed.</p>
+
+                <div class="v2-field">
+                  <span class="v2-field-label">Direction</span>
+                  <div class="v2-side-segmented" role="radiogroup" aria-label="Perpetual position side">
+                    <button type="button" id="perps-side-long" class="v2-side-opt side-long active" data-side="long" role="radio" aria-checked="true">
+                      <strong>Long</strong>
+                      <span>Sell into Bids</span>
+                    </button>
+                    <button type="button" id="perps-side-short" class="v2-side-opt side-short" data-side="short" role="radio" aria-checked="false">
+                      <strong>Short</strong>
+                      <span>Buy from Asks</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="v2-field">
+                  <label for="perps-notional-input" class="v2-field-label">Position Notional</label>
+                  <div class="currency-input-wrap">
+                    <span class="currency-prefix" aria-hidden="true">$</span>
+                    <input
+                      id="perps-notional-input"
+                      type="number"
+                      min="10"
+                      max="500000000"
+                      step="any"
+                      class="text-input size-input has-prefix"
+                      value="100000"
+                      required
+                    />
+                    <span class="currency-suffix" aria-hidden="true">USD</span>
+                  </div>
+                  <div class="v2-preset-bar" aria-label="Notional presets">
+                    <button type="button" class="preset-btn" data-perp-notional="25000">$25k</button>
+                    <button type="button" class="preset-btn" data-perp-notional="100000">$100k</button>
+                    <button type="button" class="preset-btn" data-perp-notional="500000">$500k</button>
+                    <button type="button" class="preset-btn" data-perp-notional="1000000">$1M</button>
+                    <button type="button" class="preset-btn" data-perp-notional="2500000">$2.5M</button>
+                  </div>
+                </div>
+
+                <div class="v2-field">
+                  <label id="perps-leverage-label" for="perps-leverage-input" class="v2-field-label">Leverage (1x – 25x Phoenix max)</label>
+                  <input
+                    id="perps-leverage-input"
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    max="100"
+                    value="5"
+                    class="text-input mono-input"
+                  />
+                  <div class="v2-preset-bar v2-preset-bar-4" aria-label="Leverage presets">
+                    <button type="button" class="preset-btn" data-perp-lev="1">1x</button>
+                    <button type="button" class="preset-btn" data-perp-lev="3">3x</button>
+                    <button type="button" class="preset-btn" data-perp-lev="5">5x</button>
+                    <button type="button" class="preset-btn" data-perp-lev="10">10x</button>
+                  </div>
+                </div>
+
+                <div class="v2-preview-box" aria-live="polite">
+                  <div class="v2-preview-row">
+                    <span>Implied Base Size</span>
+                    <strong id="perps-preview-base">—</strong>
+                  </div>
+                  <div class="v2-preview-row">
+                    <span>Est. Collateral</span>
+                    <strong id="perps-position-preview">Loading live mark…</strong>
+                  </div>
+                  <div class="v2-preview-row">
+                    <span>Closing Liquidity Side</span>
+                    <strong id="perps-preview-side">Resting Bids (Sell)</strong>
+                  </div>
+                </div>
+
+                <details class="subtle-disclosure v2-disclosure">
+                  <summary>Entry price &amp; explicit collateral (optional)</summary>
+                  <div class="disclosure-body">
+                    <label for="perps-entry-input" class="inline-field-label">Entry Price USD (blank = live mark)</label>
+                    <input
+                      id="perps-entry-input"
+                      type="number"
+                      step="any"
+                      min="0"
+                      class="text-input mono-input"
+                      placeholder="Defaults to live mark price"
+                    />
+                    <label for="perps-collateral-input" class="inline-field-label">Explicit USDC Collateral (overrides leverage)</label>
+                    <input
+                      id="perps-collateral-input"
+                      type="number"
+                      step="any"
+                      min="1"
+                      class="text-input mono-input"
+                      placeholder="e.g. 20000"
+                    />
+                  </div>
+                </details>
+
+                <div id="perps-form-error" class="alert-banner alert-danger hidden" role="alert"></div>
+
+                <button id="perps-run-btn" type="submit" class="btn btn-primary btn-block v2-assess-btn">
+                  Analyze Exit
+                </button>
+                <p class="submit-disclaimer">
+                  Hypothetical exit estimate from live Phoenix CLOB · No wallet, no execution, not a guaranteed fill.
+                </p>
+              </div>
+            </form>
+          </aside>
+
+          <!-- Right Main Stage: Reassessment Diff + Decision-First Exit Intelligence Report -->
+          <div class="v2-stage-col">
+            <div id="perps-stale-notice" class="perps-stale-notice hidden" role="status" aria-live="polite"></div>
+            <div id="perps-comparison-slot" class="hidden" aria-live="polite"></div>
+            <div id="perps-results-view" class="v2-stage-stack">
+              <div class="v2-surface empty-results">
+                <div class="v2-kicker">Live Phoenix Perpetuals · Read-Only</div>
+                <h2>Configure a hypothetical position to evaluate exit resilience</h2>
+                <p class="empty-lead">
+                  Select any active Phoenix perpetual market above, choose Long or Short, enter a notional size,
+                  and click <strong>Analyze Exit</strong>. EXITIQ walks the live Phoenix order book to report
+                  closing cost, visible liquidity, size sensitivity, and adverse stress scenarios.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 1C: MARKET EXPLORER (SCREEN 2 — LIVE PHOENIX DIRECTORY)     -->
+      <!-- ================================================================ -->
+      <section id="view-markets" class="view-section v4-markets-view hidden" aria-labelledby="markets-page-heading">
+        <div class="v4-page-header">
+          <div>
+            <span class="v2-kicker">Live Phoenix Perpetuals Directory</span>
+            <h1 id="markets-page-heading">Market Explorer</h1>
+            <p class="v4-page-lead">
+              Search and inspect active Phoenix perpetual markets using live read-only REST data (<code>perp-api.phoenix.trade</code>).
+              Only verified API fields are displayed — zero fabricated volume or open-interest figures.
+            </p>
+          </div>
+          <div class="v4-page-header-actions">
+            <button type="button" id="markets-refresh-btn" class="btn btn-secondary">
+              Refresh Markets
+            </button>
+          </div>
+        </div>
+
+        <div class="v4-markets-grid">
+          <section class="v2-surface v4-markets-list-card" aria-label="Searchable Phoenix markets">
+            <div class="v4-markets-toolbar">
+              <div class="v4-search-box">
+                <label for="markets-search-input" class="sr-only">Search Phoenix perpetual markets</label>
+                <input
+                  id="markets-search-input"
+                  type="search"
+                  class="text-input v4-search-input"
+                  placeholder="Search Phoenix markets by symbol or name (e.g. SOL, BTC, JUP, ETH)…"
+                  autocomplete="off"
+                />
+              </div>
+              <div id="markets-category-pills" class="v4-filter-pills" role="tablist" aria-label="Filter markets by asset class">
+                <button type="button" class="preset-btn active" data-mkt-cat="all" role="tab" aria-selected="true">All</button>
+                <button type="button" class="preset-btn" data-mkt-cat="featured" role="tab" aria-selected="false">Featured Solana</button>
+                <button type="button" class="preset-btn" data-mkt-cat="crypto" role="tab" aria-selected="false">Crypto</button>
+                <button type="button" class="preset-btn" data-mkt-cat="other" role="tab" aria-selected="false">Equities &amp; Other</button>
+              </div>
+              <div id="markets-count-meta" class="v4-markets-meta">Loading live Phoenix markets…</div>
+            </div>
+
+            <div class="table-scroll v4-markets-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Market</th>
+                    <th>Class</th>
+                    <th class="num-col">Max Lev</th>
+                    <th class="num-col">Taker Fee</th>
+                    <th class="num-col">Funding</th>
+                    <th class="num-col">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="markets-table-body">
+                  <tr><td colspan="6" class="empty-inline">Loading active Phoenix perpetual markets…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <aside id="markets-inspector-panel" class="v2-surface v4-markets-inspector" aria-label="Selected market live conditions">
+            <div class="v2-subcard-head">
+              <h4>Live Market Conditions</h4>
+              <span class="tag-sm tag-clean">Read-Only</span>
+            </div>
+            <div id="markets-inspector-body" class="v4-inspector-body">
+              <p class="empty-inline">Select a market on the left to inspect live mark price, spread, order-book depth, and funding.</p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 1D: SAVED ASSESSMENTS & CHANGE DETECTION (SCREEN 5 & 6)     -->
+      <!-- ================================================================ -->
+      <section id="view-saved" class="view-section v4-saved-view hidden" aria-labelledby="saved-page-heading">
+        <div class="v4-page-header">
+          <div>
+            <span class="v2-kicker">Local Snapshot History &amp; Reassessment</span>
+            <h1 id="saved-page-heading">Saved Assessments &amp; Change Detection</h1>
+            <p class="v4-page-lead">
+              Revisit saved hypothetical perpetual exit snapshots, reassess the same position against live Phoenix conditions,
+              and inspect how closing cost, visible depth, spread, concentration, and stress outcomes changed.
+            </p>
+          </div>
+          <div class="v4-page-header-actions">
+            <button type="button" id="saved-new-assessment-btn" class="btn btn-primary">
+              Analyze New Exit →
+            </button>
+          </div>
+        </div>
+
+        <div id="saved-storage-notice" class="v4-storage-notice" role="note">
+          <span class="badge badge-historical">LOCAL SQLITE SNAPSHOTS</span>
+          <span>
+            Saved assessments are stored locally in <code>data/mvp/exitiq_mvp.sqlite</code> on this machine (bounded FIFO cap: 250 rows).
+            They are point-in-time records — <strong>not</strong> cloud account storage and <strong>not</strong> continuously monitored.
+          </span>
+        </div>
+
+        <div id="saved-comparison-slot" class="hidden" aria-live="polite"></div>
+
+        <section class="v2-surface v4-saved-list-card" aria-label="Saved perpetual exit snapshots">
+          <div class="v4-saved-toolbar">
+            <div class="v4-saved-toolbar-left">
+              <label for="saved-symbol-filter" class="sr-only">Filter saved assessments by market</label>
+              <select id="saved-symbol-filter" class="v2-market-select v4-saved-filter-select">
+                <option value="">All Markets</option>
+              </select>
+              <span id="saved-list-count" class="muted-caption">0 saved snapshots</span>
+            </div>
+            <div class="v4-saved-toolbar-right">
+              <button type="button" id="saved-compare-selected-btn" class="btn btn-secondary btn-compact" disabled>
+                Compare Selected (0/2)
+              </button>
+              <button type="button" id="saved-refresh-btn" class="btn btn-secondary btn-compact">
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          <div id="saved-assessments-container">
+            <p class="empty-inline" style="padding:22px;">Loading saved local assessments…</p>
+          </div>
+        </section>
+
+        <div class="v4-secondary-research-strip">
+          <article class="v2-surface v4-strip-card">
+            <div>
+              <span class="v2-kicker kicker-blue">Historical Research · Spike 02D</span>
+              <h3>Audited Solana Spot Empirical Archive (Dec 2026)</h3>
+              <p class="muted-caption">Inspect the preserved 180-quote JUP &amp; RAY study showing 39/40 single-maker RFQ concentration.</p>
+            </div>
+            <button type="button" id="saved-open-historical-btn" class="btn btn-secondary btn-compact">
+              Open Historical Archive →
+            </button>
+          </article>
+          <article class="v2-surface v4-strip-card">
+            <div>
+              <span class="v2-kicker kicker-amber">Offline Spot Simulator</span>
+              <h3>Saved Spot Exit Assessments (Simulated)</h3>
+              <p class="muted-caption">Explore offline simulated JUP, RAY, and JitoSOL routing regimes and local simulated history.</p>
+            </div>
+            <button type="button" id="saved-open-spot-btn" class="btn btn-secondary btn-compact">
+              Open Spot Simulator →
+            </button>
+          </article>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 2: GUIDED EXIT ASSESSMENT                                   -->
+      <!-- ================================================================ -->
+      <section id="view-assessment" class="view-section hidden" aria-labelledby="assessment-page-heading">
+        <div class="v2-spot-boundary-bar" role="note" aria-label="Spot simulated mode disclosure">
+          <div class="v2-spot-boundary-copy">
+            <span class="badge badge-sim">SIMULATED MOCK DATA ONLY</span>
+            <span class="status-pill pill-neutral">LIVE MARKET DATA: DISABLED (v0.1)</span>
+            <span>Deterministic offline Solana spot routing simulator — zero live Jupiter API calls, no wallet, no trade execution.</span>
+          </div>
+        </div>
+        <div class="view-intro">
+          <div>
+            <p class="eyebrow">Guided Simulated Exit Assessment</p>
+            <h1 id="assessment-page-heading">Evaluate position-specific exit resilience</h1>
+            <p class="view-subtitle">
+              Configure a simulated Solana exit in five simple steps to review sensitivity, liquidity-provider
+              concentration, routing dependencies, and explicit evidence limitations.
+            </p>
+          </div>
+          <div class="view-intro-actions">
+            <button type="button" id="toggle-history-btn" class="btn btn-secondary" aria-expanded="false">
+              Saved Assessments (<span id="history-count">0 saved</span>)
+            </button>
+          </div>
+        </div>
+
+        <!-- Collapsible Saved Assessments Drawer (clean, never clutters results) -->
+        <section id="history-drawer" class="panel history-drawer hidden" aria-labelledby="history-heading">
+          <div class="panel-header-row">
+            <div>
+              <h2 id="history-heading">Previous Simulated Assessments</h2>
+              <p id="history-storage-caption" class="muted-caption">Stored locally in bounded SQLite history (read-only simulated records).</p>
+            </div>
+            <div class="history-controls">
+              <label for="history-pair-filter" class="sr-only">Filter saved assessments by token pair</label>
+              <select id="history-pair-filter" class="select-compact">
+                <option value="">All Supported Pairs</option>
+                <option value="jup_usdc">JUP → USDC</option>
+                <option value="ray_usdc">RAY → USDC</option>
+                <option value="jitosol_usdc">JitoSOL → USDC</option>
+              </select>
+              <button type="button" id="close-history-btn" class="btn btn-ghost">Close</button>
+            </div>
+          </div>
+          <div id="history-list" class="history-grid">
+            <p class="empty-inline">No simulated assessments saved yet.</p>
+          </div>
+        </section>
+
+        <div class="assessment-layout">
+          <!-- Guided 5-Step Input Form -->
+          <aside class="assessment-builder">
+            <form id="assessment-form" class="panel form-panel" novalidate>
+              <!-- Stage 1 -->
+              <div class="form-stage">
+                <div class="stage-heading">
+                  <span class="stage-num">1</span>
+                  <div>
+                    <label for="asset-cards" class="stage-label">Select token to assess</label>
+                    <p class="stage-help">Choose a verified Solana asset supported by EXITIQ v0.1.</p>
+                  </div>
+                </div>
+                <div id="asset-cards" class="asset-selector-grid" role="radiogroup" aria-label="Supported Solana tokens"></div>
+                <details class="subtle-disclosure">
+                  <summary>Check or test a custom Solana token address</summary>
+                  <div class="disclosure-body">
+                    <label for="custom-mint-input" class="sr-only">Custom Solana token mint address</label>
+                    <input
+                      id="custom-mint-input"
+                      type="text"
+                      class="text-input mono-input"
+                      placeholder="Paste Base58 token address (e.g., rejected ORCA address)"
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                    <p class="field-caption">
+                      EXITIQ fails closed on unverified tokens to prevent unreliable pricing assumptions.
+                    </p>
+                    <div id="rejected-assets-note" class="rejected-note"></div>
+                  </div>
+                </details>
+              </div>
+
+              <!-- Stage 2 -->
+              <div class="form-stage">
+                <div class="stage-heading">
+                  <span class="stage-num">2</span>
+                  <div>
+                    <label for="exit-asset-select" class="stage-label">Receiving asset</label>
+                    <p class="stage-help">Stablecoin exit target locked to USDC in v0.1 for clean comparisons.</p>
+                  </div>
+                </div>
+                <select id="exit-asset-select" class="text-input" disabled>
+                  <option value="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" selected>
+                    USDC · USD Coin (6 decimals · fixed exit benchmark)
+                  </option>
+                </select>
+              </div>
+
+              <!-- Stage 3 -->
+              <div class="form-stage">
+                <div class="stage-heading">
+                  <span class="stage-num">3</span>
+                  <div>
+                    <label for="position-size-input" class="stage-label">
+                      Enter position size (<span id="selected-symbol-label">JUP</span>)
+                    </label>
+                    <p class="stage-help">Specify how many tokens you want to test exiting.</p>
+                  </div>
+                </div>
+                <input
+                  id="position-size-input"
+                  type="text"
+                  inputmode="decimal"
+                  class="text-input size-input"
+                  value="50000"
+                  placeholder="e.g. 50000"
+                  required
+                />
+                <div id="preset-buttons" class="preset-chips" aria-label="Quick position size presets"></div>
+                <div class="notional-strip">
+                  <span>Estimated simulated value</span>
+                  <strong id="notional-preview-value">~$9,134.10 USDC</strong>
+                </div>
+              </div>
+
+              <!-- Stage 4 -->
+              <div class="form-stage">
+                <div class="stage-heading">
+                  <span class="stage-num">4</span>
+                  <div>
+                    <span class="stage-label">Choose market scenario</span>
+                    <p class="stage-help">Select the simulated liquidity and routing environment to inspect.</p>
+                  </div>
+                </div>
+                <div id="scenario-cards" class="scenario-radio-list" role="radiogroup" aria-label="Simulated market scenario"></div>
+                <!-- Hidden backing select kept synced for clean semantics -->
+                <select id="scenario-select" class="sr-only" aria-hidden="true" tabindex="-1"></select>
+                <p id="scenario-help" class="sr-only"></p>
+
+                <details class="subtle-disclosure">
+                  <summary>Advanced sampling settings (Sweeps: <span id="sweeps-summary-val">8</span>)</summary>
+                  <div class="disclosure-body">
+                    <label for="sweeps-input" class="inline-field-label">
+                      Independent measurement sweeps (3–10)
+                    </label>
+                    <input id="sweeps-input" type="number" min="3" max="10" value="8" class="text-input" />
+                    <p class="field-caption">
+                      Each sweep measures one small baseline bracket and one target-size bracket independently. More sweeps clarify spread across repeated checks.
+                    </p>
+                  </div>
+                </details>
+              </div>
+
+              <!-- Stage 5 -->
+              <div class="form-stage form-stage-submit">
+                <div id="form-error" class="alert-banner alert-danger hidden" role="alert"></div>
+                <button id="run-btn" type="submit" class="btn btn-primary btn-block btn-lg">
+                  Run Exit Assessment
+                </button>
+                <p class="submit-disclaimer">
+                  Offline deterministic simulation only · Zero live quotes, wallets, or execution.
+                </p>
+              </div>
+            </form>
+          </aside>
+
+          <!-- Stage 6: Assessment Results Workspace -->
+          <div class="assessment-results-col">
+            <div id="empty-state" class="panel empty-results">
+              <div class="card-kicker">Step 6 · Review Results</div>
+              <h2>Ready to run a simulated exit assessment</h2>
+              <p class="empty-lead">
+                Select a token, position size, and market scenario on the left, then click
+                <strong>Run Exit Assessment</strong>. EXITIQ will present a plain-language summary first,
+                followed by identified risks, liquidity-provider concentration, route dependencies,
+                position-size sensitivity charts, and full methodology evidence.
+              </p>
+              <div class="empty-expectations">
+                <div>
+                  <h3>What the report explains</h3>
+                  <ul>
+                    <li>Overall exit-sensitivity takeaway in plain language</li>
+                    <li>Liquidity-provider and single-maker RFQ concentration</li>
+                    <li>Route switching between small baseline and large target quotes</li>
+                    <li>Eight transparent evidence-quality dimensions (no 0–100 score)</li>
+                  </ul>
+                </div>
+                <div>
+                  <h3>What the report never claims</h3>
+                  <ul>
+                    <li>Does not use live Jupiter, Solana RPC, or Pyth market data</li>
+                    <li>Simulated results do not establish real market liquidity</li>
+                    <li>Does not guarantee fillability or realized trade execution</li>
+                    <li>Never connects a wallet or submits a transaction</li>
+                  </ul>
+                </div>
+              </div>
+              <div class="quick-demo-bar">
+                <span class="quick-demo-label">Or run a sample right now:</span>
+                <button type="button" class="btn btn-secondary" data-demo-pair="jup_usdc" data-demo-size="250000" data-demo-scenario="calm_mixed_meta_routing" data-demo-sweeps="8">
+                  250k JUP · Mixed Routing
+                </button>
+                <button type="button" class="btn btn-secondary" data-demo-pair="ray_usdc" data-demo-size="50000" data-demo-scenario="pure_non_rfq_amm" data-demo-sweeps="8">
+                  50k RAY · Public AMM Pools
+                </button>
+                <button type="button" class="btn btn-secondary" data-demo-pair="jup_usdc" data-demo-size="50000" data-demo-scenario="high_churn_hybrid_stress" data-demo-sweeps="6">
+                  50k JUP · Stressed Routing
+                </button>
+              </div>
+            </div>
+
+            <div id="assessment-view" class="results-stack hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 3: HISTORICAL RESEARCH (SPIKE 02D ARCHIVE)                  -->
+      <!-- ================================================================ -->
+      <section id="view-historical" class="view-section hidden" aria-label="Historical Technical Spike 02D Research Archive">
+        <div id="historical-02d-view" class="results-stack"></div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 4: LEARN & UNDERSTAND                                       -->
+      <!-- ================================================================ -->
+      <section id="view-learn" class="view-section hidden" aria-labelledby="learn-heading">
+        <div class="view-intro">
+          <div>
+            <p class="eyebrow">User Education &amp; Methodology Guide</p>
+            <h1 id="learn-heading">Learn &amp; Understand Exit Intelligence</h1>
+            <p class="view-subtitle">
+              Plain-language explanations of every concept EXITIQ uses — written so any investor or analyst
+              can interpret an exit assessment without needing developer assistance.
+            </p>
+          </div>
+          <div class="view-intro-actions">
+            <button type="button" id="learn-to-assessment-btn" class="btn btn-primary">
+              Start Exit Assessment
+            </button>
+          </div>
+        </div>
+
+        <!-- Visual 3-Leg Independent Bracket Explainer -->
+        <div class="panel method-diagram-panel">
+          <div class="card-kicker">How EXITIQ Measures Position Sensitivity</div>
+          <h2>Independent three-quote bracketing</h2>
+          <p class="section-lead">
+            Markets move every second. To separate the effect of <em>position size</em> from ordinary market price
+            movement, EXITIQ wraps every large exit quote between two small reference quotes taken immediately before and after.
+          </p>
+          <div class="bracket-flow" role="list" aria-label="Three-step independent bracket sequence">
+            <div class="bracket-step" role="listitem">
+              <span class="step-tag">Step 1 · Before</span>
+              <h3>Small Reference Quote</h3>
+              <p>Measures the baseline exit rate at a tiny calibration size (e.g. 50 JUP or 10 RAY) immediately before testing your position.</p>
+            </div>
+            <div class="bracket-arrow" aria-hidden="true">→</div>
+            <div class="bracket-step step-highlight" role="listitem">
+              <span class="step-tag">Step 2 · Target</span>
+              <h3>Your Position Size Quote</h3>
+              <p>Requests a read-only quote for the exact token position you want to evaluate, recording venue, maker, and quoted output.</p>
+            </div>
+            <div class="bracket-arrow" aria-hidden="true">→</div>
+            <div class="bracket-step" role="listitem">
+              <span class="step-tag">Step 3 · After</span>
+              <h3>Small Reference Quote</h3>
+              <p>Confirms the baseline market rate immediately afterward. If the reference drifted too far or switched venues, the bracket is excluded.</p>
+            </div>
+          </div>
+          <p class="field-caption">
+            Each bracket uses its own fresh reference quotes (zero reuse across tiers) and is compared against a
+            <strong>null-control baseline</strong> (where target size equals reference size) to distinguish true size sensitivity from ordinary quote noise.
+          </p>
+        </div>
+
+        <!-- 9 Core Concept Cards -->
+        <div class="section-block">
+          <div class="section-header">
+            <h2>Core concepts in plain language</h2>
+            <p>Click any concept to read why it matters and what it does — and does not — prove.</p>
+          </div>
+          <div class="glossary-grid">
+            <details class="glossary-card" open>
+              <summary>
+                <span class="glossary-term">Quote</span>
+                <span class="glossary-short">An indicative price offer before any trade happens</span>
+              </summary>
+              <p>
+                A quote is a provider's estimate of how much USDC you would receive for selling a specific amount of tokens right now.
+                It is <strong>not</strong> a confirmed trade, guaranteed fill, or on-chain settlement. Real execution can differ due to
+                block timing, quote expiry, MEV, or counterparty rejection.
+              </p>
+            </details>
+
+            <details class="glossary-card" open>
+              <summary>
+                <span class="glossary-term">Simulation</span>
+                <span class="glossary-short">Offline deterministic modeling used safely in v0.1</span>
+              </summary>
+              <p>
+                In EXITIQ v0.1, assessments run against an offline deterministic simulator calibrated to repository reference rates.
+                Simulations let you explore how routing regimes, concentration, and evidence rules behave without calling live APIs or
+                exposing wallets. Simulated results never represent live market liquidity.
+              </p>
+            </details>
+
+            <details class="glossary-card" open>
+              <summary>
+                <span class="glossary-term">RFQ (Request for Quote)</span>
+                <span class="glossary-short">Private firm-quote pricing from specific market makers</span>
+              </summary>
+              <p>
+                Unlike public Automated Market Maker (AMM) pools where anyone trades against an on-chain formula, an RFQ system
+                asks private professional market makers (such as JupiterZ makers) to offer a custom quote for your size.
+                RFQ quotes can look tight in calm markets, but rely on private counterparties choosing to quote when you need to exit.
+              </p>
+            </details>
+
+            <details class="glossary-card">
+              <summary>
+                <span class="glossary-term">Liquidity Provider</span>
+                <span class="glossary-short">The pool or counterparty supplying USDC for your exit</span>
+              </summary>
+              <p>
+                When you sell a token for USDC, liquidity comes either from public on-chain AMM pools (aggregated via routers like Metis)
+                or from private RFQ market makers. Knowing <em>who</em> is supplying your exit quote is essential because public pool depth
+                and private market-maker willingness behave very differently under stress.
+              </p>
+            </details>
+
+            <details class="glossary-card">
+              <summary>
+                <span class="glossary-term">Maker Concentration</span>
+                <span class="glossary-short">Over-reliance on one private counterparty</span>
+              </summary>
+              <p>
+                If 70% or more of your target-size quotes come from a single private RFQ maker (as observed in 39 of 40 large quotes
+                during Technical Spike 02D), your apparent exit pricing depends heavily on one entity. If that maker widens spreads or
+                steps back during volatility, fallback public-pool execution could be materially worse.
+              </p>
+            </details>
+
+            <details class="glossary-card">
+              <summary>
+                <span class="glossary-term">Route Dependency</span>
+                <span class="glossary-short">When small checks and large exits use different venues</span>
+              </summary>
+              <p>
+                Meta-routers often route small reference quotes through public AMM aggregators while routing large exits through a private RFQ maker.
+                EXITIQ detects and separates these switched brackets so cross-venue pricing is never mislabeled as pure public AMM pool depth.
+              </p>
+            </details>
+
+            <details class="glossary-card">
+              <summary>
+                <span class="glossary-term">Position Sensitivity</span>
+                <span class="glossary-short">Rate degradation at your size, measured in basis points</span>
+              </summary>
+              <p>
+                Measured in basis points (<code>1 bps = 0.01%</code>, <code>100 bps = 1.00%</code>). Negative sensitivity means your
+                large exit quote receives <em>less</em> USDC per token than the small reference quote. For example, <code>-25.00 bps</code>
+                means the quoted rate is <code>0.25%</code> worse than the small-size benchmark.
+              </p>
+            </details>
+
+            <details class="glossary-card">
+              <summary>
+                <span class="glossary-term">Historical Evidence</span>
+                <span class="glossary-short">Audited past experiments — never current live markets</span>
+              </summary>
+              <p>
+                EXITIQ's Historical Research archive preserves real read-only observations collected during Technical Spike 02D
+                (<code>2026-12-05 UTC</code>, JUP → USDC and RAY → USDC). Historical records document what occurred during that exact window
+                and methodology; they do not describe today's live order book or future liquidity.
+              </p>
+            </details>
+
+            <details class="glossary-card">
+              <summary>
+                <span class="glossary-term">Perpetual Order-Book Walking &amp; Exit Friction</span>
+                <span class="glossary-short">How EXITIQ estimates closing a Long or Short on Phoenix</span>
+              </summary>
+              <p>
+                Closing a perpetual <strong>Long</strong> sells into resting Bid levels from highest to lowest price; closing a
+                <strong>Short</strong> buys from resting Ask levels from lowest to highest. EXITIQ computes the volume-weighted average
+                close price (VWAP) across visible levels, measures price impact plus spread against mid-price, and adds Phoenix's verified
+                taker fee to report total estimated exit friction in basis points and USD. Displayed resting depth is point-in-time and
+                never guarantees an actual fill.
+              </p>
+            </details>
+
+            <details class="glossary-card">
+              <summary>
+                <span class="glossary-term">Illustrative Single-Position MM vs. Cross-Margin</span>
+                <span class="glossary-short">Why EXITIQ does not claim official Phoenix liquidation prices</span>
+              </summary>
+              <p>
+                Official Phoenix Perpetuals liquidations are governed by unified cross-margin <strong>Account Health</strong> across all
+                positions, collateral haircuts, unsettled funding, and open orders. Because EXITIQ is strictly read-only with no wallet
+                access, stress scenarios display an <em>illustrative single-position maintenance margin estimate</em> derived solely from
+                Phoenix's verified <code>maxLeverage</code> and <code>riskFactors.maintenanceBps</code> — useful for directional stress
+                sizing, never a substitute for account-level liquidation monitoring.
+              </p>
+            </details>
+
+            <details class="glossary-card">
+              <summary>
+                <span class="glossary-term">Confidence &amp; Data Limitations</span>
+                <span class="glossary-short">Why EXITIQ avoids single 0–100 risk scores</span>
+              </summary>
+              <p>
+                A single "82/100 score" hides critical distinctions between sample size, routing stability, maker concentration, and
+                unverified execution. EXITIQ instead reports eight explicit evidence dimensions and a conservative qualitative tier
+                (<em>Insufficient</em>, <em>Exploratory</em>, or <em>Limited evidence</em>), clearly noting that quote-only data never proves on-chain fillability.
+              </p>
+            </details>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span class="footer-brand">
+          <img src="/assets/exit-iq-mark.svg" alt="" width="18" height="18" class="footer-mark-svg" aria-hidden="true" />
+          <span><strong>EXITIQ</strong> · Independent Exit Risk &amp; Resilience Intelligence for Solana Markets</span>
+        </span>
+        <span>Live Read-Only Phoenix Perps · Simulated Spot · Historical Spike 02D · Zero Wallet / Execution</span>
+      </div>
+    </footer>
+
+    <script src="/dashboard-utils.js" defer></script>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

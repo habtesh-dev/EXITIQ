@@ -1,0 +1,190 @@
+{
+  "experiment": "EXITIQ Technical Spike 01 — Jupiter Read-Only Quote Validation",
+  "provider": "Jupiter Swap API V2",
+  "endpoint": "https://api.jup.ag/swap/v2/order",
+  "read_only": true,
+  "taker_supplied": false,
+  "api_key_configured": false,
+  "min_interval_ms": 2500,
+  "executed_at_utc": "2026-12-05T14:03:00.484Z",
+  "observations": [
+    {
+      "observation_id": "9750e87c-2f4a-4933-85b5-6def849b21f7",
+      "timestamp_utc": "2026-12-05T14:02:51.982Z",
+      "input_mint": "So11111111111111111111111111111111111111112",
+      "output_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "input_amount_base_units": "100000000",
+      "output_amount_base_units": "5525182",
+      "router": "jupiterz",
+      "fee_bps": 2,
+      "price_impact": "-0.01845513286932455",
+      "route_plan": [
+        {
+          "swapInfo": {
+            "ammKey": "5g1mPDQMYUc7ic4DwaSGHkvgdykbFZsjiswR8eKfdn8E",
+            "label": "JupiterZ",
+            "inputMint": "So11111111111111111111111111111111111111112",
+            "outputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            "inAmount": "100000000",
+            "outAmount": "5525182"
+          },
+          "percent": 100,
+          "bps": 10000,
+          "usdValue": 5.5220106450078825
+        }
+      ],
+      "request_duration_ms": 1567,
+      "http_status": 200,
+      "provider_error": null,
+      "data_completeness": "complete",
+      "unknown_fields": {
+        "feeMint": "So11111111111111111111111111111111111111112",
+        "transaction": null,
+        "requestId": "01a24683-cbd2-75df-97ce-20069c904e1c",
+        "otherAmountThreshold": "5525182",
+        "swapMode": "ExactIn",
+        "slippageBps": 0,
+        "gasless": true,
+        "jitOptimized": false,
+        "signatureFeeLamports": 0,
+        "signatureFeePayer": null,
+        "prioritizationFeeLamports": 0,
+        "prioritizationFeePayer": null,
+        "rentFeeLamports": 0,
+        "rentFeePayer": null,
+        "swapType": "rfq",
+        "guaranteedPrice": true,
+        "quoteId": "fadce8c6-78e5-5bc1-af1c-1eb58cbe1a0e",
+        "maker": "5g1mPDQMYUc7ic4DwaSGHkvgdykbFZsjiswR8eKfdn8E",
+        "taker": null,
+        "platformFee": {
+          "feeBps": 2,
+          "feeMint": "So11111111111111111111111111111111111111112"
+        },
+        "inUsdValue": 5.523029927519419,
+        "outUsdValue": 5.5220106450078825,
+        "swapUsdValue": 5.5220106450078825,
+        "mode": "ultra",
+        "totalTime": 46
+      }
+    },
+    {
+      "observation_id": "82d2247c-7304-468e-af66-ffc2a32ef25c",
+      "timestamp_utc": "2026-12-05T14:02:55.289Z",
+      "input_mint": "So11111111111111111111111111111111111111112",
+      "output_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "input_amount_base_units": "1000000000",
+      "output_amount_base_units": "55336590",
+      "router": "jupiterz",
+      "fee_bps": 2,
+      "price_impact": "0.17711946236883458",
+      "route_plan": [
+        {
+          "swapInfo": {
+            "ammKey": "5g1mPDQMYUc7ic4DwaSGHkvgdykbFZsjiswR8eKfdn8E",
+            "label": "JupiterZ",
+            "inputMint": "So11111111111111111111111111111111111111112",
+            "outputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            "inAmount": "1000000000",
+            "outAmount": "55336590"
+          },
+          "percent": 100,
+          "bps": 10000,
+          "usdValue": 55.30482779362503
+        }
+      ],
+      "request_duration_ms": 798,
+      "http_status": 200,
+      "provider_error": null,
+      "data_completeness": "complete",
+      "unknown_fields": {
+        "feeMint": "So11111111111111111111111111111111111111112",
+        "transaction": null,
+        "requestId": "01a24683-d68f-751e-ac3b-8411813c83f9",
+        "otherAmountThreshold": "55336590",
+        "swapMode": "ExactIn",
+        "slippageBps": 0,
+        "gasless": true,
+        "jitOptimized": false,
+        "signatureFeeLamports": 0,
+        "signatureFeePayer": null,
+        "prioritizationFeeLamports": 0,
+        "prioritizationFeePayer": null,
+        "rentFeeLamports": 0,
+        "rentFeePayer": null,
+        "swapType": "rfq",
+        "guaranteedPrice": true,
+        "quoteId": "616e5f30-8fe6-5416-9ca4-e8ed6b1805a9",
+        "maker": "5g1mPDQMYUc7ic4DwaSGHkvgdykbFZsjiswR8eKfdn8E",
+        "taker": null,
+        "platformFee": {
+          "feeBps": 2,
+          "feeMint": "So11111111111111111111111111111111111111112"
+        },
+        "inUsdValue": 55.207045371673004,
+        "outUsdValue": 55.30482779362503,
+        "swapUsdValue": 55.30482779362503,
+        "mode": "ultra",
+        "totalTime": 46
+      }
+    },
+    {
+      "observation_id": "7b90a5e9-3663-4642-b28d-cba37b768057",
+      "timestamp_utc": "2026-12-05T14:03:00.483Z",
+      "input_mint": "So11111111111111111111111111111111111111112",
+      "output_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "input_amount_base_units": "10000000000",
+      "output_amount_base_units": "553229429",
+      "router": "metis",
+      "fee_bps": 2,
+      "price_impact": "-0.07103475909254978",
+      "route_plan": [
+        {
+          "swapInfo": {
+            "ammKey": "7DyH4hFA9KY2Uf3ZC2fUGP9ATsLqAEq3pUpyJPA2Mjft",
+            "label": "ZeroFi",
+            "inputMint": "So11111111111111111111111111111111111111112",
+            "outputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            "inAmount": "10000000000",
+            "outAmount": "553340097"
+          },
+          "percent": 100,
+          "bps": 10000,
+          "usdValue": 552.9118852681472
+        }
+      ],
+      "request_duration_ms": 2681,
+      "http_status": 200,
+      "provider_error": null,
+      "data_completeness": "complete",
+      "unknown_fields": {
+        "feeMint": "So11111111111111111111111111111111111111112",
+        "transaction": null,
+        "requestId": "01a24683-e8c6-7148-8bc5-aff036bb2596",
+        "swapType": "aggregator",
+        "otherAmountThreshold": "553229429",
+        "swapMode": "ExactIn",
+        "slippageBps": 0,
+        "platformFee": {
+          "feeBps": 2,
+          "feeMint": "So11111111111111111111111111111111111111112"
+        },
+        "signatureFeeLamports": 0,
+        "signatureFeePayer": null,
+        "prioritizationFeeLamports": 0,
+        "prioritizationFeePayer": null,
+        "rentFeeLamports": 0,
+        "rentFeePayer": null,
+        "gasless": false,
+        "jitOptimized": false,
+        "taker": null,
+        "guaranteedPrice": false,
+        "inUsdValue": 553.3049240880204,
+        "outUsdValue": 552.9118852681472,
+        "swapUsdValue": 552.9118852681472,
+        "mode": "ultra",
+        "totalTime": 48
+      }
+    }
+  ]
+}
