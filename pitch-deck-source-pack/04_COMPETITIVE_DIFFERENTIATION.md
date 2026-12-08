@@ -30,7 +30,7 @@ EXITIQ operates alongside — rather than attempting to replace — six establis
 | *"Is visible closing liquidity concentrated in just 3 price levels?"* | No | No | **Yes** — explicit Top-1 / Top-3 / Top-5 concentration % & position share of book |
 | *"What happens if price moves `-20%` AND visible book depth drops `-75%`?"* | No | No | **Yes** — 3 explicit directional adverse stress scenarios + illustrative single-position MM |
 | *"Does it require my wallet, signing, or trade execution?"* | Read-only | Wallet + execution required to act | **Strictly read-only** — zero wallet, zero signing, zero execution conflict |
-| *"Can I save a snapshot and verify what changed later?"* | Watchlists / price alerts | No | **Yes** — local SQLite snapshots + 7-metric on-demand `Reassess & Compare` diff |
+| *"Can I save a snapshot and verify what changed later?"* | Watchlists / price alerts | No | **Yes** — dual-mode snapshot persistence (browser `localStorage` on hosted Vercel; local SQLite locally) + 7-metric on-demand `Reassess & Compare` diff |
 
 ---
 

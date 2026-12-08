@@ -45,10 +45,11 @@
 
 ---
 
-## 6. Local SQLite Persistence & On-Demand Scope
+## 6. Dual-Mode Local Persistence & On-Demand Scope
 
-- **Localhost Single-Machine Storage:** Saved perpetual exit assessments are stored locally in `data/mvp/exitiq_mvp.sqlite` (`WAL` mode, bounded FIFO cap `250` rows). There are **no cloud user accounts**, **no multi-user authentication**, and **no cross-device sync**.
-- **Not Continuous Monitoring:** `Reassess & Compare` is strictly **on-demand** when triggered by the user. EXITIQ does **not** run background polling, WebSocket alert streams, or automated position monitoring.
+- **Hosted Vercel Demo (`https://exitiq-alpha.vercel.app`):** Runs strictly stateless (`storageMode: "stateless"`, zero server-side SQLite disk writes). Saved Perps and simulated Spot snapshots persist solely in the visitor's own browser `window.localStorage` (bounded FIFO cap `50`) with the explicit disclosure **`BROWSER LOCAL STORAGE · THIS DEVICE ONLY · NOT CLOUD STORAGE`**.
+- **Local Development (`npm run mvp:start`):** Saved snapshots are stored locally in `data/mvp/exitiq_mvp.sqlite` (`WAL` mode, bounded FIFO cap `250` rows).
+- **No Cloud Accounts or Continuous Monitoring:** In both modes, there are **no cloud user accounts**, **no cross-device sync**, and **no background polling/WebSocket alert streams**. `Reassess & Compare` is strictly **on-demand** when triggered by the user.
 
 ---
 

@@ -589,6 +589,7 @@ export function createMvpServer(
             data_source_mode: "SIMULATED_MOCK_DATA",
             is_simulated: true,
             live_api_enabled: false,
+            perps_live_api_enabled: true,
             rpc_enabled: false,
             wallet_enabled: false,
             execution_enabled: false,

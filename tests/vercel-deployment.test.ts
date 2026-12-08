@@ -472,4 +472,52 @@ describe("EXITIQ — Vercel Serverless Adapter, Stateless Storage & Security Reg
     expect(appJs).toContain("exitiq_browser_perps_snapshots_v1");
     expect(appJs).toContain("exitiq_browser_spot_assessments_v1");
   });
+
+  it("reports perps_live_api_enabled: true on GET /api/health while preserving all legacy Spot v0.1 fields in both stateless and local modes", async () => {
+    const { bundle: statelessBundle, handler: statelessHandler } =
+      createVercelHandler({
+        phoenixClient: createFixturePhoenixClient(),
+      });
+    const localBundle = createMvpServer({
+      dbPath: ":memory:",
+      phoenixClient: createFixturePhoenixClient(),
+    });
+
+    try {
+      const statelessHealth = await invokeHandler(statelessHandler, {
+        method: "GET",
+        url: "/api/health",
+        headers: { "x-vercel-forwarded-for": "198.51.100.77" },
+      });
+      expect(statelessHealth.status).toBe(200);
+      const sJson = JSON.parse(statelessHealth.bodyText);
+      expect(sJson.status).toBe("ok");
+      expect(sJson.perps_live_api_enabled).toBe(true);
+      expect(sJson.live_api_enabled).toBe(false);
+      expect(sJson.data_source_mode).toBe("SIMULATED_MOCK_DATA");
+      expect(sJson.is_simulated).toBe(true);
+      expect(sJson.rpc_enabled).toBe(false);
+      expect(sJson.wallet_enabled).toBe(false);
+      expect(sJson.execution_enabled).toBe(false);
+      expect(sJson.storage_mode).toBe("BROWSER_LOCAL_STORAGE_DEMO");
+      expect(sJson.storage.disclosure).toBe(BROWSER_STORAGE_DISCLOSURE);
+
+      const localHealth = await invokeHandler(localBundle.handleRequest, {
+        method: "GET",
+        url: "/api/health",
+        remoteAddress: "127.0.0.1",
+      });
+      expect(localHealth.status).toBe(200);
+      const lJson = JSON.parse(localHealth.bodyText);
+      expect(lJson.status).toBe("ok");
+      expect(lJson.perps_live_api_enabled).toBe(true);
+      expect(lJson.live_api_enabled).toBe(false);
+      expect(lJson.data_source_mode).toBe("SIMULATED_MOCK_DATA");
+      expect(lJson.storage_mode).toBe("LOCAL_SQLITE_SNAPSHOTS");
+      expect(lJson.storage.server_persistence_enabled).toBe(true);
+    } finally {
+      await statelessBundle.close();
+      await localBundle.close();
+    }
+  });
 });

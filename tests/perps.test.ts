@@ -356,6 +356,37 @@ describe("Phoenix Perps exit calculation engine (Long, Short, multi-size, stress
     expect("risk_score" in mediumLong).toBe(false);
     expect("overall_score" in mediumLong.resilience_assessment).toBe(false);
   });
+
+  it("uses direction-accurate -12% (Long) and +12% (Short) labels in the size_and_stress resilience dimension explanation", async () => {
+    const client = new PhoenixPerpsClient({
+      transport: createMockTransport(),
+      nowMs: () => 1_796_000_000_000,
+    });
+    const snapshot = await client.getMarketSnapshot("SOL");
+
+    const longRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 150_000, leverage: 5 },
+      snapshot,
+    );
+    const shortRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 150_000, leverage: 5 },
+      snapshot,
+    );
+
+    const longDim = longRes.resilience_assessment.dimensions.find(
+      (d) => d.key === "size_and_stress",
+    );
+    const shortDim = shortRes.resilience_assessment.dimensions.find(
+      (d) => d.key === "size_and_stress",
+    );
+
+    expect(longRes.stress_scenarios[1]!.stressed_mark_price).toBeCloseTo(88, 2);
+    expect(shortRes.stress_scenarios[1]!.stressed_mark_price).toBeCloseTo(112, 2);
+    expect(longDim?.explanation).toContain("-12% adverse shock");
+    expect(longDim?.explanation).not.toContain("+12% adverse shock");
+    expect(shortDim?.explanation).toContain("+12% adverse shock");
+    expect(shortDim?.explanation).not.toContain("-12% adverse shock");
+  });
 });
 
 describe("Phoenix Perps freshness, stale fallback, non-fatal funding, and failure modes", () => {

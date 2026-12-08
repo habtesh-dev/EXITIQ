@@ -13,9 +13,9 @@
 |---|---|
 | **1. Problem** | Aggregate market liquidity, TVL, and top-of-book spreads do not answer a trader's position-specific exit question. Closing a `$100k` or `$500k` Long requires walking resting **Bids** (Short → resting **Asks**), where book concentration and simultaneous price/depth stress determine real unwind cost. |
 | **2. Differentiation** | Unlike **market dashboards** (Birdeye, DEX Screener) that display aggregate pool stats and **swap aggregators** (Jupiter) built for single-shot execution conversion, EXITIQ is strictly read-only, position-specific, direction-aware, and transparent — exposing size sensitivity (`0.25×–4×`), Top-3 level concentration, adverse stress, and 5 traceable resilience dimensions with **no 0–100 risk score**. |
-| **3. Technical Proof** | Live read-only Phoenix Perpetuals REST integration (`115` active markets on `perp-api.phoenix.trade`), independently audited to **`0` delta** across 6 live test cases, backed by **`12/12` test files (`110/110` tests PASS)**, `tsc --noEmit` exit `0`, 11-step live browser E2E (`0` errors), and 7-viewport responsive QA (`0` overflow). |
-| **4. Why Solana** | Solana's high-throughput CLOB perpetuals (Phoenix) publish verifiable slot-anchored order books (`orderbook_slot`, `mark_price_slot`), while exit friction diverges sharply (`5.08×` at `$100k`) between deep benchmark markets (`SOL`) and thinner ecosystem perpetuals (`JUP`, `RAY`, long-tail markets). |
-| **5. Hackathon Contribution** | Explicitly separates pre-existing foundation (offline Spot simulator, Dec 5 Spike 02D archive, HTTP security harness) from everything **built specifically during this hackathon**: Phoenix read-only REST client & Zod schemas, deterministic Long/Short book-walk & stress engine, local SQLite snapshot persistence & 7-metric reassessment diff engine, Market Explorer + 6-screen institutional responsive UI, and automated Phoenix/persistence test suite. |
+| **3. Technical Proof** | Live read-only Phoenix Perpetuals REST integration (`115` active markets on `perp-api.phoenix.trade`) deployed publicly at `https://exitiq-alpha.vercel.app`, independently audited to **`0` delta** on live production (`2026-12-08 UTC`) and local (`2026-12-07 UTC`), backed by **`13/13` test files (`116/116` tests PASS)**, `tsc --noEmit` exit `0`, live Chromium E2E (`0` errors), and desktop/mobile responsive QA (`0` overflow). |
+| **4. Why Solana** | Solana's high-throughput CLOB perpetuals (Phoenix) publish verifiable slot-anchored order books (`orderbook_slot`, `mark_price_slot`), while exit friction diverges sharply (`5.08×`–`8.77×` observed at `$100k`) between deep benchmark markets (`SOL`) and thinner ecosystem perpetuals (`JUP`, `RAY`, long-tail markets). |
+| **5. Hackathon Contribution** | Explicitly separates pre-existing foundation (offline Spot simulator, Dec 5 Spike 02D archive, HTTP security harness) from everything **built specifically during this hackathon**: Phoenix read-only REST client & Zod schemas, deterministic Long/Short book-walk & stress engine, dual-mode snapshot persistence (local SQLite + Vercel stateless/browser `localStorage`) & 7-metric reassessment diff engine, Market Explorer + 6-screen institutional responsive UI, Vercel production deployment (`https://exitiq-alpha.vercel.app`), and automated Perps/Vercel test suites. |
 
 ---
 
@@ -45,7 +45,7 @@
   - **Configure Any Hypothetical Position:** Asset, Long or Short, Notional USD, Leverage or Collateral.
   - **Decision-First Exit Report:** Estimated Close Cost (`bps` & `USD`), VWAP Close, Visible Depth Coverage %, Top-3 Book Concentration, `0.25×–4×` Sensitivity Curve, and 3 Adverse-Market Stress Scenarios.
   - **5 Traceable Resilience Dimensions (No 0–100 Score):** Every card explains *Observed*, *Why it matters*, *Evidence* (Solana slot), and *Limitation*.
-  - **Save Locally & Reassess on Demand:** Persist snapshots in local SQLite and run a 7-metric change-detection diff against fresh live books.
+  - **Save Locally & Reassess on Demand:** Persist snapshots (in explicitly disclosed browser `localStorage` on hosted Vercel `https://exitiq-alpha.vercel.app`, or local SQLite locally) and run a 7-metric change-detection diff against fresh live books.
 - **Visuals:** `02_live_phoenix_market_explorer.png` & `04_exit_resilience_dimensions.png`
 
 ### Slide 4 — How It Works: Technical Architecture
@@ -61,7 +61,7 @@
     4. **Stress Analysis** *(Hypothetical adverse scenarios `±5% / ±12% / ±20%` + `-25% / -50% / -75%` depth)*
   - ↓
   - **Independent Exit-Risk Insights** *(Understand potential exit costs and risks before acting)*
-- **Technical Hardening Footnote:** Strict Zod validation, HTTPS `GET` allowlist, `3xx` redirect refusal, `LIVE` / `STALE CACHE` / `UNAVAILABLE` freshness state machine, `110/110` passing Vitest tests, `0` wallet/execution hooks.
+- **Technical Hardening Footnote:** Strict Zod validation, HTTPS `GET` allowlist, `3xx` redirect refusal, `LIVE` / `STALE CACHE` / `UNAVAILABLE` freshness state machine, `116/116` passing Vitest tests (`13/13` files), Vercel stateless serverless adapter (`api/[...route].ts`), `0` wallet/execution hooks.
 
 ### Slide 5 — Live Product: Genuine Screenshots & Verified Numerical Proof
 - **Headline:** **Verified Live Phoenix Results (`2026-12-07 UTC`)**
@@ -75,7 +75,7 @@
 | **JUP · Long** (Bids) | `$100,000` | `#478696340` (`18:57Z`) | `$0.2009` | **`50.29 bps`** (`$502.85`) | `100.0%` (`8` lvls) | **`5.08×`** cost of `$100k` SOL Long (`9.89 bps`) |
 | **JUP · Long** (Bids) | `$5,000,000` | `#478678484` (`17:53Z`) | `$0.198921` | **`165.89 bps`** (`$8,034.40`) | **`9.68%` (Partial)** | Book exhausted across all `275` levels |
 
-- **Verification Badges:** Independent recomputation **`0` delta** · **`110/110` tests PASS** · **7-viewport responsive QA PASS (`0` errors, `0` overflow)**.
+- **Verification Badges:** Live Vercel URL (`https://exitiq-alpha.vercel.app`) · Independent recomputation **`0` delta** (re-verified `2026-12-08 UTC`: `SOL` Long `6.87 bps`, `SOL` Short `8.41 bps`, `JUP` Long `60.26 bps` = `8.77×`) · **`116/116` tests PASS (`13/13` files)** · **Responsive QA PASS (`0` errors, `0` overflow)**.
 - **Visuals:** `01_live_sol_perps_workspace.png`, `03_stress_and_sensitivity.png`, `05_reassessment_change_detection.png`
 
 ### Slide 6 — Differentiation & Why Solana
@@ -95,7 +95,7 @@
 - **What We Built During This Hackathon (Verified Today):**
   - Live read-only Phoenix Perpetuals REST client (`115` markets) + Zod validation + freshness/stale/unavailable state machine.
   - Deterministic Long/Short book-walk, VWAP, depth ladder, Top-3 concentration, `0.25×–4×` sensitivity, and 3-scenario adverse stress engine.
-  - Local SQLite snapshot storage + 7-metric on-demand Reassessment & Change Detection diff engine.
+  - Dual-mode snapshot persistence (local SQLite locally; explicitly disclosed browser `localStorage` on hosted Vercel `https://exitiq-alpha.vercel.app`) + 7-metric on-demand Reassessment & Change Detection diff engine.
   - Responsive 6-screen institutional web workspace verified across 7 desktop/tablet/mobile viewports.
 - **Roadmap (Clearly Framed as Future Work — Not Yet Built):**
   1. **Multi-Venue Perpetuals Coverage:** Expand read-only adapters beyond Phoenix to additional Solana perpetual venues (e.g., Drift, Jupiter Perps) for cross-venue exit comparison.
@@ -117,7 +117,7 @@
 > During this hackathon, we built a live read-only integration with **Phoenix Perpetuals' public REST API** covering all 115 active markets. When a trader selects a market, direction, notional size, and leverage, EXITIQ's deterministic engine walks the exact closing side of the live slot-anchored order book. It computes closing VWAP, total friction including Phoenix's verified taker fee, visible depth coverage, Top-3 level concentration, a `0.25×` to `4×` size-sensitivity curve, and three adverse-market stress scenarios — presented across five traceable dimensions with **no synthetic 0-to-100 risk score**.
 >
 > **[Slide 5 — 1:05–1:30]**  
-> Here is live verified output from Phoenix today. Scaling a SOL Long from `$50,000` to `$500,000` increases closing friction from `8.71` to `14.42` basis points — `$43` to `$721`. At `$100,000` notional, closing a JUP Long costs `50.29` basis points — over five times more than SOL. And at `$5 million` on JUP, EXITIQ explicitly flags that visible depth covers just `9.68%` of the exit across all 275 resting levels. Users can also save snapshots locally in SQLite and run on-demand reassessment diffs to see exactly what changed.
+> EXITIQ is live today at `exitiq-alpha.vercel.app`. On live Phoenix books, scaling a SOL Long from `$50,000` to `$500,000` increases closing friction from `8.71` to `14.42` basis points — `$43` to `$721`. At `$100,000` notional, closing a JUP Long costs `50` to `60` basis points — five to nearly nine times more than SOL. And at `$5 million` on JUP, EXITIQ explicitly flags that visible depth covers just `9.68%` of the exit across all 275 resting levels. Users can also save snapshots locally in browser storage on the hosted demo (or SQLite locally) and run on-demand reassessment diffs to see exactly what changed.
 >
 > **[Slide 6 & Slide 7 — 1:30–2:00]**  
-> Unlike market screeners or swap aggregators optimized for trade conversion, EXITIQ is an independent pre-trade risk layer built for Solana's high-velocity CLOB ecosystem — verified by `110` passing automated tests, zero-delta math audits, and seven-viewport browser QA. Next, we plan to expand read-only adapters across additional Solana perpetual venues and direct on-chain pool liquidity so traders, vaults, and treasuries always know their exit before they need it. Thank you.
+> Unlike market screeners or swap aggregators optimized for trade conversion, EXITIQ is an independent pre-trade risk layer built for Solana's high-velocity CLOB ecosystem — verified by `116` passing automated tests, zero-delta math audits, and responsive live browser QA. Next, we plan to expand read-only adapters across additional Solana perpetual venues and direct on-chain pool liquidity so traders, vaults, and treasuries always know their exit before they need it. Thank you.

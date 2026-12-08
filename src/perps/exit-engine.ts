@@ -672,7 +672,7 @@ export function evaluatePerpsExitResilience(
         size2x?.total_estimated_exit_friction_bps !== undefined
           ? `2× size: ${size2x.total_estimated_exit_friction_bps} bps`
           : `2× cov: ${size2x?.coverage_pct ?? 0}%`,
-      explanation: `Under a hypothetical -12% adverse shock with 50% thinner depth, visible coverage is ${sharpStress.stressed_coverage_pct}% and illustrative single-position equity is $${sharpStress.stressed_estimated_equity_usd.toLocaleString("en-US")}.`,
+      explanation: `Under a hypothetical ${req.side === "long" ? "-12%" : "+12%"} adverse shock with 50% thinner depth, visible coverage is ${sharpStress.stressed_coverage_pct}% and illustrative single-position equity is $${sharpStress.stressed_estimated_equity_usd.toLocaleString("en-US")}.`,
     },
     {
       key: "data_freshness",

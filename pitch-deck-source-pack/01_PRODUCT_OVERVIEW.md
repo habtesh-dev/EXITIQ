@@ -3,7 +3,9 @@
 **Source Pack Component:** `01_PRODUCT_OVERVIEW.md`  
 **Prepared For:** 7-Slide Hackathon Pitch Deck (Google NotebookLM Source Pack)  
 **Product Name:** EXITIQ — Independent Exit Intelligence  
-**Current Verified Build:** Live Read-Only Phoenix Perpetuals Exit Intelligence MVP + Separated Offline Simulated Spot Simulator + Read-Only Historical Spike 02D Research Archive  
+**Live Production Demo:** `https://exitiq-alpha.vercel.app`  
+**GitHub Repository:** `https://github.com/habtesh-dev/EXITIQ`  
+**Current Verified Build:** Live Read-Only Phoenix Perpetuals Exit Intelligence MVP (Vercel Hosted Dual-Mode + Local SQLite) + Separated Offline Simulated Spot Simulator + Read-Only Historical Spike 02D Research Archive  
 **Primary Evidence References:** `README.md`, `LIVE_DATA_VERIFICATION.md`, `EXITIQ_MVP_USER_FLOW.md`, `FINAL_LIVE_MVP_ACCEPTANCE.md`, `reports/PERPS_HACKATHON_IMPLEMENTATION.md`
 
 ---
@@ -43,7 +45,7 @@ EXITIQ is built for participants who care about **exit feasibility before capita
 
 - **Active Solana Perpetuals Traders:** Sizing leveraged Long or Short positions across deep (`SOL`, `BTC`, `ETH`) and thinner ecosystem perpetuals (`JUP`, `RAY`, long-tail markets) and checking closing cost across size brackets before entering.
 - **DeFi Funds, Vault Operators & On-Chain Treasuries:** Evaluating whether a position size is proportional to visible closing-side book depth and stress-testing unwind friction under adverse shocks.
-- **Market-Risk Analysts & Protocol Researchers:** Comparing liquidity structure across markets, saving point-in-time snapshots locally in SQLite, and running on-demand reassessments to observe how closing cost, spread, depth, and concentration shift between Solana slots.
+- **Market-Risk Analysts & Protocol Researchers:** Comparing liquidity structure across markets, saving point-in-time snapshots (locally in SQLite during local development, or in browser `localStorage` on the hosted Vercel demo), and running on-demand reassessments to observe how closing cost, spread, depth, and concentration shift between Solana slots.
 
 *(Note: Target user segments reflect product design intent; EXITIQ has zero claimed commercial customers, partnerships, or revenue at this hackathon stage.)*
 
@@ -55,7 +57,7 @@ EXITIQ is built for participants who care about **exit feasibility before capita
 |---|---|
 | **Product Category** | Independent Pre-Trade & Point-in-Time Exit-Risk Intelligence |
 | **Primary Live Workspace** | **Perps Exit (Live)** + **Market Explorer** (`115` live active Phoenix Perpetuals markets via `perp-api.phoenix.trade`) |
-| **Workflow Architecture** | 6-stage product workflow: Market Discovery → Live Conditions Inspector → Position Builder → Decision-First Exit Report (5 tabs) → Local SQLite Snapshot History → On-Demand Reassessment & Change Detection Diff |
+| **Workflow Architecture** | 6-stage product workflow: Market Discovery → Live Conditions Inspector → Position Builder → Decision-First Exit Report (5 tabs) → Dual-Mode Snapshot History (local SQLite locally; `BROWSER LOCAL STORAGE · THIS DEVICE ONLY · NOT CLOUD STORAGE` on Vercel) → On-Demand Reassessment & Change Detection Diff |
 | **Custody & Execution Model** | Strictly **Read-Only** — zero wallet connection, zero private keys, zero transaction building, zero trade execution |
 | **Methodology Philosophy** | Deterministic book-walking & stress math + traceable 5-dimension qualitative resilience (**no synthetic 0–100 risk score**, **no AI/ML black box**) |
 | **Secondary / Preserved Modules** | Clearly separated **Spot Exit (Simulated Mock Data Only)** and **Historical Research (Archived Spike 02D, 2026-12-05 UTC)** |
@@ -67,5 +69,5 @@ EXITIQ is built for participants who care about **exit feasibility before capita
 1. **Position-Specific Closing-Side Intelligence (Not Generic Market Stats):** Every calculation is anchored to the user's exact **asset, direction (Long → Bids, Short → Asks), notional size, and leverage/collateral**.
 2. **Multi-Size Sensitivity & Adverse Stress Built In:** Automatically evaluates `0.25×`, `0.5×`, `1×`, `2×`, and `4×` position scales alongside 3 explicit adverse-market stress scenarios combining directional price shocks (`±5%`, `±12%`, `±20%`) with visible book-depth haircuts (`-25%`, `-50%`, `-75%`).
 3. **No Opaque 0–100 Risk Score:** Instead of collapsing liquidity, cost, concentration, stress, and freshness into one arbitrary number, EXITIQ surfaces **5 traceable resilience dimensions**, each structured across 4 explicit lenses: **Observed**, **Why it matters**, **Evidence** (Solana slot & level count), and **Limitation**.
-4. **Honest Data Provenance & Freshness Discipline:** Distinguishes `LIVE PHOENIX`, `STALE CACHE`, `UNAVAILABLE`, `LOCAL SQLITE SNAPSHOTS`, `SIMULATED MOCK DATA ONLY`, and `HISTORICAL EXPERIMENT ARCHIVE (2026-12-05 UTC)` with explicit badges and disclosures — never fabricating volume, open interest, or guaranteed fills.
-5. **On-Demand Snapshot Persistence & Change Detection:** Traders can save validated snapshots locally in SQLite and run `Reassess & Compare` to see a 7-metric signed delta table showing exactly how close cost, depth, spread, concentration, slot, and stress outcomes changed between observations.
+4. **Honest Data Provenance & Freshness Discipline:** Distinguishes `LIVE PHOENIX`, `STALE CACHE`, `UNAVAILABLE`, `BROWSER LOCAL STORAGE · THIS DEVICE ONLY · NOT CLOUD STORAGE` (hosted Vercel) / `LOCAL SQLITE SNAPSHOTS` (local dev), `SIMULATED MOCK DATA ONLY`, and `HISTORICAL EXPERIMENT ARCHIVE (2026-12-05 UTC)` with explicit badges and disclosures — never fabricating volume, open interest, or guaranteed fills.
+5. **On-Demand Snapshot Persistence & Change Detection:** Traders can save validated point-in-time snapshots (browser `localStorage` on hosted Vercel or local SQLite locally) and run `Reassess & Compare` to see a 7-metric signed delta table showing exactly how close cost, depth, spread, concentration, slot, and stress outcomes changed between observations.

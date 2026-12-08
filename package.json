@@ -2,7 +2,7 @@
   "name": "exitiq-mvp-v0-1",
   "version": "0.1.0",
   "private": true,
-  "description": "EXITIQ MVP v0.1: Independent Solana Exit-Sensitivity Intelligence (offline simulated mode + read-only Historical Technical Spike 02D archive).",
+  "description": "EXITIQ: Independent read-only Solana exit-risk intelligence (live Phoenix Perpetuals REST integration, offline simulated Spot module, and archived Spike 02D research).",
   "type": "module",
   "engines": {
     "node": ">=22.5.0"

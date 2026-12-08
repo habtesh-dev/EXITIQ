@@ -2,7 +2,7 @@
 
 **Source Pack Component:** `02_LIVE_PERPS_TECHNOLOGY.md`  
 **Prepared For:** 7-Slide Hackathon Pitch Deck (Google NotebookLM Source Pack)  
-**Primary Code & Evidence References:** `src/perps/phoenix-client.ts`, `src/perps/exit-engine.ts`, `src/perps/phoenix.schema.ts`, `src/mvp/server.ts`, `src/mvp/database.ts`, `reports/PHOENIX_INTEGRATION_EVIDENCE.md`, `LIVE_DATA_VERIFICATION.md`
+**Primary Code & Evidence References:** `src/perps/phoenix-client.ts`, `src/perps/exit-engine.ts`, `src/perps/phoenix.schema.ts`, `src/mvp/server.ts`, `src/mvp/database.ts`, `api/[...route].ts`, `vercel.json`, `reports/PHOENIX_INTEGRATION_EVIDENCE.md`, `LIVE_DATA_VERIFICATION.md`
 
 ---
 
@@ -123,7 +123,7 @@ EXITIQ re-runs `walkOrderBookForClose()` deterministically across 5 size multipl
 
 ### 3.4 Visible Depth Ladder & Liquidity Concentration
 - **Distance-from-Mid Depth Bands:** Computes cumulative closing-side USD depth and position coverage within `10`, `25`, `50`, `100`, and `250 bps` from mid-price, plus full visible book depth.
-- **Top-1 / Top-3 / Top-5 Concentration:** Sorts all resting closing-side price levels by USD notional descending and calculates the share of total visible closing-side book held by the **1, 3, and 5 largest price levels**, plus `position_share_of_visible_book_pct`. Classifies concentration qualitatively (`DISPERSED`, `MODERATE`, `HIGH`, `EXTREME`) without hiding raw percentages.
+- **Top-1 / Top-3 / Top-5 Concentration:** Sorts all resting closing-side price levels by USD notional descending and calculates the share of total visible closing-side book held by the **1, 3, and 5 largest price levels**, plus `position_share_of_visible_book_pct`. Classifies concentration qualitatively (`THIN_BOOK`, `HIGH_TOP_LEVEL_CONCENTRATION`, `MODERATE_CONCENTRATION`, `DISPERSED_BOOK`) without hiding raw percentages.
 
 ### 3.5 Adverse-Market Stress Analysis
 Applies 3 explicit, hypothetical simultaneous shock scenarios to the live closing book:
@@ -134,9 +134,10 @@ Applies 3 explicit, hypothetical simultaneous shock scenarios to the live closin
 - **Short Positions:** Identical depth haircuts (`-25%`, `-50%`, `-75%`) paired with **upside adverse price moves** (`+5%`, `+12%`, `+20%`).
 - **Illustrative Single-Position Maintenance Margin:** Derived solely from Phoenix's verified `maxLeverage` and `riskFactors.maintenanceBps` (`MMR = (1 / maxLeverage) × (maintenanceBps / 10,000)`), assuming `100%` USDC collateral, zero other positions, and zero unsettled funding. Explicitly disclosed as **illustrative only — NOT an official Phoenix unified cross-margin liquidation price**.
 
-### 3.6 Local Persistence & On-Demand Reassessment (`src/mvp/database.ts`)
-- Local SQLite database (`data/mvp/exitiq_mvp.sqlite`, `WAL` mode, bounded FIFO cap `250` rows) stores user-requested snapshots (`POST /api/perps/assessments?save=1`) in table `perps_assessments`.
-- Supports `GET /api/perps/assessments`, `GET /api/perps/assessments/:id`, and client-side 7-metric signed change-detection diffs (`Reassess & Compare` and A-B saved comparison).
+### 3.6 Dual-Mode Persistence & On-Demand Reassessment (`src/mvp/database.ts`, `api/[...route].ts`, `public/app.js`)
+- **Local Development Mode (`npm run mvp:start`):** Local SQLite database (`data/mvp/exitiq_mvp.sqlite`, `WAL` mode, bounded FIFO cap `250` rows) stores user-requested snapshots (`POST /api/perps/assessments?save=1`) in table `perps_assessments`.
+- **Hosted Vercel Production Mode (`https://exitiq-alpha.vercel.app`):** `api/[...route].ts` runs in explicit stateless mode (`storageMode: "stateless"`, zero disk writes on Vercel's read-only filesystem). Saved Perps and Spot snapshots persist strictly in the visitor's browser `window.localStorage` (bounded FIFO cap `50`) with the visible disclosure **`BROWSER LOCAL STORAGE · THIS DEVICE ONLY · NOT CLOUD STORAGE`**.
+- Both modes support client-side 7-metric signed change-detection diffs (`Reassess & Compare` and A-B saved comparison).
 
 ---
 
@@ -144,4 +145,4 @@ Applies 3 explicit, hypothetical simultaneous shock scenarios to the live closin
 
 - **Live Exchange REST API vs. Direct On-Chain RPC:** Live perpetuals data originates from Phoenix's public REST API (`perp-api.phoenix.trade`) stamped with Solana slot numbers (`orderbook_slot`, `mark_price_slot`). EXITIQ does **not** currently query raw Solana RPC validator nodes directly.
 - **Arithmetic Precision Scope:** Phoenix REST returns floating-point `[price, size]` book tuples (`exit-engine.ts` uses deterministic rounded floating-point math verified to `0` delta). The separate offline Spot simulator (`src/mvp/simulator.ts`) uses strict `BigInt` atomic integer arithmetic.
-- **Security Guardrails (`src/mvp/server.ts`):** Localhost-bound (`127.0.0.1`), strict CSP (`default-src 'self'`), `64 KiB` body cap (`HTTP 413`), Content-Type enforcement (`HTTP 415`), same-origin POST validation (`HTTP 403`), bounded sliding-window rate limits (`10/min` write, `60/min` read), and hard `HTTP 403` blocks on `/execute`, `/wallet`, `/sign`, `/trade`.
+- **Security Guardrails (`src/mvp/server.ts`, `api/[...route].ts`, `vercel.json`):** Loopback-bound (`127.0.0.1`) locally and stateless read-only serverless on Vercel (`https://exitiq-alpha.vercel.app`), strict CSP (`default-src 'self'`), `64 KiB` body cap (`HTTP 413`), Content-Type enforcement (`HTTP 415`), same-origin POST validation (`HTTP 403`), bounded sliding-window rate limits (`10/min` write, `60/min` read; proxy-aware via `x-vercel-forwarded-for` only on Vercel), and hard `HTTP 403` blocks on `/execute`, `/build`, `/submit`, `/sign`, `/wallet`.

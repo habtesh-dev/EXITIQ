@@ -38,22 +38,23 @@ All numbers below are **fresh, verified live outputs** collected from EXITIQ's l
 | `17:53:37Z` | **JUP · Long** | **`$5,000,000`** (`2×`) | `#478678484` | `$0.2023` | `$0.198921` | **`+165.89 bps`** (`$8,034.40` on filled portion) | **`9.68%` (Partial Book Exhausted)** (`275` lvls) |
 
 **Headline Takeaway for Slide 5:**
-- At identical `$100,000` notional, closing `JUP` on Phoenix (`+50.29 bps` / `$502.85`) costs **`5.08×` more** than closing `SOL` (`+9.89 bps` / `$98.87`).
+- At identical `$100,000` notional on `2026-12-07`, closing `JUP` on Phoenix (`+50.29 bps` / `$502.85`) cost **`5.08×` more** than closing `SOL` (`+9.89 bps` / `$98.87`).
+- Independently re-verified on the **live Vercel production deployment** (`https://exitiq-alpha.vercel.app`, `2026-12-08T14:01:25Z`, exact **`0` delta** against raw Phoenix order books): `$100,000` `SOL` Long (`Slot #479018020`) = **`6.87 bps`** (VWAP `$59.714858`), `$100,000` `SOL` Short (`Slot #479018020`) = **`8.41 bps`** (VWAP `$59.764336`), and `$100,000` `JUP` Long (`Slot #479018028`) = **`60.26 bps`** (VWAP `$0.197418`, **`8.77×`** SOL Long friction).
 - When a position exceeds visible book depth (`$5M` on `JUP`), EXITIQ explicitly flags **`Partial Visible Book Depth` (`9.68%` covered across all `275` resting levels)** instead of pretending an instant fill exists.
 
 ---
 
 ## 2. Automated Verification: Tests, Typecheck, Syntax & Dataset Integrity
 
-All checks were executed after the final MVP code edits on `2026-12-07`:
+All checks were re-executed on `2026-12-08` across both the local codebase and the live production deployment (`https://exitiq-alpha.vercel.app`):
 
 | Verification Check | Command | Result | Scope |
 |---|---|:---:|---|
-| JavaScript Syntax Check | `node --check public/app.js` | **PASS (exit 0)** | Entire frontend application bundle (`4,580+` lines) |
-| TypeScript Strict Typecheck | `npm run typecheck` (`tsc --noEmit`) | **PASS (exit 0)** | All `src/` & `tests/` TypeScript modules |
-| Full Automated Test Suite | `npm test` (`vitest run`) | **PASS (`12/12` files, `110/110` tests)** | Phoenix client & security guardrails (`10` tests), SQLite perps persistence, HTTP `413`/`415`/`403`/`503` hardening, UI contracts, Spot simulator, Spike 02A–02D math |
+| JavaScript Syntax Check | `node --check public/app.js` & `public/dashboard-utils.js` | **PASS (exit 0)** | Entire frontend application bundle (`4,870+` lines) |
+| TypeScript Strict Typecheck & Build | `npm run typecheck` & `npm run build` | **PASS (exit 0)** | All `src/`, `api/`, & `tests/` TypeScript modules |
+| Full Automated Test Suite | `npm test` (`vitest run`) | **PASS (`13/13` files, `116/116` tests)** | Phoenix client & security guardrails (`11` tests), Vercel stateless/proxy/health suite (`5` tests), SQLite persistence, HTTP `413`/`415`/`403`/`503` hardening, UI contracts, Spot simulator, Spike 02A–02D math |
 | Historical Dataset Integrity | SHA-256 checksum audit on `data/` | **PASS (`18/18` bit-for-bit unchanged)** | All Spike 01, 02A, 02B, and 02D CSV/JSON archives preserved untouched |
-| Static Read-Only Security Audit | Repo scan + live HTTP route probes | **PASS (`0` forbidden primitives)** | `0` wallet/signing/execution references; `/execute` & `/wallet` return `HTTP 403`; unknown `walletAddress` field returns `HTTP 400` |
+| Live Production & Security Audit | Live HTTPS + Chromium CDP on `https://exitiq-alpha.vercel.app` | **PASS (`0` console/JS/network errors)** | `115` live Phoenix markets, `0`-delta live math checks, `0 px` overflow on desktop (`1440×900`) & mobile (`390×844`), `HTTP 403` on `/execute` & `/wallet` & cross-origin POST, `HTTP 400` on unknown `walletAddress` field, strict CSP & headers |
 
 ---
 
@@ -78,6 +79,6 @@ All six PNG screenshots below were captured directly from the live running EXITI
 | `pitch-deck-source-pack/screenshots/03_stress_and_sensitivity.png` | **Slide 3 / Slide 5** | `Stress Scenarios` tab with explicit amber `Modeled Stress vs. Live Observations` banner, 3 adverse scenarios (`Mild -5%/-25%`, `Sharp -12%/-50%`, `Severe -20%/-75%`), illustrative single-position MM transition (`Above` → `Below Illustrative MM`), and `Phoenix Cross-Margin Disclosure`. |
 | `pitch-deck-source-pack/screenshots/04_exit_resilience_dimensions.png` | **Slide 3 / Slide 4** | `Exit Resilience` tab showing `NO 0–100 SCORE` badge and all `5` traceable dimension cards structured by `Observed`, `Why it matters`, `Evidence`, and `Limitation`. |
 | `pitch-deck-source-pack/screenshots/05_reassessment_change_detection.png` | **Slide 5** | `Reassessment & Change Detection` diff panel showing `IDENTICAL POSITION INPUTS · MARKET CHANGE ONLY`, 7-metric comparison table (Close Cost, Coverage, Spread, Close-Side Liquidity, Top-3 Concentration, Freshness/Slot, Severe Stress), and on-demand disclosure. |
-| `pitch-deck-source-pack/screenshots/06_saved_local_sqlite_snapshots.png` | **Slide 5 / Slide 7** | `Saved Assessments & Change Detection` screen displaying explicit `LOCAL SQLITE SNAPSHOTS` banner (`data/mvp/exitiq_mvp.sqlite`, cap `250`, not cloud / not continuous monitoring), `3` persisted live/stale snapshots with `Open` and `Reassess & Compare` actions, plus secondary links to Historical Research and Spot Simulator. |
+| `pitch-deck-source-pack/screenshots/06_saved_local_sqlite_snapshots.png` | **Slide 5 / Slide 7** | `Saved Assessments & Change Detection` screen captured in **local SQLite mode** (`LOCAL SQLITE SNAPSHOTS` banner, `3` persisted snapshots with `Open` and `Reassess & Compare` actions). *Note: On the hosted Vercel demo (`https://exitiq-alpha.vercel.app`), this identical screen explicitly displays `BROWSER LOCAL STORAGE · THIS DEVICE ONLY · NOT CLOUD STORAGE`.* |
 
-*(Additional non-live brand vector assets in `public/`: `public/favicon.svg`, `public/assets/exit-iq-logo-light.svg`, `public/assets/exit-iq-logo-dark.svg`, `public/assets/exit-iq-mark.svg`.)*
+*(Additional non-live brand vector assets in `public/`: `public/favicon.svg`, `public/favicon.ico`, `public/assets/exit-iq-logo.svg`, `public/assets/exit-iq-mark.svg`, `public/assets/exit-iq-mark-dark.svg`.)*
