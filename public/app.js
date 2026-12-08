@@ -59,7 +59,7 @@
     savedPerpsList: [],
     savedSelectedIds: [],
     savedComparison: null,
-    storageMode: "LOCAL_SQLITE_SNAPSHOTS", // "LOCAL_SQLITE_SNAPSHOTS" | "BROWSER_LOCAL_STORAGE_DEMO"
+    storageMode: "PENDING", // "PENDING" | "LOCAL_SQLITE_SNAPSHOTS" | "BROWSER_LOCAL_STORAGE_DEMO"
   };
 
   const BROWSER_PERPS_STORAGE_KEY = "exitiq_browser_perps_snapshots_v1";
@@ -70,6 +70,10 @@
 
   function isBrowserStorageMode() {
     return state.storageMode === "BROWSER_LOCAL_STORAGE_DEMO";
+  }
+
+  function isLocalSqliteMode() {
+    return state.storageMode === "LOCAL_SQLITE_SNAPSHOTS";
   }
 
   function readBrowserStorageArray(key) {
@@ -194,7 +198,7 @@
             They are point-in-time records — <strong>not</strong> cloud storage, <strong>not</strong> shared across devices, and <strong>not</strong> continuously monitored.
           </span>
         `;
-      } else {
+      } else if (isLocalSqliteMode()) {
         el.savedStorageNotice.innerHTML = `
           <span class="badge badge-historical">LOCAL SQLITE SNAPSHOTS</span>
           <span>
@@ -202,12 +206,29 @@
             They are point-in-time records — <strong>not</strong> cloud account storage and <strong>not</strong> continuously monitored.
           </span>
         `;
+      } else {
+        el.savedStorageNotice.innerHTML = `
+          <span class="badge badge-historical">CHECKING STORAGE MODE</span>
+          <span>
+            Saved assessments are point-in-time local records — <strong>not</strong> cloud account storage and <strong>not</strong> continuously monitored.
+          </span>
+        `;
       }
     }
     if (el.historyStorageCaption) {
       el.historyStorageCaption.textContent = isBrowserStorageMode()
         ? `${BROWSER_STORAGE_DISCLOSURE} — simulated records stored in this browser only.`
-        : "Stored locally in bounded SQLite history (read-only simulated records).";
+        : isLocalSqliteMode()
+          ? "Stored locally in bounded SQLite history (read-only simulated records)."
+          : "Point-in-time saved simulated records (this device only — not cloud storage).";
+    }
+    const perpsSaveBtn = document.getElementById("perps-save-btn");
+    if (perpsSaveBtn) {
+      perpsSaveBtn.title = isBrowserStorageMode()
+        ? `Save this validated snapshot (${BROWSER_STORAGE_DISCLOSURE})`
+        : isLocalSqliteMode()
+          ? "Save this validated snapshot to local SQLite history"
+          : "Save this validated point-in-time snapshot locally";
     }
     if (state.activeView === "saved") {
       syncTopModeBanner("saved");
@@ -422,7 +443,9 @@
       } else if (isSaved) {
         el.topModeBannerTitle.textContent = isBrowserStorageMode()
           ? BROWSER_STORAGE_DISCLOSURE
-          : "LOCAL SQLITE SNAPSHOTS · SAVED EXIT ASSESSMENTS";
+          : isLocalSqliteMode()
+            ? "LOCAL SQLITE SNAPSHOTS · SAVED EXIT ASSESSMENTS"
+            : "SAVED EXIT SNAPSHOTS · POINT-IN-TIME HISTORY";
       } else if (isOverview) {
         el.topModeBannerTitle.textContent =
           "EXITIQ · INDEPENDENT SOLANA EXIT INTELLIGENCE";
@@ -447,7 +470,9 @@
       } else if (isSaved) {
         el.topModeBannerDetail.textContent = isBrowserStorageMode()
           ? "Point-in-time snapshots stored in this browser's localStorage only · Not cloud storage · Compare on demand, not continuous monitoring"
-          : "Point-in-time assessments saved locally in SQLite · Compare with a fresh live Phoenix reassessment on demand · Not continuous monitoring";
+          : isLocalSqliteMode()
+            ? "Point-in-time assessments saved locally in SQLite · Compare with a fresh live Phoenix reassessment on demand · Not continuous monitoring"
+            : "Point-in-time saved snapshots · Not cloud storage · Compare with a fresh live Phoenix reassessment on demand";
       } else if (isOverview) {
         el.topModeBannerDetail.textContent =
           "Primary Live Phoenix Perps workspace · Secondary offline Spot simulator & audited Spike 02D archive · Read-only, zero execution";
@@ -504,8 +529,10 @@
         el.topLivePill.textContent = "PHOENIX API: LIVE (READ-ONLY)";
       } else if (isSaved) {
         el.topLivePill.textContent = isBrowserStorageMode()
-          ? "BROWSER STORAGE · THIS DEVICE ONLY"
-          : "LOCAL SQLITE · POINT-IN-TIME";
+          ? "BROWSER LOCAL STORAGE · THIS DEVICE ONLY"
+          : isLocalSqliteMode()
+            ? "LOCAL SQLITE · POINT-IN-TIME"
+            : "SAVED · POINT-IN-TIME";
       } else if (isOverview) {
         el.topLivePill.textContent = "LIVE PHOENIX + ARCHIVE";
       } else if (isPerpsStale) {
@@ -523,8 +550,11 @@
       document.title =
         "EXITIQ — Live Perpetual Position Exit Intelligence (Phoenix Read-Only)";
     } else if (isSaved) {
-      document.title =
-        "EXITIQ — Saved Assessments & Change Detection (Local SQLite)";
+      document.title = isBrowserStorageMode()
+        ? "EXITIQ — Saved Assessments & Change Detection (Browser Local Storage)"
+        : isLocalSqliteMode()
+          ? "EXITIQ — Saved Assessments & Change Detection (Local SQLite)"
+          : "EXITIQ — Saved Assessments & Change Detection";
     } else if (isOverview) {
       document.title =
         "EXITIQ — Independent Solana Exit Intelligence (Overview)";
@@ -2895,7 +2925,7 @@
         why: "Closing liquidity depends on position direction — if visible orders on your closing side fall short of your size, a full exit requires resting limit orders or waiting for replenishment.",
         limitation: "Point-in-time resting Phoenix book depth; quotes can cancel or reprice before an order lands.",
       },
-      close_cost: {
+      estimated_close_cost: {
         why: "Combines half-spread, order-book walk impact, and Phoenix's verified taker fee so you see realistic friction before scaling.",
         limitation: "Deterministic book-walk estimate — does not include latency, queue priority, MEV, or realized slippage.",
       },
@@ -3300,7 +3330,13 @@
             <button type="button" id="perps-reassess-btn" class="btn btn-secondary btn-compact" title="Fetch a fresh live Phoenix snapshot for this exact position and compare what changed">
               Reassess &amp; Compare
             </button>
-            <button type="button" id="perps-save-btn" class="btn btn-secondary btn-compact" title="Save this validated snapshot to local SQLite history">
+            <button type="button" id="perps-save-btn" class="btn btn-secondary btn-compact" title="${esc(
+              isBrowserStorageMode()
+                ? `Save this validated snapshot (${BROWSER_STORAGE_DISCLOSURE})`
+                : isLocalSqliteMode()
+                  ? "Save this validated snapshot to local SQLite history"
+                  : "Save this validated point-in-time snapshot locally",
+            )}">
               Save Snapshot
             </button>
             <button type="button" id="perps-copy-summary-btn" class="btn btn-secondary btn-compact">
@@ -4067,6 +4103,10 @@
             .map(buildBrowserPerpsSummary)
             .filter((item) => !symbolFilter || item.symbol === symbolFilter);
         } else {
+          if (state.storageMode === "PENDING") {
+            state.storageMode = "LOCAL_SQLITE_SNAPSHOTS";
+            syncStorageDisclosures();
+          }
           items = Array.isArray(data.assessments) ? data.assessments : [];
         }
       }
@@ -4093,8 +4133,10 @@
 
       if (items.length === 0) {
         const storageDesc = isBrowserStorageMode()
-          ? "in this browser's localStorage (this device only — not cloud storage)"
-          : "in local SQLite";
+          ? `in this browser's localStorage (${BROWSER_STORAGE_DISCLOSURE})`
+          : isLocalSqliteMode()
+            ? "in local SQLite"
+            : "locally on this device (not cloud storage)";
         el.savedAssessmentsContainer.innerHTML = `
           <div class="v4-empty-saved">
             <h3>No saved perpetual exit snapshots yet</h3>
@@ -4792,6 +4834,8 @@
         const healthData = await safeParseJson(healthResp);
         if (healthData && healthData.storage_mode === "BROWSER_LOCAL_STORAGE_DEMO") {
           state.storageMode = "BROWSER_LOCAL_STORAGE_DEMO";
+        } else if (healthData && healthData.storage_mode === "LOCAL_SQLITE_SNAPSHOTS") {
+          state.storageMode = "LOCAL_SQLITE_SNAPSHOTS";
         }
       }
       syncStorageDisclosures();
@@ -4816,8 +4860,8 @@
     } catch (err) {
       showGlobalError(
         err instanceof Error
-          ? `Unable to reach local EXITIQ server: ${err.message}`
-          : "Unable to reach local EXITIQ server",
+          ? `Unable to reach EXITIQ API server: ${err.message}`
+          : "Unable to reach EXITIQ API server",
         () => void init(),
       );
     }

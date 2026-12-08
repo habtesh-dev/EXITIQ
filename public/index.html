@@ -159,7 +159,7 @@
               <span class="v2-metric-sub">Size curve &amp; 3 adverse shocks</span>
             </div>
             <div class="v2-ov-proof-cell">
-              <span class="v2-metric-label">Evidence Discipline</span>
+              <span class="v2-metric-label">Perps Resilience Model</span>
               <strong class="v2-ov-proof-val">5 Dimensions</strong>
               <span class="v2-metric-sub">Traceable · No 0–100 score</span>
             </div>
@@ -603,10 +603,9 @@
         </div>
 
         <div id="saved-storage-notice" class="v4-storage-notice" role="note">
-          <span class="badge badge-historical">LOCAL SQLITE SNAPSHOTS</span>
+          <span class="badge badge-historical">CHECKING STORAGE MODE</span>
           <span>
-            Saved assessments are stored locally in <code>data/mvp/exitiq_mvp.sqlite</code> on this machine (bounded FIFO cap: 250 rows).
-            They are point-in-time records — <strong>not</strong> cloud account storage and <strong>not</strong> continuously monitored.
+            Saved assessments are point-in-time local records — <strong>not</strong> cloud account storage and <strong>not</strong> continuously monitored.
           </span>
         </div>
 
@@ -692,7 +691,7 @@
           <div class="panel-header-row">
             <div>
               <h2 id="history-heading">Previous Simulated Assessments</h2>
-              <p id="history-storage-caption" class="muted-caption">Stored locally in bounded SQLite history (read-only simulated records).</p>
+              <p id="history-storage-caption" class="muted-caption">Point-in-time saved simulated records (this device only — not cloud storage).</p>
             </div>
             <div class="history-controls">
               <label for="history-pair-filter" class="sr-only">Filter saved assessments by token pair</label>
@@ -846,7 +845,7 @@
                     <li>Overall exit-sensitivity takeaway in plain language</li>
                     <li>Liquidity-provider and single-maker RFQ concentration</li>
                     <li>Route switching between small baseline and large target quotes</li>
-                    <li>Eight transparent evidence-quality dimensions (no 0–100 score)</li>
+                    <li>Eight transparent Spot evidence-quality dimensions (no 0–100 score)</li>
                   </ul>
                 </div>
                 <div>
@@ -1074,9 +1073,12 @@
                 <span class="glossary-short">Why EXITIQ avoids single 0–100 risk scores</span>
               </summary>
               <p>
-                A single "82/100 score" hides critical distinctions between sample size, routing stability, maker concentration, and
-                unverified execution. EXITIQ instead reports eight explicit evidence dimensions and a conservative qualitative tier
-                (<em>Insufficient</em>, <em>Exploratory</em>, or <em>Limited evidence</em>), clearly noting that quote-only data never proves on-chain fillability.
+                A single "82/100 score" hides critical distinctions between closing depth, cost, concentration, routing stability, and
+                unverified execution. Instead, <strong>Perps Exit (Live)</strong> reports <strong>five explicit exit-resilience dimensions</strong>
+                (Visible Closing Book Coverage, Estimated Close Cost, Order-Book Level Concentration, Size Sensitivity &amp; Stress Fragility,
+                and Data Freshness &amp; Provenance), while the <strong>offline Spot Exit simulator</strong> reports <strong>eight explicit
+                evidence-quality dimensions</strong> and a conservative qualitative tier (<em>Insufficient</em>, <em>Exploratory</em>, or
+                <em>Limited evidence</em>), clearly noting that quote-only and snapshot data never prove on-chain fillability.
               </p>
             </details>
           </div>
