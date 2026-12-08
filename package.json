@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "EXITIQ: Independent read-only Solana exit-risk intelligence (live Phoenix Perpetuals REST integration, offline simulated Spot module, and archived Spike 02D research).",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.5.0"
