@@ -5,12 +5,18 @@ import {
   redactSecrets,
 } from "../providers/jupiter.js";
 import {
+  PERPS_ASSESSMENT_SCHEMA_VERSION,
   PHOENIX_PERPS_BASE_URL,
   PhoenixFundingRatesResponseSchema,
   PhoenixMarkPriceResponseSchema,
   PhoenixMarketSymbolSchema,
   PhoenixMarketsResponseSchema,
   PhoenixOrderbookResponseSchema,
+  computeAggregateDepthUsd,
+  computeTopOfBookMetrics,
+  normalizeOrderbookLevelsWithDiagnostics,
+  safeRoundFinite,
+  type OrderbookSanitizationSummary,
   type PerpsFreshnessStatus,
   type PerpsFundingSummary,
   type PerpsMarketListItem,
@@ -271,11 +277,6 @@ function createDefaultIPv4Transport(): PhoenixTransport {
     });
 }
 
-function roundTo(val: number, decimals: number): number {
-  const factor = 10 ** decimals;
-  return Math.round(val * factor) / factor;
-}
-
 export function mapPhoenixMarketToListItem(m: PhoenixMarket): PerpsMarketListItem {
   const maxLev = m.leverageTiers[0]?.maxLeverage ?? 1;
   return {
@@ -284,8 +285,8 @@ export function mapPhoenixMarketToListItem(m: PhoenixMarket): PerpsMarketListIte
     asset_class: m.metadata?.assetClass?.trim() || "other",
     market_status: m.marketStatus,
     max_leverage: maxLev,
-    taker_fee_bps: roundTo(m.takerFee * 10_000, 3),
-    maker_fee_bps: roundTo(m.makerFee * 10_000, 3),
+    taker_fee_bps: safeRoundFinite(m.takerFee * 10_000, 3),
+    maker_fee_bps: safeRoundFinite(m.makerFee * 10_000, 3),
     maintenance_bps_of_initial: m.riskFactors.maintenanceBps,
     funding_interval_seconds: m.fundingIntervalSeconds,
     isolated_only: m.isolatedOnly === true,
@@ -438,6 +439,7 @@ export class PhoenixPerpsClient {
   public async listMarkets(options?: {
     activeOnly?: boolean;
   }): Promise<{
+    schema_version: typeof PERPS_ASSESSMENT_SCHEMA_VERSION;
     source: "PHOENIX_PERPS_PUBLIC_REST_API";
     source_endpoint: string;
     read_only: true;
@@ -482,6 +484,7 @@ export class PhoenixPerpsClient {
     const ageSeconds = Math.max(0, Math.floor((now - res.fetchedAtMs) / 1_000));
 
     return {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
       source: "PHOENIX_PERPS_PUBLIC_REST_API",
       source_endpoint: `${PHOENIX_PERPS_BASE_URL}/v1/view/exchange/markets`,
       read_only: true,
@@ -563,13 +566,14 @@ export class PhoenixPerpsClient {
       const latestPctNum = latest ? Number(latest.fundingRatePercentage) : NaN;
       const intervalsPerYear =
         (365 * 24 * 3600) / Math.max(1, marketObj.fundingIntervalSeconds);
+      const annualizedRate = latestPctNum * intervalsPerYear;
       funding = {
         available: Boolean(latest),
         latest_rate_pct_per_interval: latest
           ? latest.fundingRatePercentage
           : null,
-        annualized_rate_pct_est: Number.isFinite(latestPctNum)
-          ? (latestPctNum * intervalsPerYear).toFixed(2)
+        annualized_rate_pct_est: Number.isFinite(annualizedRate)
+          ? annualizedRate.toFixed(2)
           : null,
         latest_timestamp_utc: latest
           ? new Date(latest.timestamp * 1_000).toISOString()
@@ -590,65 +594,127 @@ export class PhoenixPerpsClient {
       };
     }
 
-    // Defensive price sorting: bids descending, asks ascending, positive sizes only
-    const bids = obRes.value.bids
-      .filter(([p, s]) => p > 0 && s > 0)
-      .sort((a, b) => b[0] - a[0]);
-    const asks = obRes.value.asks
-      .filter(([p, s]) => p > 0 && s > 0)
-      .sort((a, b) => a[0] - b[0]);
-
-    const bestBid = bids[0]?.[0] ?? null;
-    const bestAsk = asks[0]?.[0] ?? null;
-    const midPrice =
-      bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : null;
-    const spreadBps =
-      bestBid !== null && bestAsk !== null && midPrice && midPrice > 0
-        ? roundTo(((bestAsk - bestBid) / midPrice) * 10_000, 2)
-        : null;
-
-    const totalBidDepthUsd = roundTo(
-      bids.reduce((acc, [p, s]) => acc + p * s, 0),
-      2,
+    // Aggregate duplicate price tuples, drop invalid/overflow entries, and sort canonically
+    const bidNorm = normalizeOrderbookLevelsWithDiagnostics(
+      obRes.value.bids,
+      "bids",
     );
-    const totalAskDepthUsd = roundTo(
-      asks.reduce((acc, [p, s]) => acc + p * s, 0),
-      2,
+    const askNorm = normalizeOrderbookLevelsWithDiagnostics(
+      obRes.value.asks,
+      "asks",
     );
+    const bids = bidNorm.levels;
+    const asks = askNorm.levels;
 
+    const totalDiscarded =
+      bidNorm.discarded_invalid_levels_count +
+      askNorm.discarded_invalid_levels_count;
+    const totalOverflowPrices =
+      bidNorm.overflow_prices_count + askNorm.overflow_prices_count;
+    const discardedSafe = Number.isSafeInteger(totalDiscarded);
+    const overflowPricesSafe = Number.isSafeInteger(totalOverflowPrices);
+    const orderbookSanitization: OrderbookSanitizationSummary = {
+      discarded_bid_levels_count: bidNorm.discarded_invalid_levels_count,
+      discarded_ask_levels_count: askNorm.discarded_invalid_levels_count,
+      discarded_invalid_levels_count: discardedSafe ? totalDiscarded : null,
+      discarded_levels_detected:
+        !discardedSafe ||
+        bidNorm.discarded_invalid_levels_count > 0 ||
+        askNorm.discarded_invalid_levels_count > 0,
+      discarded_count_status: discardedSafe ? "EXACT" : "OVERFLOW_OR_INVALID",
+      duplicate_overflow_detected:
+        bidNorm.overflow_detected || askNorm.overflow_detected,
+      bid_overflow_detected: bidNorm.overflow_detected,
+      ask_overflow_detected: askNorm.overflow_detected,
+      overflow_prices_count: overflowPricesSafe ? totalOverflowPrices : null,
+      bid_overflow_prices_count: bidNorm.overflow_prices_count,
+      ask_overflow_prices_count: askNorm.overflow_prices_count,
+    };
+
+    const topOfBook = computeTopOfBookMetrics(
+      bids,
+      asks,
+      orderbookSanitization,
+    );
+    const bestBid = topOfBook.best_bid;
+    const bestAsk = topOfBook.best_ask;
+    const bookIntegrityStatus = topOfBook.book_integrity_status;
+    const midPrice = topOfBook.display_mid_price;
+    const spreadBps = topOfBook.spread_bps;
+
+    const bidDepthRes = computeAggregateDepthUsd(bids);
+    const askDepthRes = computeAggregateDepthUsd(asks);
+    const totalBidDepthUsd = bidDepthRes.total_usd;
+    const totalAskDepthUsd = askDepthRes.total_usd;
+
+    const mappedMarket = mapPhoenixMarketToListItem(marketObj);
     const maxLev = marketObj.leverageTiers[0]?.maxLeverage ?? 1;
-    const initialMarginRatePct = roundTo((1 / maxLev) * 100, 4);
+    const rawInitialMarginRatePct = (1 / maxLev) * 100;
+    const initialMarginRatePct = safeRoundFinite(rawInitialMarginRatePct, 4);
     const maintenanceFactorBps = marketObj.riskFactors.maintenanceBps;
-    const impliedMmrPct = roundTo(
-      initialMarginRatePct * (maintenanceFactorBps / 10_000),
-      4,
-    );
+    const rawImpliedMmrPct =
+      initialMarginRatePct !== null
+        ? initialMarginRatePct * (maintenanceFactorBps / 10_000)
+        : Number.NaN;
+    const impliedMmrPct = safeRoundFinite(rawImpliedMmrPct, 4);
+    const feeOrMarginOverflowed =
+      mappedMarket.taker_fee_bps === null ||
+      mappedMarket.maker_fee_bps === null ||
+      initialMarginRatePct === null ||
+      impliedMmrPct === null;
+    const riskParametersReason: "OK" | "FEE_OR_MARGIN_ARITHMETIC_OVERFLOW" =
+      feeOrMarginOverflowed ? "FEE_OR_MARGIN_ARITHMETIC_OVERFLOW" : "OK";
 
     const oldestFetchedMs = Math.min(obRes.fetchedAtMs, mpRes.fetchedAtMs);
     const now = this.nowMs();
     const ageSeconds = Math.max(0, Math.floor((now - oldestFetchedMs) / 1_000));
     const anyStale = obRes.stale || mpRes.stale || marketsRes.stale;
+    const sanitizationWarning =
+      orderbookSanitization.duplicate_overflow_detected
+        ? `Order-book data warning: duplicate-price aggregation overflow detected across ${orderbookSanitization.overflow_prices_count ?? "an unknown number of"} price level(s); discarded ${orderbookSanitization.discarded_invalid_levels_count ?? "an unknown number of"} invalid/overflow level(s).`
+        : orderbookSanitization.discarded_levels_detected
+          ? `Order-book sanitization: discarded ${orderbookSanitization.discarded_invalid_levels_count ?? "an unknown number of"} invalid or zero-size level(s) (${orderbookSanitization.discarded_bid_levels_count ?? "unknown"} bid, ${orderbookSanitization.discarded_ask_levels_count ?? "unknown"} ask).`
+          : null;
+    const depthOverflowSides = [
+      bidDepthRes.overflow_detected ? "bid" : null,
+      askDepthRes.overflow_detected ? "ask" : null,
+    ].filter((s): s is string => s !== null);
+    const depthOverflowWarning =
+      depthOverflowSides.length > 0
+        ? `Order-book aggregate USD depth overflow on ${depthOverflowSides.join(" and ")} side(s); unavailable aggregate depth is reported as null.`
+        : null;
+    const feeOrMarginOverflowWarning = feeOrMarginOverflowed
+      ? "Market fee or margin-parameter conversion overflowed finite bounds; affected values are reported as null rather than zero."
+      : null;
     const warnings = Array.from(
       new Set(
-        [marketsRes.warning, obRes.warning, mpRes.warning].filter(
-          (w): w is string => Boolean(w),
-        ),
+        [
+          marketsRes.warning,
+          obRes.warning,
+          mpRes.warning,
+          sanitizationWarning,
+          depthOverflowWarning,
+          feeOrMarginOverflowWarning,
+        ].filter((w): w is string => Boolean(w)),
       ),
     );
 
     return {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
       source: "PHOENIX_PERPS_PUBLIC_REST_API",
       source_base_url: PHOENIX_PERPS_BASE_URL,
       read_only: true,
       symbol: canonicalSymbol,
-      market: mapPhoenixMarketToListItem(marketObj),
+      market: mappedMarket,
       mark_price: mpRes.value.markPrice.price,
       mark_price_slot: mpRes.value.markPrice.slot,
       orderbook_slot: obRes.value.slot,
       best_bid: bestBid,
       best_ask: bestAsk,
-      mid_price: midPrice !== null ? roundTo(midPrice, 6) : null,
+      mid_price: midPrice,
       spread_bps: spreadBps,
+      book_integrity_status: bookIntegrityStatus,
+      orderbook_sanitization: orderbookSanitization,
       bids,
       asks,
       total_bid_depth_usd: totalBidDepthUsd,
@@ -661,6 +727,7 @@ export class PhoenixPerpsClient {
         initial_margin_rate_pct: initialMarginRatePct,
         maintenance_factor_bps: maintenanceFactorBps,
         implied_single_position_mmr_pct: impliedMmrPct,
+        risk_parameters_reason: riskParametersReason,
         cancel_order_factor_bps: marketObj.riskFactors.cancelOrderBps ?? null,
         backstop_factor_bps: marketObj.riskFactors.backstopBps ?? null,
         high_risk_factor_bps: marketObj.riskFactors.highRiskBps ?? null,

@@ -2074,10 +2074,462 @@
         cls: "badge-insufficient",
       };
     }
+    if (verdict === "UNVERIFIED_DEGRADED_BOOK") {
+      return {
+        label: "Unverified Degraded Order Book",
+        cls: "badge-insufficient",
+      };
+    }
+    if (verdict === "UNAVAILABLE_MEASUREMENT") {
+      return {
+        label: "Measurement Unavailable",
+        cls: "badge-insufficient",
+      };
+    }
     return {
       label: "No Visible Closing Book Depth",
       cls: "badge-insufficient",
     };
+  }
+
+  function parseFiniteNumber(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function formatPerpsLeverageLabel(value) {
+    const n = parseFiniteNumber(value);
+    return n !== null ? `${n}x` : "Unavailable";
+  }
+
+  function formatPerpsSpreadBpsLabel(value, unavailableLabel = "—") {
+    const n = parseFiniteNumber(value);
+    return n !== null ? `${n.toFixed(2)} bps` : unavailableLabel;
+  }
+
+  function formatPerpsSpreadConditionLabel(value) {
+    const n = parseFiniteNumber(value);
+    if (n === null) return "Spread unavailable";
+    if (n <= 5) return "Tight top-of-book spread";
+    if (n <= 15) return "Moderate book spread";
+    return "Wide book spread";
+  }
+
+  function formatPerpsTakerFeeInclusionText(value) {
+    const n = parseFiniteNumber(value);
+    return n !== null ? `incl. ${n} bps fee` : "fee unavailable";
+  }
+
+  function formatPerpsUnavailableReasonTag(status, reason) {
+    if (reason === "INVALID_MARK_PRICE") {
+      return "Invalid mark price";
+    }
+    if (
+      status === "UNAVAILABLE_INVALID_TARGET" ||
+      reason === "INVALID_TARGET_SIZE" ||
+      reason === "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+    ) {
+      return "Invalid/overflowed target size";
+    }
+    if (reason === "STRESS_SCALING_OVERFLOW") {
+      return "Stress scaling overflow";
+    }
+    if (reason === "STRESS_SCALING_INVALID_INPUT") {
+      return "Invalid stress input";
+    }
+    if (
+      status === "UNAVAILABLE_ARITHMETIC_OVERFLOW" ||
+      reason === "WALK_ARITHMETIC_OVERFLOW"
+    ) {
+      return "Arithmetic overflow";
+    }
+    return "Unavailable";
+  }
+
+  function buildPerpsBookBalanceHtml(bidDepthRaw, askDepthRaw, options = {}) {
+    const bidDepth = parseFiniteNumber(bidDepthRaw);
+    const askDepth = parseFiniteNumber(askDepthRaw);
+    const combined =
+      bidDepth !== null &&
+      askDepth !== null &&
+      Number.isFinite(bidDepth + askDepth)
+        ? bidDepth + askDepth
+        : null;
+    const showCompactUsd = Boolean(options.showCompactUsd);
+    const trackStyle = options.trackStyle ? ` style="${options.trackStyle}"` : "";
+    const labelsStyle = options.labelsStyle
+      ? ` style="${options.labelsStyle}"`
+      : "";
+
+    if (combined === null) {
+      const bidText = showCompactUsd
+        ? `Bids <strong>—</strong> (${esc(fmtCompactUsd(bidDepth))})`
+        : "Bids <strong>—</strong>";
+      const askText = showCompactUsd
+        ? `Asks <strong>—</strong> (${esc(fmtCompactUsd(askDepth))})`
+        : "Asks <strong>—</strong>";
+      return {
+        available: false,
+        empty: false,
+        bidDepth,
+        askDepth,
+        bidPct: null,
+        askPct: null,
+        labelsHtml: `<div class="book-balance-labels"${labelsStyle}><span class="book-balance-bid-txt">${bidText}</span><span class="book-balance-ask-txt">${askText}</span></div>`,
+        trackHtml: `<div class="book-balance-track book-balance-unavailable"${trackStyle} role="img" aria-label="Order-book depth balance unavailable (numeric overflow)"><span class="tag-sm tag-excl">Balance unavailable</span></div>`,
+        compactTrackHtml: `<div class="book-balance-track book-balance-unavailable"${trackStyle} role="img" aria-label="Order-book depth balance unavailable (numeric overflow)"></div>`,
+        summaryHtml:
+          options.bidLevelsCount !== undefined &&
+          options.askLevelsCount !== undefined
+            ? `${esc(String(options.bidLevelsCount))} bids · ${esc(String(options.askLevelsCount))} asks · <span class="tag-sm tag-excl">Depth balance unavailable</span>`
+            : `<span class="tag-sm tag-excl">Depth balance unavailable (numeric overflow)</span>`,
+      };
+    }
+
+    if (combined <= 0) {
+      const bidText = showCompactUsd
+        ? `Bids <strong>0%</strong> (${esc(fmtCompactUsd(0))})`
+        : "Bids <strong>0%</strong>";
+      const askText = showCompactUsd
+        ? `Asks <strong>0%</strong> (${esc(fmtCompactUsd(0))})`
+        : "Asks <strong>0%</strong>";
+      return {
+        available: true,
+        empty: true,
+        bidDepth: 0,
+        askDepth: 0,
+        bidPct: 0,
+        askPct: 0,
+        labelsHtml: `<div class="book-balance-labels"${labelsStyle}><span class="book-balance-bid-txt">${bidText}</span><span class="book-balance-ask-txt">${askText}</span></div>`,
+        trackHtml: `<div class="book-balance-track"${trackStyle} role="img" aria-label="No resting bid or ask depth (0% / 0%)"></div>`,
+        compactTrackHtml: `<div class="book-balance-track"${trackStyle} role="img" aria-label="No resting bid or ask depth (0% / 0%)"></div>`,
+        summaryHtml:
+          options.bidLevelsCount !== undefined &&
+          options.askLevelsCount !== undefined
+            ? `${esc(String(options.bidLevelsCount))} bids (0%) · ${esc(String(options.askLevelsCount))} asks (0%)`
+            : "0% bids · 0% asks (empty book)",
+      };
+    }
+
+    const bidPct = (bidDepth / combined) * 100;
+    const askPct = 100 - bidPct;
+    const bidText = showCompactUsd
+      ? `Bids <strong>${esc(bidPct.toFixed(0))}%</strong> (${esc(fmtCompactUsd(bidDepth))})`
+      : `Bids <strong>${esc(bidPct.toFixed(0))}%</strong>`;
+    const askText = showCompactUsd
+      ? `Asks <strong>${esc(askPct.toFixed(0))}%</strong> (${esc(fmtCompactUsd(askDepth))})`
+      : `Asks <strong>${esc(askPct.toFixed(0))}%</strong>`;
+    const trackHtml = `<div class="book-balance-track"${trackStyle} role="img" aria-label="Bids ${esc(bidPct.toFixed(0))}% versus Asks ${esc(askPct.toFixed(0))}%"><div class="book-balance-bid" style="width:${bidPct.toFixed(1)}%"></div><div class="book-balance-ask" style="width:${askPct.toFixed(1)}%"></div></div>`;
+    return {
+      available: true,
+      empty: false,
+      bidDepth,
+      askDepth,
+      bidPct,
+      askPct,
+      labelsHtml: `<div class="book-balance-labels"${labelsStyle}><span class="book-balance-bid-txt">${bidText}</span><span class="book-balance-ask-txt">${askText}</span></div>`,
+      trackHtml,
+      compactTrackHtml: trackHtml,
+      summaryHtml:
+        options.bidLevelsCount !== undefined &&
+        options.askLevelsCount !== undefined
+          ? `${esc(String(options.bidLevelsCount))} bids (${esc(bidPct.toFixed(0))}%) · ${esc(String(options.askLevelsCount))} asks (${esc(askPct.toFixed(0))}%)`
+          : `Bids ${esc(bidPct.toFixed(0))}% · Asks ${esc(askPct.toFixed(0))}%`,
+    };
+  }
+
+  function formatPerpsCoverageStatusLabel(exec, ctx) {
+    const covPct = parseFiniteNumber(exec && exec.coverage_pct);
+    const covStatus = exec && exec.coverage_status;
+    const reason = exec && exec.measurement_reason;
+    const isSanitizedSubset =
+      exec &&
+      (exec.coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET" ||
+        exec.coverage_status === "UNVERIFIED_SANITIZED_DEPTH" ||
+        exec.cost_basis_scope === "SANITIZED_SUBSET_ONLY");
+    if (
+      covPct === null ||
+      covStatus === "UNAVAILABLE_INVALID_TARGET" ||
+      covStatus === "UNAVAILABLE_ARITHMETIC_OVERFLOW"
+    ) {
+      if (reason === "INVALID_MARK_PRICE") {
+        return "Coverage unavailable (invalid or non-finite mark price)";
+      }
+      if (
+        covStatus === "UNAVAILABLE_INVALID_TARGET" ||
+        reason === "INVALID_TARGET_SIZE" ||
+        reason === "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+      ) {
+        return "Coverage unavailable (invalid or overflowed target size)";
+      }
+      if (
+        covStatus === "UNAVAILABLE_ARITHMETIC_OVERFLOW" ||
+        reason === "WALK_ARITHMETIC_OVERFLOW"
+      ) {
+        return "Coverage unavailable (book-walk arithmetic overflow)";
+      }
+      if (isSanitizedSubset) {
+        return "Coverage unavailable (unverified sanitized subset)";
+      }
+      if (ctx && ctx.opposite_side_corrupted) {
+        return "Coverage unavailable · whole book degraded (opposite side corrupted)";
+      }
+      return "Coverage unavailable (numeric overflow or missing data)";
+    }
+    if (isSanitizedSubset) {
+      if (covPct <= 0 || exec.coverage_status === "ZERO_DEPTH") {
+        return "ZERO usable sanitized depth (unverified — closing-side levels discarded/overflowed)";
+      }
+      if (exec.sanitized_subset_covers_position || covPct >= 100) {
+        return "100% of sanitized subset · unverified (not authoritative full-book coverage)";
+      }
+      return "Partial sanitized subset · unverified (not authoritative full-book coverage)";
+    }
+    if (ctx && ctx.opposite_side_corrupted) {
+      if (exec && (exec.coverage_status === "ZERO_DEPTH" || covPct <= 0)) {
+        return "No visible closing book depth · whole book degraded (opposite side corrupted)";
+      }
+      if (exec && exec.sufficient_visible_depth) {
+        return "Closing side clean (100% covered) · whole book degraded (mid/spread suppressed)";
+      }
+      return "Partial closing-side depth · whole book degraded (mid/spread suppressed)";
+    }
+    if (exec && (exec.coverage_status === "ZERO_DEPTH" || covPct <= 0)) {
+      return "No visible closing book depth (clean empty side)";
+    }
+    if (exec && exec.sufficient_visible_depth) {
+      return "Sufficient visible book depth";
+    }
+    return "PARTIAL visible book depth";
+  }
+
+  function formatPerpsCoverageKpiSub(exec, conc, ctx) {
+    const baseSummary = `${fmtCompactUsd(conc && conc.total_visible_closing_depth_usd)} across ${String(conc ? conc.visible_levels_count : 0)} lvls`;
+    const covPct = parseFiniteNumber(exec && exec.coverage_pct);
+    const covStatus = exec && exec.coverage_status;
+    const reason = exec && exec.measurement_reason;
+    const isSanitizedSubset =
+      exec &&
+      (exec.coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET" ||
+        exec.coverage_status === "UNVERIFIED_SANITIZED_DEPTH" ||
+        exec.cost_basis_scope === "SANITIZED_SUBSET_ONLY");
+    if (
+      covPct === null ||
+      covStatus === "UNAVAILABLE_INVALID_TARGET" ||
+      covStatus === "UNAVAILABLE_ARITHMETIC_OVERFLOW"
+    ) {
+      const reasonTag = formatPerpsUnavailableReasonTag(covStatus, reason);
+      if (reasonTag !== "Unavailable") {
+        return `Coverage unavailable · ${reasonTag} · ${baseSummary}`;
+      }
+      if (isSanitizedSubset) {
+        return `Coverage unavailable · sanitized subset · unverified · ${baseSummary}`;
+      }
+      if (ctx && ctx.opposite_side_corrupted) {
+        return `Coverage unavailable · whole book degraded · ${baseSummary}`;
+      }
+      return `Coverage unavailable · ${baseSummary}`;
+    }
+    if (isSanitizedSubset) {
+      if (covPct <= 0 || exec.coverage_status === "ZERO_DEPTH") {
+        return `0 usable sanitized depth after corruption · ${baseSummary}`;
+      }
+      if (exec.sanitized_subset_covers_position || covPct >= 100) {
+        return `100% of sanitized subset · unverified · ${baseSummary}`;
+      }
+      return `Sanitized subset · unverified · ${baseSummary}`;
+    }
+    if (ctx && ctx.opposite_side_corrupted) {
+      return `Closing side clean · whole book degraded · ${baseSummary}`;
+    }
+    return baseSummary;
+  }
+
+  function buildPerpsDepthLadderRowsHtml(depthLadder) {
+    let firstFullCoverageMarked = false;
+    return (depthLadder || [])
+      .map((band) => {
+        const rawPct = parseFiniteNumber(band && band.covers_position_pct);
+        const hasCoverage = rawPct !== null;
+        const pct = rawPct !== null ? Math.min(100, Math.max(0, rawPct)) : 0;
+        const isSanitized = Boolean(band && band.is_sanitized_subset);
+        const isFirstFullClean =
+          hasCoverage &&
+          !isSanitized &&
+          !firstFullCoverageMarked &&
+          rawPct >= 100;
+        if (isFirstFullClean) firstFullCoverageMarked = true;
+        const barCls = !hasCoverage
+          ? "depth-bar-fill depth-bar-warn"
+          : isSanitized
+            ? pct >= 100
+              ? "depth-bar-fill depth-bar-warn"
+              : "depth-bar-fill depth-bar-risk"
+            : pct >= 100
+              ? "depth-bar-fill"
+              : pct >= 50
+                ? "depth-bar-fill depth-bar-warn"
+                : "depth-bar-fill depth-bar-risk";
+        const badgeHtml = !hasCoverage
+          ? ' <span class="tag-sm tag-excl">Unavailable (numeric overflow)</span>'
+          : isSanitized
+            ? rawPct >= 100
+              ? ' <span class="tag-sm tag-excl">100% of sanitized subset · unverified</span>'
+              : rawPct <= 0
+                ? ' <span class="tag-sm tag-excl">0% usable (corrupted book)</span>'
+                : ' <span class="tag-sm tag-excl">Sanitized subset · unverified</span>'
+            : isFirstFullClean
+              ? ' <span class="tag-sm tag-clean">100% Covered</span>'
+              : "";
+        return `
+          <tr${isFirstFullClean ? ' class="row-coverage-met"' : ""}>
+            <td>
+              <strong>${esc(band.band_label)}</strong>${badgeHtml}
+            </td>
+            <td class="mono num-col">${esc(fmtUsd(band.notional_usd, 0))}</td>
+            <td class="mono num-col">${esc(String(band.levels_count))}</td>
+            <td>
+              <div class="depth-bar-cell">
+                <div class="depth-bar-track"><div class="${barCls}" style="width:${pct.toFixed(1)}%"></div></div>
+                <span class="mono num-col" style="min-width:52px;">${rawPct !== null ? `${esc(rawPct.toFixed(1))}%` : "—"}</span>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  function isPerpsSanitizedCoverageRecord(rec, ctx) {
+    return Boolean(
+      (ctx && ctx.closing_side_depth_integrity === "UNVERIFIED_SANITIZED_SUBSET") ||
+        (rec &&
+          (rec.coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET" ||
+            rec.coverage_status === "UNVERIFIED_SANITIZED_DEPTH" ||
+            rec.cost_basis_scope === "SANITIZED_SUBSET_ONLY")),
+    );
+  }
+
+  function buildPerpsSizeSensitivityRowsHtml(sizeSensitivityCurve, ctx) {
+    return (sizeSensitivityCurve || [])
+      .map((pt) => {
+        const isCurrent = Math.abs(pt.multiplier - 1) < 0.001;
+        const rawPct = parseFiniteNumber(pt && pt.coverage_pct);
+        const hasPct = rawPct !== null;
+        const isSanitized = isPerpsSanitizedCoverageRecord(pt, ctx);
+        const oppositeCorrupted = Boolean(
+          ctx && ctx.opposite_side_corrupted && !isSanitized,
+        );
+        const coverageQualifier = !hasPct
+          ? `<div class="muted-caption"><span class="tag-sm tag-excl">${esc(formatPerpsUnavailableReasonTag(pt && pt.coverage_status, pt && pt.measurement_reason))}</span></div>`
+          : isSanitized
+            ? rawPct <= 0 || pt.coverage_status === "ZERO_DEPTH"
+              ? '<div class="muted-caption"><span class="tag-sm tag-excl">0% usable (corrupted book)</span></div>'
+              : '<div class="muted-caption"><span class="tag-sm tag-excl">Sanitized subset · unverified</span></div>'
+            : oppositeCorrupted
+              ? '<div class="muted-caption">Whole book degraded (mid suppressed)</div>'
+              : "";
+        return `
+          <tr${isCurrent ? ' class="row-target-highlight"' : ""}>
+            <td class="mono">${esc(pt.multiplier_label)}${isCurrent ? " (Target)" : ""}</td>
+            <td class="mono num-col">${esc(fmtUsd(pt.notional_usd, 0))}</td>
+            <td class="mono num-col">${rawPct !== null ? `${esc(rawPct.toFixed(1))}%` : "—"}${coverageQualifier}</td>
+            <td class="mono num-col">${esc(fmtPrice(pt.vwap_close_price))}</td>
+            <td class="mono num-col">${esc(fmtPerpsBps(pt.total_estimated_exit_friction_bps))}</td>
+            <td class="mono num-col">${esc(fmtUsd(pt.total_estimated_exit_friction_usd, 2))}</td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  function buildPerpsStressRowsHtml(stressScenarios, pos, ctx, exec) {
+    const parentSanitized = isPerpsSanitizedCoverageRecord(exec, ctx);
+    return (stressScenarios || [])
+      .map((s) => {
+        const mm = s.illustrative_maintenance_margin;
+        const mmMeta = perpsMmBadgeMeta(mm.status);
+        const moveSign = pos.side === "long" ? "-" : "+";
+        const rawPct = parseFiniteNumber(s && s.stressed_coverage_pct);
+        const hasPct = rawPct !== null;
+        const isSanitized =
+          s.stressed_coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET" ||
+          (s.stressed_coverage_trust_status === undefined && parentSanitized);
+        const oppositeCorrupted = Boolean(
+          ctx && ctx.opposite_side_corrupted && !isSanitized,
+        );
+        const rowCls =
+          mm.status === "BELOW_ILLUSTRATIVE_MM"
+            ? "stress-row-below"
+            : mm.status === "NEAR_ILLUSTRATIVE_MM"
+              ? "stress-row-near"
+              : "";
+        const coverageQualifier = !hasPct
+          ? `<div class="muted-caption"><span class="tag-sm tag-excl">${esc(formatPerpsUnavailableReasonTag(s && s.stressed_coverage_status, s && s.stressed_measurement_reason))}</span></div>`
+          : isSanitized
+            ? rawPct <= 0
+              ? '<div class="muted-caption"><span class="tag-sm tag-excl">0% usable (corrupted book)</span></div>'
+              : '<div class="muted-caption"><span class="tag-sm tag-excl">Sanitized subset · unverified</span></div>'
+            : oppositeCorrupted
+              ? '<div class="muted-caption">Whole book degraded (mid suppressed)</div>'
+              : "";
+        return `
+          <tr${rowCls ? ` class="${rowCls}"` : ""}>
+            <td>
+              <strong>${esc(s.label)}</strong>
+              <div class="muted-caption">${esc(moveSign + s.assumptions.adverse_price_move_pct + "% price · -" + s.assumptions.book_depth_haircut_pct + "% visible depth")}</div>
+            </td>
+            <td class="mono num-col">${esc(fmtPrice(s.stressed_mark_price))}</td>
+            <td class="mono num-col">${rawPct !== null ? `${esc(rawPct.toFixed(1))}%` : "—"}${coverageQualifier}</td>
+            <td class="mono num-col">${esc(fmtPerpsBps(s.stressed_close_cost_vs_mid_bps))}</td>
+            <td class="mono num-col ${s.stressed_unrealized_pnl_usd !== null && s.stressed_unrealized_pnl_usd < 0 ? "neg" : s.stressed_unrealized_pnl_usd !== null ? "pos" : ""}">${esc(fmtSignedUsd(s.stressed_unrealized_pnl_usd))}</td>
+            <td class="mono num-col ${s.stressed_estimated_equity_usd !== null && s.stressed_estimated_equity_usd <= 0 ? "neg" : ""}">${esc(fmtUsd(s.stressed_estimated_equity_usd, 0))}</td>
+            <td>
+              <span class="badge ${mmMeta.cls}">${esc(mmMeta.label)}</span>
+              <div class="muted-caption mono">Buffer: ${esc(fmtSignedUsd(mm.estimated_buffer_above_maintenance_usd))}</div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  function formatPerpsTvStatusLineHtml(pt, ctx, pos) {
+    if (!pt) return "";
+    const isTarget = Math.abs(pt.multiplier - 1) < 0.001;
+    const rawPct = parseFiniteNumber(pt.coverage_pct);
+    const isSanitized = isPerpsSanitizedCoverageRecord(pt, ctx);
+    const oppositeCorrupted = Boolean(
+      ctx && ctx.opposite_side_corrupted && !isSanitized,
+    );
+    const coverageValHtml = rawPct !== null ? `${esc(rawPct.toFixed(1))}%` : "—";
+    const coverageQualifier =
+      rawPct === null
+        ? ` <span class="tag-sm tag-excl">${esc(
+            formatPerpsUnavailableReasonTag(
+              pt.coverage_status,
+              pt.measurement_reason,
+            ) !== "Unavailable"
+              ? formatPerpsUnavailableReasonTag(
+                  pt.coverage_status,
+                  pt.measurement_reason,
+                )
+              : isSanitized
+                ? "Unavailable · sanitized subset"
+                : "Unavailable",
+          )}</span>`
+        : isSanitized
+          ? rawPct <= 0 || pt.coverage_status === "ZERO_DEPTH"
+            ? ' <span class="tag-sm tag-excl">0% usable (corrupted book)</span>'
+            : ' <span class="tag-sm tag-excl">Sanitized subset · unverified</span>'
+          : oppositeCorrupted
+            ? ' <span class="muted-caption">(whole book degraded · mid suppressed)</span>'
+            : "";
+    return `
+      <span><strong>${esc(ctx.symbol)} ${esc(pos.side.toUpperCase())}</strong> · ${esc(pt.multiplier_label)}${isTarget ? " Target" : ""} (<strong>${esc(fmtUsd(pt.notional_usd, 0))}</strong>)</span>
+      <span>Friction <strong>${esc(fmtPerpsBps(pt.total_estimated_exit_friction_bps))}</strong> · Cost <strong>${esc(fmtUsd(pt.total_estimated_exit_friction_usd, 2))}</strong> · Coverage <strong>${coverageValHtml}</strong>${coverageQualifier} · VWAP <strong>${esc(fmtPrice(pt.vwap_close_price))}</strong></span>
+    `;
   }
 
   function perpsMmBadgeMeta(status) {
@@ -2086,6 +2538,9 @@
     }
     if (status === "NEAR_ILLUSTRATIVE_MM") {
       return { label: "Near Illustrative MM", cls: "badge-exploratory" };
+    }
+    if (status === "UNAVAILABLE") {
+      return { label: "Unavailable (Overflow)", cls: "badge-insufficient" };
     }
     return { label: "Below Illustrative MM", cls: "badge-insufficient" };
   }
@@ -2274,11 +2729,17 @@
         ? `Est. ${funding.annualized_rate_pct_est}% APR`
         : funding.warning || "Non-fatal funding feed notice";
 
-    const bidDepth = Number(snapshot.total_bid_depth_usd) || 0;
-    const askDepth = Number(snapshot.total_ask_depth_usd) || 0;
-    const combinedDepth = bidDepth + askDepth;
-    const bidPct = combinedDepth > 0 ? (bidDepth / combinedDepth) * 100 : 50;
-    const askPct = combinedDepth > 0 ? 100 - bidPct : 50;
+    const marketBalance = buildPerpsBookBalanceHtml(
+      snapshot.total_bid_depth_usd,
+      snapshot.total_ask_depth_usd,
+      {
+        trackStyle: "margin-top:4px;height:5px;",
+        bidLevelsCount: snapshot.bid_levels_count,
+        askLevelsCount: snapshot.ask_levels_count,
+      },
+    );
+    const bidDepth = marketBalance.bidDepth;
+    const askDepth = marketBalance.askDepth;
 
     if (el.perpsMarketFreshnessMeta) {
       el.perpsMarketFreshnessMeta.innerHTML = `
@@ -2304,16 +2765,13 @@
         <div class="v2-metric-col">
           <span class="v2-metric-label">Top of Book &amp; Spread</span>
           <span class="v2-metric-val">${esc(fmtPrice(snapshot.best_bid))} / ${esc(fmtPrice(snapshot.best_ask))}</span>
-          <span class="v2-metric-sub">Spread ${snapshot.spread_bps !== null ? `${Number(snapshot.spread_bps).toFixed(2)} bps` : "—"}</span>
+          <span class="v2-metric-sub">Spread ${esc(formatPerpsSpreadBpsLabel(snapshot.spread_bps, "—"))}</span>
         </div>
         <div class="v2-metric-col">
           <span class="v2-metric-label">Visible Liquidity (Bids / Asks)</span>
           <span class="v2-metric-val">${esc(fmtCompactUsd(bidDepth))} / ${esc(fmtCompactUsd(askDepth))}</span>
-          <div class="book-balance-track" style="margin-top:4px;height:5px;" role="img" aria-label="Bids ${esc(bidPct.toFixed(0))}% versus Asks ${esc(askPct.toFixed(0))}%">
-            <div class="book-balance-bid" style="width:${bidPct.toFixed(1)}%"></div>
-            <div class="book-balance-ask" style="width:${askPct.toFixed(1)}%"></div>
-          </div>
-          <span class="v2-metric-sub">${esc(String(snapshot.bid_levels_count))} bids (${esc(bidPct.toFixed(0))}%) · ${esc(String(snapshot.ask_levels_count))} asks (${esc(askPct.toFixed(0))}%)</span>
+          ${marketBalance.compactTrackHtml}
+          <span class="v2-metric-sub">${marketBalance.summaryHtml}</span>
         </div>
         <div class="v2-metric-col">
           <span class="v2-metric-label">Latest Funding Rate</span>
@@ -2322,14 +2780,8 @@
         </div>
         <div class="v2-metric-col">
           <span class="v2-metric-label">Exit Conditions &amp; Params</span>
-          <span class="v2-metric-val">Max ${esc(String(risk.max_leverage))}x · ${esc(String(snapshot.market?.taker_fee_bps ?? "—"))} bps fee</span>
-          <span class="v2-metric-sub">${
-            snapshot.spread_bps !== null && Number(snapshot.spread_bps) <= 5
-              ? "Tight top-of-book spread"
-              : snapshot.spread_bps !== null && Number(snapshot.spread_bps) <= 15
-                ? "Moderate book spread"
-                : "Wide book spread"
-          } · MMR ${esc(String(risk.implied_single_position_mmr_pct))}%</span>
+          <span class="v2-metric-val">Max ${esc(String(risk.max_leverage))}x · ${parseFiniteNumber(snapshot.market?.taker_fee_bps) !== null ? `${esc(String(parseFiniteNumber(snapshot.market?.taker_fee_bps)))} bps fee` : "Fee unavailable"}</span>
+          <span class="v2-metric-sub">${esc(formatPerpsSpreadConditionLabel(snapshot.spread_bps))} · MMR ${parseFiniteNumber(risk.implied_single_position_mmr_pct) !== null ? `${esc(String(parseFiniteNumber(risk.implied_single_position_mmr_pct)))}%` : "Unavailable"}</span>
         </div>
       </div>
     `;
@@ -2339,11 +2791,11 @@
     if (!snap) {
       return `<p class="empty-inline" style="padding:14px;">Select a Phoenix perpetual market to inspect resting CLOB levels.</p>`;
     }
-    const bidDepth = Number(snap.total_bid_depth_usd) || 0;
-    const askDepth = Number(snap.total_ask_depth_usd) || 0;
-    const combinedDepth = bidDepth + askDepth;
-    const bidPct = combinedDepth > 0 ? (bidDepth / combinedDepth) * 100 : 50;
-    const askPct = combinedDepth > 0 ? 100 - bidPct : 50;
+    const ladderBalance = buildPerpsBookBalanceHtml(
+      snap.total_bid_depth_usd,
+      snap.total_ask_depth_usd,
+      { showCompactUsd: true, labelsStyle: "margin-bottom:4px;" },
+    );
 
     const activeSide = matchingAssess
       ? matchingAssess.position.side
@@ -2434,7 +2886,7 @@
       <div class="ob-spread-bar">
         <div>
           <span class="ob-spread-mark">${esc(fmtPrice(snap.mark_price))}</span>
-          <span class="muted-caption" style="margin-left:6px;">Spread ${snap.spread_bps !== null ? `${Number(snap.spread_bps).toFixed(2)} bps` : "—"}</span>
+          <span class="muted-caption" style="margin-left:6px;">Spread ${esc(formatPerpsSpreadBpsLabel(snap.spread_bps, "—"))}</span>
         </div>
         <span class="tag-sm ${activeSide === "long" ? "tag-clean" : "tag-excl"}">
           ${activeSide === "long" ? "SELLING BIDS" : "BUYING ASKS"}
@@ -2442,14 +2894,8 @@
       </div>
       <div class="ob-levels-list" aria-label="Resting Phoenix bid levels">${bidsHtml}</div>
       <div class="ob-footer-strip">
-        <div class="book-balance-labels" style="margin-bottom:4px;">
-          <span class="book-balance-bid-txt">Bids <strong>${esc(bidPct.toFixed(0))}%</strong> (${esc(fmtCompactUsd(bidDepth))})</span>
-          <span class="book-balance-ask-txt">Asks <strong>${esc(askPct.toFixed(0))}%</strong> (${esc(fmtCompactUsd(askDepth))})</span>
-        </div>
-        <div class="book-balance-track">
-          <div class="book-balance-bid" style="width:${bidPct.toFixed(1)}%"></div>
-          <div class="book-balance-ask" style="width:${askPct.toFixed(1)}%"></div>
-        </div>
+        ${ladderBalance.labelsHtml}
+        ${ladderBalance.trackHtml}
         <p class="ob-footer-note">
           Top ${maxLevels} resting levels per side · Highlighted bar = levels walked by hypothetical close · Not guaranteed fills.
         </p>
@@ -2587,16 +3033,12 @@
 
     const getVal = (p) => {
       if (metricKey === "cost_usd") {
-        return p.total_estimated_exit_friction_usd !== null
-          ? Number(p.total_estimated_exit_friction_usd)
-          : 0;
+        return parseFiniteNumber(p.total_estimated_exit_friction_usd);
       }
       if (metricKey === "coverage_pct") {
-        return Number(p.coverage_pct) || 0;
+        return parseFiniteNumber(p.coverage_pct);
       }
-      return p.total_estimated_exit_friction_bps !== null
-        ? Number(p.total_estimated_exit_friction_bps)
-        : 0;
+      return parseFiniteNumber(p.total_estimated_exit_friction_bps);
     };
 
     const formatAxisTick = (v) => {
@@ -2607,22 +3049,23 @@
 
     const formatPointVal = (p) => {
       const v = getVal(p);
+      if (v === null) {
+        return metricKey === "coverage_pct" ? "—" : "N/A";
+      }
       if (metricKey === "cost_usd") {
-        return p.total_estimated_exit_friction_usd !== null ? fmtUsd(v, 0) : "N/A";
+        return fmtUsd(v, 0);
       }
       if (metricKey === "coverage_pct") {
         return `${v.toFixed(1)}%`;
       }
-      return p.total_estimated_exit_friction_bps !== null
-        ? `${v.toFixed(1)} bps`
-        : "N/A";
+      return `${v.toFixed(1)} bps`;
     };
 
-    const vals = curve.map(getVal);
+    const finiteVals = curve.map(getVal).filter((v) => v !== null);
     const maxVal =
       metricKey === "coverage_pct"
         ? 105
-        : Math.max(metricKey === "cost_usd" ? 10 : 10, ...vals) * 1.22;
+        : Math.max(metricKey === "cost_usd" ? 10 : 10, ...finiteVals) * 1.22;
     const barSlot = innerW / curve.length;
     const barW = isMobileChart
       ? Math.min(36, Math.max(24, barSlot * 0.48))
@@ -2667,20 +3110,27 @@
     const coords = curve.map((pt, idx) => {
       const cx = padL + barSlot * idx + barSlot / 2;
       const val = getVal(pt);
-      const h = Math.max(4, (Math.min(maxVal, val) / maxVal) * innerH);
+      const h =
+        val !== null ? Math.max(4, (Math.min(maxVal, Math.max(0, val)) / maxVal) * innerH) : 0;
       const y = padT + innerH - h;
       return { pt, idx, cx, val, h, y };
     });
 
     const polylinePoints = coords
+      .filter((c) => c.val !== null)
       .map((c) => `${c.cx.toFixed(1)},${c.y.toFixed(1)}`)
       .join(" ");
 
     const barsAndDots = coords
-      .map(({ pt, idx, cx, h, y }) => {
+      .map(({ pt, idx, cx, val, h, y }) => {
         const x = cx - barW / 2;
         const isCurrent = Math.abs(pt.multiplier - 1) < 0.001;
-        const isPartial = !pt.sufficient_visible_depth;
+        const covPct = parseFiniteNumber(pt.coverage_pct);
+        const isSanitized =
+          pt.coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET" ||
+          pt.cost_basis_scope === "SANITIZED_SUBSET_ONLY";
+        const isUnavailable = val === null || covPct === null;
+        const isPartial = isUnavailable || !pt.sufficient_visible_depth || isSanitized;
         const gradId = isPartial
           ? "url(#v3BarPartial)"
           : isCurrent
@@ -2692,23 +3142,34 @@
             ? "#0f4c5c"
             : "#64748b";
         const valLabel = formatPointVal(pt);
-        const tipText = `${pt.multiplier_label} (${fmtUsd(pt.notional_usd, 0)}): Friction ${fmtPerpsBps(pt.total_estimated_exit_friction_bps)} · Est. Cost ${fmtUsd(pt.total_estimated_exit_friction_usd, 2)} · Coverage ${Number(pt.coverage_pct).toFixed(1)}% · VWAP ${fmtPrice(pt.vwap_close_price)}`;
-        const partialTag = isPartial
-          ? `<text x="${cx.toFixed(1)}" y="${(height - 5).toFixed(1)}" text-anchor="middle" fill="#9f1b1b" font-size="9.5" font-weight="600" font-family="${chartFont}" style="font-variant-numeric:tabular-nums">${esc(Number(pt.coverage_pct).toFixed(0))}% cov</text>`
-          : "";
-        const targetHalo = isCurrent
-          ? `<circle cx="${cx.toFixed(1)}" cy="${y.toFixed(1)}" r="8.5" fill="rgba(15, 76, 92, 0.14)" />`
-          : "";
+        const covQual = isSanitized ? " (sanitized subset · unverified)" : "";
+        const covDisplay = covPct !== null ? `${covPct.toFixed(1)}%` : "Unavailable (—)";
+        const tipText = `${pt.multiplier_label} (${fmtUsd(pt.notional_usd, 0)}): Friction ${fmtPerpsBps(pt.total_estimated_exit_friction_bps)} · Est. Cost ${fmtUsd(pt.total_estimated_exit_friction_usd, 2)} · Coverage ${covDisplay}${covQual} · VWAP ${fmtPrice(pt.vwap_close_price)}`;
+        const partialTag =
+          covPct === null
+            ? `<text x="${cx.toFixed(1)}" y="${(height - 5).toFixed(1)}" text-anchor="middle" fill="#9f1b1b" font-size="9.5" font-weight="600" font-family="${chartFont}" style="font-variant-numeric:tabular-nums">Unavailable</text>`
+            : isPartial
+              ? `<text x="${cx.toFixed(1)}" y="${(height - 5).toFixed(1)}" text-anchor="middle" fill="#9f1b1b" font-size="9.5" font-weight="600" font-family="${chartFont}" style="font-variant-numeric:tabular-nums">${esc(covPct.toFixed(0))}% ${isSanitized ? "unverified" : "cov"}</text>`
+              : "";
+        const targetHalo =
+          isCurrent && val !== null
+            ? `<circle cx="${cx.toFixed(1)}" cy="${y.toFixed(1)}" r="8.5" fill="rgba(15, 76, 92, 0.14)" />`
+            : "";
+        const barAndDotMarkup =
+          val !== null
+            ? `
+            <rect class="tv-bar-rect" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${gradId}" />
+            <line x1="${(x + 1).toFixed(1)}" y1="${(y + 1).toFixed(1)}" x2="${(x + barW - 1).toFixed(1)}" y2="${(y + 1).toFixed(1)}" stroke="${accent}" stroke-width="${isCurrent ? "2.4" : "1.8"}" stroke-linecap="round" />
+            ${targetHalo}
+            <circle cx="${cx.toFixed(1)}" cy="${y.toFixed(1)}" r="${isCurrent ? "4.5" : "3.6"}" fill="#ffffff" stroke="${accent}" stroke-width="${isCurrent ? "2.2" : "1.9"}" />`
+            : `<line x1="${x.toFixed(1)}" y1="${(padT + innerH - 4).toFixed(1)}" x2="${(x + barW).toFixed(1)}" y2="${(padT + innerH - 4).toFixed(1)}" stroke="#9f1b1b" stroke-width="1.5" stroke-dasharray="3 3" />`;
 
         return `
           <g class="tv-bar-hit" data-tv-idx="${idx}" tabindex="0" role="graphics-symbol" aria-label="${esc(tipText)}">
             <title>${esc(tipText)}</title>
             <line class="tv-hover-guide" x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${padT + innerH}" stroke="#0f4c5c" stroke-width="1" stroke-dasharray="2 3" />
-            <rect class="tv-bar-rect" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${gradId}" />
-            <line x1="${(x + 1).toFixed(1)}" y1="${(y + 1).toFixed(1)}" x2="${(x + barW - 1).toFixed(1)}" y2="${(y + 1).toFixed(1)}" stroke="${accent}" stroke-width="${isCurrent ? "2.4" : "1.8"}" stroke-linecap="round" />
-            ${targetHalo}
-            <circle cx="${cx.toFixed(1)}" cy="${y.toFixed(1)}" r="${isCurrent ? "4.5" : "3.6"}" fill="#ffffff" stroke="${accent}" stroke-width="${isCurrent ? "2.2" : "1.9"}" />
-            <text x="${cx.toFixed(1)}" y="${Math.max(16, y - 10).toFixed(1)}" text-anchor="middle" fill="${isPartial ? "#9f1b1b" : isCurrent ? "#0f4c5c" : "#0f172a"}" font-size="${valFontSz}" font-weight="${isCurrent ? "700" : "600"}" font-family="${chartFont}" style="font-variant-numeric:tabular-nums">${esc(valLabel)}</text>
+            ${barAndDotMarkup}
+            <text x="${cx.toFixed(1)}" y="${Math.max(16, (val !== null ? y : padT + innerH - 10) - 10).toFixed(1)}" text-anchor="middle" fill="${isPartial ? "#9f1b1b" : isCurrent ? "#0f4c5c" : "#0f172a"}" font-size="${valFontSz}" font-weight="${isCurrent ? "700" : "600"}" font-family="${chartFont}" style="font-variant-numeric:tabular-nums">${esc(valLabel)}</text>
             <text x="${cx.toFixed(1)}" y="${(height - 32).toFixed(1)}" text-anchor="middle" fill="${isCurrent ? "#0f4c5c" : "#334155"}" font-size="${xLabelFontSz}" font-weight="${isCurrent ? "700" : "600"}" font-family="${chartFont}" style="font-variant-numeric:tabular-nums">${esc(isCurrent ? (isMobileChart ? "1x" : "1x Target") : pt.multiplier_label)}</text>
             <text x="${cx.toFixed(1)}" y="${(height - 17).toFixed(1)}" text-anchor="middle" fill="#64748b" font-size="${xSubFontSz}" font-weight="500" font-family="${chartFont}" style="font-variant-numeric:tabular-nums">${esc(fmtCompactUsd(pt.notional_usd))}</text>
             ${partialTag}
@@ -2749,42 +3210,52 @@
     const tiers = [
       {
         label: "Top 1 Level",
-        pct: Number(conc.top_1_level_share_pct) || 0,
+        pct: parseFiniteNumber(conc.top_1_level_share_pct),
         usd: conc.top_1_level_usd,
       },
       {
         label: "Top 3 Levels",
-        pct: Number(conc.top_3_levels_share_pct) || 0,
+        pct: parseFiniteNumber(conc.top_3_levels_share_pct),
         usd: conc.top_3_levels_usd,
       },
       {
         label: "Top 5 Levels",
-        pct: Number(conc.top_5_levels_share_pct) || 0,
+        pct: parseFiniteNumber(conc.top_5_levels_share_pct),
         usd: conc.top_5_levels_usd,
       },
     ];
 
-    const classBadge =
-      conc.classification === "DISPERSED_BOOK"
-        ? "badge-limited"
-        : conc.classification === "MODERATE_CONCENTRATION"
-          ? "badge-exploratory"
-          : "badge-insufficient";
+    const isConcUnavailable =
+      conc.classification === "UNAVAILABLE_NUMERIC_OVERFLOW";
+    const classBadge = conc.is_sanitized_subset
+      ? "badge-insufficient"
+      : isConcUnavailable
+        ? "badge-exploratory"
+        : conc.classification === "DISPERSED_BOOK"
+          ? "badge-limited"
+          : conc.classification === "MODERATE_CONCENTRATION"
+            ? "badge-exploratory"
+            : "badge-insufficient";
+    const classLabel = isConcUnavailable
+      ? "Unavailable (Numeric Overflow)"
+      : conc.classification.replace(/_/g, " ");
 
     const barCards = tiers
       .map((t) => {
-        const clamped = Math.min(100, Math.max(0, t.pct));
+        const clamped = t.pct !== null ? Math.min(100, Math.max(0, t.pct)) : 0;
         const fillCls =
-          clamped >= 60
-            ? "depth-bar-fill depth-bar-risk"
-            : clamped >= 40
-              ? "depth-bar-fill depth-bar-warn"
-              : "depth-bar-fill";
+          t.pct === null
+            ? "depth-bar-fill depth-bar-warn"
+            : clamped >= 60
+              ? "depth-bar-fill depth-bar-risk"
+              : clamped >= 40
+                ? "depth-bar-fill depth-bar-warn"
+                : "depth-bar-fill";
         return `
           <div class="conc-tier">
             <div class="conc-tier-top">
               <span>${esc(t.label)}</span>
-              <strong>${esc(t.pct.toFixed(1))}%</strong>
+              <strong>${t.pct !== null ? `${esc(t.pct.toFixed(1))}%` : "—"}</strong>
             </div>
             <div class="depth-bar-track"><div class="${fillCls}" style="width:${clamped.toFixed(1)}%"></div></div>
             <span class="conc-tier-usd">${esc(fmtUsd(t.usd, 0))} of ${esc(fmtUsd(conc.total_visible_closing_depth_usd, 0))} visible</span>
@@ -2797,7 +3268,7 @@
       <div class="perps-conc-box">
         <div class="perps-conc-head">
           <strong>Closing-Book Level Concentration (${esc(String(conc.visible_levels_count))} visible ${esc(conc.closing_side)})</strong>
-          <span class="badge ${classBadge}">${esc(conc.classification.replace(/_/g, " "))}</span>
+          <span class="badge ${classBadge}">${esc(classLabel)}</span>
         </div>
         <div class="perps-conc-bars">${barCards}</div>
         <p class="conc-rationale">${esc(conc.rationale || "")}</p>
@@ -2809,20 +3280,56 @@
     const pos = result.position;
     const exec = result.exit_execution_estimate;
     const conc = result.orderbook_concentration;
+    const execCovPct = parseFiniteNumber(exec && exec.coverage_pct);
+    const top3Share = parseFiniteNumber(conc && conc.top_3_levels_share_pct);
+    const plainSpreadBps = parseFiniteNumber(
+      result.market_context && result.market_context.spread_bps,
+    );
     const lines = [
       `EXITIQ — Live Phoenix Perpetual Exit Assessment (Read-Only)`,
       `Market: ${result.market_context.symbol} (${result.market.name}) | Side: ${pos.side.toUpperCase()} (${pos.closing_action})`,
-      `Hypothetical Notional: ${fmtUsd(pos.notional_usd, 2)} (${pos.base_size} ${result.market_context.symbol}) | Leverage: ${pos.implied_leverage}x | Collateral: ${fmtUsd(pos.collateral_usd, 2)}`,
+      `Hypothetical Notional: ${fmtUsd(pos.notional_usd, 2)} (${pos.base_size !== null ? pos.base_size : "Unavailable"} ${result.market_context.symbol}) | Leverage: ${formatPerpsLeverageLabel(pos.implied_leverage)} | Collateral: ${fmtUsd(pos.collateral_usd, 2)}`,
       `Data Freshness: ${result.data_freshness.freshness_status.toUpperCase()} | Fetched: ${result.data_freshness.fetched_at_utc} | Book Slot: ${result.market_context.orderbook_slot}`,
-      `Live Mark Price: ${fmtPrice(result.market_context.mark_price)} | Spread: ${result.market_context.spread_bps !== null ? `${result.market_context.spread_bps} bps` : "N/A"}`,
-      `Visible Depth Coverage: ${exec.coverage_pct}% (${exec.sufficient_visible_depth ? "Sufficient visible book depth" : "PARTIAL visible book depth"})`,
+      `Live Mark Price: ${fmtPrice(result.market_context.mark_price)} | Spread: ${plainSpreadBps !== null ? `${plainSpreadBps} bps` : "N/A"}${result.market_context.book_integrity_status && result.market_context.book_integrity_status !== "NORMAL" ? ` | Book Integrity: ${result.market_context.book_integrity_status}` : ""}`,
+      `Visible Depth Coverage: ${execCovPct !== null ? `${execCovPct}%` : "Unavailable (—)"} (${formatPerpsCoverageStatusLabel(exec, result.market_context)})`,
       `Estimated VWAP Close: ${fmtPrice(exec.vwap_close_price)} | Total Est. Exit Friction: ${fmtPerpsBps(exec.total_estimated_exit_friction_bps)} (${fmtUsd(exec.total_estimated_exit_friction_usd, 2)})`,
-      `Book Concentration: Top 3 levels = ${conc.top_3_levels_share_pct}% across ${conc.visible_levels_count} visible levels (${conc.classification})`,
+      `Book Concentration: Top 3 levels = ${top3Share !== null ? `${top3Share}%` : "Unavailable (numeric overflow)"} across ${conc.visible_levels_count} visible levels (${conc.classification})`,
       `Stress Scenarios:`,
-      ...result.stress_scenarios.map(
-        (s) =>
-          `  - ${s.label}: Stressed Mark ${fmtPrice(s.stressed_mark_price)} | Coverage ${s.stressed_coverage_pct}% | Cost ${fmtPerpsBps(s.stressed_close_cost_vs_mid_bps)} | Est. Equity ${fmtUsd(s.stressed_estimated_equity_usd, 2)} | Illustrative MM: ${s.illustrative_maintenance_margin.status}`,
-      ),
+      ...result.stress_scenarios.map((s) => {
+        const parentSanitized = isPerpsSanitizedCoverageRecord(
+          exec,
+          result.market_context,
+        );
+        const isSanitized =
+          s.stressed_coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET" ||
+          (s.stressed_coverage_trust_status === undefined && parentSanitized);
+        const oppositeCorrupted = Boolean(
+          result.market_context &&
+            result.market_context.opposite_side_corrupted &&
+            !isSanitized,
+        );
+        const stressCovPct = parseFiniteNumber(s && s.stressed_coverage_pct);
+        const covText =
+          stressCovPct !== null ? `${stressCovPct}%` : "Unavailable (—)";
+        const covSuffix =
+          stressCovPct === null
+            ? formatPerpsUnavailableReasonTag(
+                s.stressed_coverage_status,
+                s.stressed_measurement_reason,
+              ) !== "Unavailable"
+              ? ` (${formatPerpsUnavailableReasonTag(s.stressed_coverage_status, s.stressed_measurement_reason)})`
+              : isSanitized
+                ? " (sanitized subset · unverified)"
+                : ""
+            : isSanitized
+              ? stressCovPct <= 0
+                ? " (0% usable — corrupted book)"
+                : " (sanitized subset · unverified)"
+              : oppositeCorrupted
+                ? " (whole book degraded · mid suppressed)"
+                : "";
+        return `  - ${s.label}: Stressed Mark ${fmtPrice(s.stressed_mark_price)} | Coverage ${covText}${covSuffix} | Cost ${fmtPerpsBps(s.stressed_close_cost_vs_mid_bps)} | Est. Equity ${fmtUsd(s.stressed_estimated_equity_usd, 2)} | Illustrative MM: ${s.illustrative_maintenance_margin.status}`;
+      }),
       `Disclaimer: ${result.disclaimers.execution}`,
       `Margin Note: ${result.disclaimers.margin}`,
     ];
@@ -2841,84 +3348,19 @@
 
     updatePerpsBannerFromFreshness(df.freshness_status);
 
-    let firstFullCoverageMarked = false;
-    const depthRows = (result.depth_ladder || [])
-      .map((band) => {
-        const rawPct = Number(band.covers_position_pct) || 0;
-        const pct = Math.min(100, Math.max(0, rawPct));
-        const isFirstFull = !firstFullCoverageMarked && rawPct >= 100;
-        if (isFirstFull) firstFullCoverageMarked = true;
-        const barCls =
-          pct >= 100
-            ? "depth-bar-fill"
-            : pct >= 50
-              ? "depth-bar-fill depth-bar-warn"
-              : "depth-bar-fill depth-bar-risk";
-        return `
-          <tr${isFirstFull ? ' class="row-coverage-met"' : ""}>
-            <td>
-              <strong>${esc(band.band_label)}</strong>
-              ${isFirstFull ? ' <span class="tag-sm tag-clean">100% Covered</span>' : ""}
-            </td>
-            <td class="mono num-col">${esc(fmtUsd(band.notional_usd, 0))}</td>
-            <td class="mono num-col">${esc(String(band.levels_count))}</td>
-            <td>
-              <div class="depth-bar-cell">
-                <div class="depth-bar-track"><div class="${barCls}" style="width:${pct.toFixed(1)}%"></div></div>
-                <span class="mono num-col" style="min-width:52px;">${esc(rawPct.toFixed(1))}%</span>
-              </div>
-            </td>
-          </tr>
-        `;
-      })
-      .join("");
+    const depthRows = buildPerpsDepthLadderRowsHtml(result.depth_ladder);
 
-    const sensRows = (result.size_sensitivity_curve || [])
-      .map((pt) => {
-        const isCurrent = Math.abs(pt.multiplier - 1) < 0.001;
-        return `
-          <tr${isCurrent ? ' class="row-target-highlight"' : ""}>
-            <td class="mono">${esc(pt.multiplier_label)}${isCurrent ? " (Target)" : ""}</td>
-            <td class="mono num-col">${esc(fmtUsd(pt.notional_usd, 0))}</td>
-            <td class="mono num-col">${esc(Number(pt.coverage_pct).toFixed(1))}%</td>
-            <td class="mono num-col">${esc(fmtPrice(pt.vwap_close_price))}</td>
-            <td class="mono num-col">${esc(fmtPerpsBps(pt.total_estimated_exit_friction_bps))}</td>
-            <td class="mono num-col">${esc(fmtUsd(pt.total_estimated_exit_friction_usd, 2))}</td>
-          </tr>
-        `;
-      })
-      .join("");
+    const sensRows = buildPerpsSizeSensitivityRowsHtml(
+      result.size_sensitivity_curve,
+      ctx,
+    );
 
-    const stressRows = (result.stress_scenarios || [])
-      .map((s) => {
-        const mm = s.illustrative_maintenance_margin;
-        const mmMeta = perpsMmBadgeMeta(mm.status);
-        const moveSign = pos.side === "long" ? "-" : "+";
-        const rowCls =
-          mm.status === "BELOW_ILLUSTRATIVE_MM"
-            ? "stress-row-below"
-            : mm.status === "NEAR_ILLUSTRATIVE_MM"
-              ? "stress-row-near"
-              : "";
-        return `
-          <tr${rowCls ? ` class="${rowCls}"` : ""}>
-            <td>
-              <strong>${esc(s.label)}</strong>
-              <div class="muted-caption">${esc(moveSign + s.assumptions.adverse_price_move_pct + "% price · -" + s.assumptions.book_depth_haircut_pct + "% visible depth")}</div>
-            </td>
-            <td class="mono num-col">${esc(fmtPrice(s.stressed_mark_price))}</td>
-            <td class="mono num-col">${esc(Number(s.stressed_coverage_pct).toFixed(1))}%</td>
-            <td class="mono num-col">${esc(fmtPerpsBps(s.stressed_close_cost_vs_mid_bps))}</td>
-            <td class="mono num-col ${s.stressed_unrealized_pnl_usd < 0 ? "neg" : "pos"}">${esc(fmtSignedUsd(s.stressed_unrealized_pnl_usd))}</td>
-            <td class="mono num-col ${s.stressed_estimated_equity_usd <= 0 ? "neg" : ""}">${esc(fmtUsd(s.stressed_estimated_equity_usd, 0))}</td>
-            <td>
-              <span class="badge ${mmMeta.cls}">${esc(mmMeta.label)}</span>
-              <div class="muted-caption mono">Buffer: ${esc(fmtSignedUsd(mm.estimated_buffer_above_maintenance_usd))}</div>
-            </td>
-          </tr>
-        `;
-      })
-      .join("");
+    const stressRows = buildPerpsStressRowsHtml(
+      result.stress_scenarios,
+      pos,
+      ctx,
+      exec,
+    );
 
     const DIMENSION_LENSES = {
       book_coverage: {
@@ -2986,14 +3428,7 @@
         (p) => Math.abs(p.multiplier - 1) < 0.001,
       ) || (result.size_sensitivity_curve || [])[0];
 
-    const formatTvStatusLine = (pt) => {
-      if (!pt) return "";
-      const isTarget = Math.abs(pt.multiplier - 1) < 0.001;
-      return `
-        <span><strong>${esc(ctx.symbol)} ${esc(pos.side.toUpperCase())}</strong> · ${esc(pt.multiplier_label)}${isTarget ? " Target" : ""} (<strong>${esc(fmtUsd(pt.notional_usd, 0))}</strong>)</span>
-        <span>Friction <strong>${esc(fmtPerpsBps(pt.total_estimated_exit_friction_bps))}</strong> · Cost <strong>${esc(fmtUsd(pt.total_estimated_exit_friction_usd, 2))}</strong> · Coverage <strong>${esc(Number(pt.coverage_pct).toFixed(1))}%</strong> · VWAP <strong>${esc(fmtPrice(pt.vwap_close_price))}</strong></span>
-      `;
-    };
+    const formatTvStatusLine = (pt) => formatPerpsTvStatusLineHtml(pt, ctx, pos);
 
     // Compact 3-row Stress preview for Exit Overview tab
     const compactStressRows = (result.stress_scenarios || [])
@@ -3014,7 +3449,7 @@
               <div class="muted-caption">${esc(moveSign + s.assumptions.adverse_price_move_pct + "% / -" + s.assumptions.book_depth_haircut_pct + "% depth")}</div>
             </td>
             <td class="mono num-col">${esc(fmtPerpsBps(s.stressed_close_cost_vs_mid_bps))}</td>
-            <td class="mono num-col ${s.stressed_estimated_equity_usd <= 0 ? "neg" : ""}">${esc(fmtUsd(s.stressed_estimated_equity_usd, 0))}</td>
+            <td class="mono num-col ${s.stressed_estimated_equity_usd !== null && s.stressed_estimated_equity_usd <= 0 ? "neg" : ""}">${esc(fmtUsd(s.stressed_estimated_equity_usd, 0))}</td>
             <td><span class="badge ${mmMeta.cls}">${esc(mmMeta.label)}</span></td>
           </tr>
         `;
@@ -3352,7 +3787,7 @@
               <span class="term-tip" title="Estimated closing cost versus mid-price (half-spread + order-book walk impact) plus Phoenix's verified market taker fee, in basis points and USD." aria-label="About Est. Cost to Close">?</span>
             </span>
             <strong class="v2-kpi-val">${esc(fmtPerpsBps(exec.total_estimated_exit_friction_bps))}</strong>
-            <span class="v2-kpi-sub">${esc(fmtUsd(exec.total_estimated_exit_friction_usd, 2))} (incl. ${esc(String(exec.estimated_taker_fee_bps))} bps fee)</span>
+            <span class="v2-kpi-sub">${esc(fmtUsd(exec.total_estimated_exit_friction_usd, 2))} (${esc(formatPerpsTakerFeeInclusionText(exec.estimated_taker_fee_bps))})</span>
           </div>
           <div class="v2-kpi">
             <span class="v2-kpi-label">
@@ -3367,16 +3802,16 @@
               <span>Visible Depth Coverage</span>
               <span class="term-tip" title="Percentage of your hypothetical position size covered by visible resting orders on the closing side of Phoenix's order book at snapshot time (not a guaranteed fill)." aria-label="About Visible Depth Coverage">?</span>
             </span>
-            <strong class="v2-kpi-val ${exec.sufficient_visible_depth ? "" : "neg"}">${esc(Number(exec.coverage_pct).toFixed(1))}%</strong>
-            <span class="v2-kpi-sub">${esc(fmtCompactUsd(conc.total_visible_closing_depth_usd))} across ${esc(String(conc.visible_levels_count))} lvls</span>
+            <strong class="v2-kpi-val ${parseFiniteNumber(exec.coverage_pct) !== null && exec.sufficient_visible_depth && !ctx.opposite_side_corrupted ? "" : "neg"}">${parseFiniteNumber(exec.coverage_pct) !== null ? `${esc(parseFiniteNumber(exec.coverage_pct).toFixed(1))}%` : "—"}</strong>
+            <span class="v2-kpi-sub">${esc(formatPerpsCoverageKpiSub(exec, conc, ctx))}</span>
           </div>
           <div class="v2-kpi">
             <span class="v2-kpi-label">
               <span>Top-3 Book Concentration</span>
               <span class="term-tip" title="Share of total visible closing-side book liquidity concentrated in the 3 largest resting price levels. Higher concentration increases vulnerability to quote pulls." aria-label="About Top-3 Book Concentration">?</span>
             </span>
-            <strong class="v2-kpi-val">${esc(Number(conc.top_3_levels_share_pct).toFixed(1))}%</strong>
-            <span class="v2-kpi-sub">${esc(conc.classification.replace(/_/g, " "))}</span>
+            <strong class="v2-kpi-val">${parseFiniteNumber(conc.top_3_levels_share_pct) !== null ? `${esc(parseFiniteNumber(conc.top_3_levels_share_pct).toFixed(1))}%` : "—"}</strong>
+            <span class="v2-kpi-sub">${esc(conc.classification === "UNAVAILABLE_NUMERIC_OVERFLOW" ? "Unavailable (Numeric Overflow)" : conc.classification.replace(/_/g, " "))}</span>
           </div>
         </div>
 
@@ -3389,9 +3824,9 @@
           <div class="v2-meta-inline">
             <span>Size: <strong>${esc(fmtBaseSize(pos.base_size))} ${esc(ctx.symbol)}</strong></span>
             <span>Entry: <strong>${esc(fmtPrice(pos.entry_price))}</strong>${pos.entry_price_assumed_mark ? " (live mark)" : ""}</span>
-            <span>Collateral: <strong>${esc(fmtUsd(pos.collateral_usd, 0))}</strong> (${esc(String(pos.implied_leverage))}x)</span>
+            <span>Collateral: <strong>${esc(fmtUsd(pos.collateral_usd, 0))}</strong> (${esc(formatPerpsLeverageLabel(pos.implied_leverage))})</span>
             <span>Est. uPnL: <strong>${esc(fmtSignedUsd(pos.current_unrealized_pnl_usd))}</strong></span>
-            <span>Position Share of Book: <strong>${conc.position_share_of_visible_book_pct !== null ? `${Number(conc.position_share_of_visible_book_pct).toFixed(1)}%` : "—"}</strong></span>
+            <span>Position Share of Book: <strong>${parseFiniteNumber(conc.position_share_of_visible_book_pct) !== null ? `${parseFiniteNumber(conc.position_share_of_visible_book_pct).toFixed(1)}%` : "—"}</strong></span>
             <span>Book Slot: <code>#${esc(String(ctx.orderbook_slot))}</code></span>
           </div>
         </div>
@@ -3657,8 +4092,13 @@
       symbol: assess.market_context.symbol,
       side: assess.position.side,
       notional_usd: assess.position.notional_usd,
-      leverage: assess.position.implied_leverage,
     };
+    const lev = parseFiniteNumber(assess.position.implied_leverage);
+    if (lev !== null && lev >= 1 && lev <= 100) {
+      payload.leverage = lev;
+    } else if (parseFiniteNumber(assess.position.collateral_usd) !== null) {
+      payload.collateral_usd = parseFiniteNumber(assess.position.collateral_usd);
+    }
     if (!assess.position.entry_price_assumed_mark && assess.position.entry_price > 0) {
       payload.entry_price = assess.position.entry_price;
     }
@@ -3671,13 +4111,21 @@
     setPerpsSide(assess.position.side);
     if (el.perpsMarketSelect) el.perpsMarketSelect.value = sym;
     if (el.perpsNotionalInput) el.perpsNotionalInput.value = String(assess.position.notional_usd);
-    if (el.perpsLeverageInput) el.perpsLeverageInput.value = String(assess.position.implied_leverage);
+    const lev = parseFiniteNumber(assess.position.implied_leverage);
+    if (el.perpsLeverageInput) {
+      el.perpsLeverageInput.value = lev !== null ? String(lev) : "";
+    }
     if (el.perpsEntryInput) {
       el.perpsEntryInput.value = assess.position.entry_price_assumed_mark
         ? ""
         : String(assess.position.entry_price);
     }
-    if (el.perpsCollateralInput) el.perpsCollateralInput.value = "";
+    if (el.perpsCollateralInput) {
+      el.perpsCollateralInput.value =
+        lev === null && parseFiniteNumber(assess.position.collateral_usd) !== null
+          ? String(assess.position.collateral_usd)
+          : "";
+    }
     syncPerpsFormIndicators();
   }
 
@@ -3701,35 +4149,57 @@
     }
     const a = comp.baseline;
     const b = comp.fresh;
+    const aLev = parseFiniteNumber(a.position.implied_leverage);
+    const bLev = parseFiniteNumber(b.position.implied_leverage);
     const sameInputs =
       a.market_context.symbol === b.market_context.symbol &&
       a.position.side === b.position.side &&
       Math.abs(a.position.notional_usd - b.position.notional_usd) < 0.01 &&
-      Math.abs(a.position.implied_leverage - b.position.implied_leverage) < 0.01;
+      ((aLev === null && bLev === null) ||
+        (aLev !== null && bLev !== null && Math.abs(aLev - bLev) < 0.01));
 
-    const aCost = a.exit_execution_estimate.total_estimated_exit_friction_bps;
-    const bCost = b.exit_execution_estimate.total_estimated_exit_friction_bps;
+    const aCost = parseFiniteNumber(
+      a.exit_execution_estimate.total_estimated_exit_friction_bps,
+    );
+    const bCost = parseFiniteNumber(
+      b.exit_execution_estimate.total_estimated_exit_friction_bps,
+    );
     const costDeltaBps = aCost !== null && bCost !== null ? bCost - aCost : null;
+    const aCostUsd = parseFiniteNumber(
+      a.exit_execution_estimate.total_estimated_exit_friction_usd,
+    );
+    const bCostUsd = parseFiniteNumber(
+      b.exit_execution_estimate.total_estimated_exit_friction_usd,
+    );
     const costDeltaUsd =
-      a.exit_execution_estimate.total_estimated_exit_friction_usd !== null &&
-      b.exit_execution_estimate.total_estimated_exit_friction_usd !== null
-        ? b.exit_execution_estimate.total_estimated_exit_friction_usd -
-          a.exit_execution_estimate.total_estimated_exit_friction_usd
-        : null;
+      aCostUsd !== null && bCostUsd !== null ? bCostUsd - aCostUsd : null;
 
-    const covDelta =
-      Number(b.exit_execution_estimate.coverage_pct) -
-      Number(a.exit_execution_estimate.coverage_pct);
+    const aCov = parseFiniteNumber(a.exit_execution_estimate.coverage_pct);
+    const bCov = parseFiniteNumber(b.exit_execution_estimate.coverage_pct);
+    const covDelta = aCov !== null && bCov !== null ? bCov - aCov : null;
+    const eitherCovUnavailable = aCov === null || bCov === null;
+
+    const aSpread = parseFiniteNumber(a.market_context.spread_bps);
+    const bSpread = parseFiniteNumber(b.market_context.spread_bps);
     const spreadDelta =
-      a.market_context.spread_bps !== null && b.market_context.spread_bps !== null
-        ? Number(b.market_context.spread_bps) - Number(a.market_context.spread_bps)
-        : null;
+      aSpread !== null && bSpread !== null ? bSpread - aSpread : null;
+
+    const aDepthUsd = parseFiniteNumber(
+      a.orderbook_concentration.total_visible_closing_depth_usd,
+    );
+    const bDepthUsd = parseFiniteNumber(
+      b.orderbook_concentration.total_visible_closing_depth_usd,
+    );
     const depthDelta =
-      Number(b.orderbook_concentration.total_visible_closing_depth_usd) -
-      Number(a.orderbook_concentration.total_visible_closing_depth_usd);
-    const top3Delta =
-      Number(b.orderbook_concentration.top_3_levels_share_pct) -
-      Number(a.orderbook_concentration.top_3_levels_share_pct);
+      aDepthUsd !== null && bDepthUsd !== null ? bDepthUsd - aDepthUsd : null;
+
+    const aTop3 = parseFiniteNumber(
+      a.orderbook_concentration.top_3_levels_share_pct,
+    );
+    const bTop3 = parseFiniteNumber(
+      b.orderbook_concentration.top_3_levels_share_pct,
+    );
+    const top3Delta = aTop3 !== null && bTop3 !== null ? bTop3 - aTop3 : null;
     const slotDelta =
       Number(b.market_context.orderbook_slot) - Number(a.market_context.orderbook_slot);
 
@@ -3739,11 +4209,115 @@
     const bMmStatus = bSevere?.illustrative_maintenance_margin?.status || "—";
     const stressChanged = aMmStatus !== bMmStatus;
 
+    const aIntegrity = a.market_context.book_integrity_status || "NORMAL";
+    const bIntegrity = b.market_context.book_integrity_status || "NORMAL";
+    const aSanitized = isPerpsSanitizedCoverageRecord(
+      a.exit_execution_estimate,
+      a.market_context,
+    );
+    const bSanitized = isPerpsSanitizedCoverageRecord(
+      b.exit_execution_estimate,
+      b.market_context,
+    );
+    const aOppCorrupt = Boolean(a.market_context.opposite_side_corrupted);
+    const bOppCorrupt = Boolean(b.market_context.opposite_side_corrupted);
+    const aTrustLabel =
+      aCov === null
+        ? aSanitized
+          ? "Coverage unavailable · sanitized subset"
+          : "Coverage unavailable"
+        : aSanitized
+          ? "Unverified sanitized subset"
+          : aOppCorrupt
+            ? "Closing side clean · whole book degraded"
+            : "Verified visible book";
+    const bTrustLabel =
+      bCov === null
+        ? bSanitized
+          ? "Coverage unavailable · sanitized subset"
+          : "Coverage unavailable"
+        : bSanitized
+          ? "Unverified sanitized subset"
+          : bOppCorrupt
+            ? "Closing side clean · whole book degraded"
+            : "Verified visible book";
+    const trustDiffers =
+      aIntegrity !== bIntegrity ||
+      aSanitized !== bSanitized ||
+      aOppCorrupt !== bOppCorrupt ||
+      (aCov === null) !== (bCov === null);
+    const eitherSanitized = aSanitized || bSanitized;
+    const eitherNonNormal =
+      aIntegrity !== "NORMAL" ||
+      bIntegrity !== "NORMAL" ||
+      eitherSanitized ||
+      eitherCovUnavailable ||
+      aOppCorrupt ||
+      bOppCorrupt;
+
+    const formatCompCoverageCell = (covVal, sanitized, integrity, oppCorrupt) => {
+      if (covVal === null) {
+        const tag = sanitized
+          ? "Unavailable · sanitized subset"
+          : "Coverage unavailable";
+        return `—<div class="muted-caption"><span class="tag-sm tag-excl">${esc(tag)}</span></div>`;
+      }
+      const pctStr = `${esc(covVal.toFixed(1))}%`;
+      if (sanitized) {
+        const tag =
+          covVal <= 0
+            ? "0% usable (corrupted book)"
+            : "Sanitized subset · unverified";
+        return `${pctStr}<div class="muted-caption"><span class="tag-sm tag-excl">${esc(tag)}</span></div>`;
+      }
+      if (oppCorrupt) {
+        return `${pctStr}<div class="muted-caption">Closing side clean · whole book degraded</div>`;
+      }
+      if (integrity !== "NORMAL") {
+        return `${pctStr}<div class="muted-caption">${esc(integrity)}</div>`;
+      }
+      return pctStr;
+    };
+
+    const covDeltaCls =
+      eitherCovUnavailable ||
+      covDelta === null ||
+      aSanitized !== bSanitized ||
+      eitherSanitized
+        ? ""
+        : covDelta < -0.1
+          ? "neg"
+          : covDelta > 0.1
+            ? "pos"
+            : "";
+    const covDeltaQualifier = eitherCovUnavailable
+      ? '<div class="muted-caption"><span class="tag-sm tag-excl">Not comparable · coverage unavailable</span></div>'
+      : aSanitized !== bSanitized
+        ? '<div class="muted-caption"><span class="tag-sm tag-excl">Not directly comparable · trust mismatch</span></div>'
+        : eitherSanitized
+          ? '<div class="muted-caption"><span class="tag-sm tag-excl">Sanitized subsets · unverified</span></div>'
+          : trustDiffers
+            ? '<div class="muted-caption">Integrity status changed</div>'
+            : "";
+
     // Plain-language change narrative
     const notes = [];
     if (!sameInputs) {
       notes.push(
-        `Position assumptions differ (${a.market_context.symbol} ${a.position.side.toUpperCase()} ${fmtUsd(a.position.notional_usd, 0)} ${a.position.implied_leverage}x vs. ${b.market_context.symbol} ${b.position.side.toUpperCase()} ${fmtUsd(b.position.notional_usd, 0)} ${b.position.implied_leverage}x), so differences reflect both position inputs and market state.`,
+        `Position assumptions differ (${a.market_context.symbol} ${a.position.side.toUpperCase()} ${fmtUsd(a.position.notional_usd, 0)} ${formatPerpsLeverageLabel(a.position.implied_leverage)} vs. ${b.market_context.symbol} ${b.position.side.toUpperCase()} ${fmtUsd(b.position.notional_usd, 0)} ${formatPerpsLeverageLabel(b.position.implied_leverage)}), so differences reflect both position inputs and market state.`,
+      );
+    }
+    if (eitherCovUnavailable) {
+      notes.push(
+        "Visible depth coverage is unavailable in one or both snapshots; coverage delta cannot be computed or treated as directly comparable.",
+      );
+    } else if (trustDiffers) {
+      notes.push(
+        `Book integrity / coverage trust changed between snapshots (${aIntegrity} · ${aTrustLabel} vs. ${bIntegrity} · ${bTrustLabel}); raw coverage percentages are not directly comparable as authoritative full-book coverage.`,
+      );
+    } else if (eitherSanitized) {
+      notes.push(
+        `Both snapshots reflect degraded sanitized-subset books (${aIntegrity}); coverage percentages are unverified and not authoritative full-book measurements.`,
       );
     }
     if (costDeltaBps !== null) {
@@ -3755,10 +4329,14 @@
         );
       }
     }
-    if (Math.abs(covDelta) >= 0.1) {
-      notes.push(`Visible depth coverage shifted ${fmtDelta(covDelta, "%", 1)}.`);
+    if (covDelta !== null && Math.abs(covDelta) >= 0.1) {
+      notes.push(
+        eitherSanitized
+          ? `Sanitized-subset coverage shifted ${fmtDelta(covDelta, "%", 1)} (unverified — not authoritative full-book coverage).`
+          : `Visible depth coverage shifted ${fmtDelta(covDelta, "%", 1)}.`,
+      );
     }
-    if (Math.abs(depthDelta) >= 1000) {
+    if (depthDelta !== null && Math.abs(depthDelta) >= 1000) {
       notes.push(
         `Close-side visible liquidity ${depthDelta > 0 ? "expanded" : "contracted"} by ${fmtSignedUsd(depthDelta)}.`,
       );
@@ -3770,6 +4348,16 @@
     } else {
       notes.push("Severe-stress illustrative MM status remained unchanged.");
     }
+
+    const integrityComparisonRow = eitherNonNormal
+      ? `
+                <tr>
+                  <td><strong>Book Integrity &amp; Coverage Trust</strong></td>
+                  <td class="mono num-col">${esc(aIntegrity)}<div class="muted-caption">${esc(aTrustLabel)}</div></td>
+                  <td class="mono num-col">${esc(bIntegrity)}<div class="muted-caption">${esc(bTrustLabel)}</div></td>
+                  <td class="mono num-col">${trustDiffers ? '<span class="tag-sm tag-excl">Integrity / Trust Changed</span>' : '<span class="tag-sm tag-excl">Both Non-Normal</span>'}</td>
+                </tr>`
+      : "";
 
     container.classList.remove("hidden");
     container.innerHTML = `
@@ -3799,6 +4387,7 @@
                 </tr>
               </thead>
               <tbody>
+                ${integrityComparisonRow}
                 <tr>
                   <td><strong>Estimated Close Cost</strong></td>
                   <td class="mono num-col">${esc(fmtPerpsBps(aCost))} (${esc(fmtUsd(a.exit_execution_estimate.total_estimated_exit_friction_usd, 2))})</td>
@@ -3807,27 +4396,27 @@
                 </tr>
                 <tr>
                   <td><strong>Visible Depth Coverage</strong></td>
-                  <td class="mono num-col">${esc(Number(a.exit_execution_estimate.coverage_pct).toFixed(1))}%</td>
-                  <td class="mono num-col">${esc(Number(b.exit_execution_estimate.coverage_pct).toFixed(1))}%</td>
-                  <td class="mono num-col ${covDelta < -0.1 ? "neg" : covDelta > 0.1 ? "pos" : ""}">${esc(fmtDelta(covDelta, "%", 1))}</td>
+                  <td class="mono num-col">${formatCompCoverageCell(aCov, aSanitized, aIntegrity, aOppCorrupt)}</td>
+                  <td class="mono num-col">${formatCompCoverageCell(bCov, bSanitized, bIntegrity, bOppCorrupt)}</td>
+                  <td class="mono num-col ${covDeltaCls}">${esc(fmtDelta(covDelta, "%", 1))}${covDeltaQualifier}</td>
                 </tr>
                 <tr>
                   <td><strong>Top-of-Book Spread</strong></td>
-                  <td class="mono num-col">${a.market_context.spread_bps !== null ? `${Number(a.market_context.spread_bps).toFixed(2)} bps` : "—"}</td>
-                  <td class="mono num-col">${b.market_context.spread_bps !== null ? `${Number(b.market_context.spread_bps).toFixed(2)} bps` : "—"}</td>
-                  <td class="mono num-col ${spreadDelta > 0.05 ? "neg" : spreadDelta < -0.05 ? "pos" : ""}">${esc(fmtDelta(spreadDelta, " bps"))}</td>
+                  <td class="mono num-col">${aSpread !== null ? `${aSpread.toFixed(2)} bps` : "—"}</td>
+                  <td class="mono num-col">${bSpread !== null ? `${bSpread.toFixed(2)} bps` : "—"}</td>
+                  <td class="mono num-col ${spreadDelta !== null && spreadDelta > 0.05 ? "neg" : spreadDelta !== null && spreadDelta < -0.05 ? "pos" : ""}">${esc(fmtDelta(spreadDelta, " bps"))}</td>
                 </tr>
                 <tr>
                   <td><strong>Close-Side Visible Liquidity</strong></td>
-                  <td class="mono num-col">${esc(fmtCompactUsd(a.orderbook_concentration.total_visible_closing_depth_usd))}</td>
-                  <td class="mono num-col">${esc(fmtCompactUsd(b.orderbook_concentration.total_visible_closing_depth_usd))}</td>
-                  <td class="mono num-col ${depthDelta < -1000 ? "neg" : depthDelta > 1000 ? "pos" : ""}">${esc(fmtSignedUsd(depthDelta))}</td>
+                  <td class="mono num-col">${esc(fmtCompactUsd(aDepthUsd))}</td>
+                  <td class="mono num-col">${esc(fmtCompactUsd(bDepthUsd))}</td>
+                  <td class="mono num-col ${depthDelta !== null && depthDelta < -1000 ? "neg" : depthDelta !== null && depthDelta > 1000 ? "pos" : ""}">${esc(fmtSignedUsd(depthDelta))}</td>
                 </tr>
                 <tr>
                   <td><strong>Top-3 Level Concentration</strong></td>
-                  <td class="mono num-col">${esc(Number(a.orderbook_concentration.top_3_levels_share_pct).toFixed(1))}%</td>
-                  <td class="mono num-col">${esc(Number(b.orderbook_concentration.top_3_levels_share_pct).toFixed(1))}%</td>
-                  <td class="mono num-col ${top3Delta > 0.5 ? "neg" : top3Delta < -0.5 ? "pos" : ""}">${esc(fmtDelta(top3Delta, "%", 1))}</td>
+                  <td class="mono num-col">${aTop3 !== null ? `${esc(aTop3.toFixed(1))}%` : "—"}</td>
+                  <td class="mono num-col">${bTop3 !== null ? `${esc(bTop3.toFixed(1))}%` : "—"}</td>
+                  <td class="mono num-col ${top3Delta !== null && top3Delta > 0.5 ? "neg" : top3Delta !== null && top3Delta < -0.5 ? "pos" : ""}">${esc(fmtDelta(top3Delta, "%", 1))}</td>
                 </tr>
                 <tr>
                   <td><strong>Data Freshness &amp; Solana Slot</strong></td>
@@ -3911,7 +4500,7 @@
             </td>
             <td><span class="tag-sm">${esc(m.asset_class || "Perp")}</span></td>
             <td class="mono num-col">${esc(String(m.max_leverage))}x</td>
-            <td class="mono num-col">${esc(String(m.taker_fee_bps))} bps</td>
+            <td class="mono num-col">${parseFiniteNumber(m.taker_fee_bps) !== null ? `${esc(String(parseFiniteNumber(m.taker_fee_bps)))} bps` : "—"}</td>
             <td class="mono num-col">${esc(String(fundHours))}h</td>
             <td class="num-col">
               <button type="button" class="btn btn-secondary btn-compact" data-inspect-sym="${esc(m.symbol)}">
@@ -3956,11 +4545,12 @@
 
       state.marketsInspectedSnapshot = snap;
       const df = snap.data_freshness || {};
-      const bidDepth = Number(snap.total_bid_depth_usd) || 0;
-      const askDepth = Number(snap.total_ask_depth_usd) || 0;
-      const combined = bidDepth + askDepth;
-      const bidPct = combined > 0 ? (bidDepth / combined) * 100 : 50;
-      const askPct = combined > 0 ? 100 - bidPct : 50;
+      const inspectorBalance = buildPerpsBookBalanceHtml(
+        snap.total_bid_depth_usd,
+        snap.total_ask_depth_usd,
+      );
+      const bidDepth = inspectorBalance.bidDepth;
+      const askDepth = inspectorBalance.askDepth;
       const funding = snap.funding || {};
       const fundText =
         funding.available && funding.latest_rate_pct_per_interval !== null
@@ -3984,7 +4574,7 @@
           <div class="v4-inspector-cell">
             <span>Top of Book</span>
             <strong>${esc(fmtPrice(snap.best_bid))} / ${esc(fmtPrice(snap.best_ask))}</strong>
-            <small>Spread ${snap.spread_bps !== null ? `${Number(snap.spread_bps).toFixed(2)} bps` : "—"}</small>
+            <small>Spread ${esc(formatPerpsSpreadBpsLabel(snap.spread_bps, "—"))}</small>
           </div>
           <div class="v4-inspector-cell">
             <span>Latest Funding</span>
@@ -4004,19 +4594,13 @@
         </div>
 
         <div class="v4-inspector-balance">
-          <div class="book-balance-labels">
-            <span class="book-balance-bid-txt">Bids <strong>${esc(bidPct.toFixed(0))}%</strong></span>
-            <span class="book-balance-ask-txt">Asks <strong>${esc(askPct.toFixed(0))}%</strong></span>
-          </div>
-          <div class="book-balance-track">
-            <div class="book-balance-bid" style="width:${bidPct.toFixed(1)}%"></div>
-            <div class="book-balance-ask" style="width:${askPct.toFixed(1)}%"></div>
-          </div>
+          ${inspectorBalance.labelsHtml}
+          ${inspectorBalance.trackHtml}
         </div>
 
         <div class="v4-inspector-meta">
           <span>Max Leverage: <strong>${esc(String(snap.risk_parameters?.max_leverage))}x</strong></span>
-          <span>Taker Fee: <strong>${esc(String(snap.market?.taker_fee_bps))} bps</strong></span>
+          <span>Taker Fee: <strong>${parseFiniteNumber(snap.market?.taker_fee_bps) !== null ? `${esc(String(parseFiniteNumber(snap.market?.taker_fee_bps)))} bps` : "Unavailable"}</strong></span>
           <span>Slot: <code>#${esc(String(snap.orderbook_slot))}</code></span>
           <span>Fetched: <strong>${esc(fmtTimeUtcShort(df.fetched_at_utc))}</strong></span>
         </div>
@@ -4178,6 +4762,8 @@
                 .map((item) => {
                   const checked = state.savedSelectedIds.includes(item.saved_id);
                   const dt = item.saved_at_utc ? item.saved_at_utc.replace("T", " ").slice(0, 19) : "—";
+                  const savedCov = parseFiniteNumber(item.coverage_pct);
+                  const savedTop3 = parseFiniteNumber(item.top_3_share_pct);
                   return `
                     <tr>
                       <td>
@@ -4187,14 +4773,14 @@
                         <strong>${esc(item.symbol)}</strong>
                         <span class="tag-sm ${item.side === "long" ? "tag-clean" : "tag-excl"}" style="margin-left:5px;">${esc(item.side.toUpperCase())}</span>
                       </td>
-                      <td class="mono num-col">${esc(fmtUsd(item.notional_usd, 0))} · ${esc(String(item.leverage))}x</td>
+                      <td class="mono num-col">${esc(fmtUsd(item.notional_usd, 0))} · ${esc(formatPerpsLeverageLabel(item.leverage))}</td>
                       <td>
                         <div class="mono" style="font-size:0.76rem;">${esc(dt)} UTC</div>
                         <div class="muted-caption">Slot #${esc(String(item.orderbook_slot))} · ${esc(String(item.freshness_status).toUpperCase())}</div>
                       </td>
                       <td class="mono num-col">${esc(fmtPerpsBps(item.total_friction_bps))}</td>
-                      <td class="mono num-col ${item.coverage_pct < 100 ? "neg" : ""}">${esc(Number(item.coverage_pct).toFixed(1))}%</td>
-                      <td class="mono num-col">${esc(Number(item.top_3_share_pct).toFixed(1))}%</td>
+                      <td class="mono num-col ${savedCov === null || savedCov < 100 || item.overall_verdict === "UNVERIFIED_DEGRADED_BOOK" ? "neg" : ""}">${savedCov !== null ? `${esc(savedCov.toFixed(1))}%` : "—"}${savedCov === null ? ' <span class="tag-sm tag-excl">UNAVAILABLE</span>' : item.overall_verdict === "UNVERIFIED_DEGRADED_BOOK" ? ' <span class="tag-sm tag-excl">DEGRADED</span>' : ""}</td>
+                      <td class="mono num-col">${savedTop3 !== null ? `${esc(savedTop3.toFixed(1))}%` : "—"}</td>
                       <td class="num-col">
                         <div class="v4-saved-row-actions">
                           <button type="button" class="btn btn-secondary btn-compact" data-open-saved="${esc(item.saved_id)}">Open</button>
@@ -4867,5 +5453,28 @@
     }
   }
 
-  void init();
+  if (typeof window !== "undefined") {
+    window.EXITIQ_PERPS_UI = Object.freeze({
+      perpsVerdictMeta,
+      formatPerpsCoverageStatusLabel,
+      formatPerpsCoverageKpiSub,
+      formatPerpsSpreadBpsLabel,
+      formatPerpsSpreadConditionLabel,
+      formatPerpsTakerFeeInclusionText,
+      buildPerpsPlainTextSummary,
+      buildPerpsDepthLadderRowsHtml,
+      buildPerpsSizeSensitivityRowsHtml,
+      buildPerpsStressRowsHtml,
+      formatPerpsTvStatusLineHtml,
+      buildPerpsBookBalanceHtml,
+      buildLiveOrderbookLadderHtml,
+      renderOrderbookConcentrationHtml,
+      renderPerpsSizeSensitivitySvg,
+      renderPerpsComparisonPanel,
+    });
+  }
+
+  if (typeof window === "undefined" || !window.__EXITIQ_SKIP_AUTO_INIT__) {
+    void init();
+  }
 })();

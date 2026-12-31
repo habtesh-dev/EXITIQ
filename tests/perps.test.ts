@@ -1,23 +1,40 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
+import {
+  CURRENT_SQLITE_SCHEMA_VERSION,
+  MvpAssessmentRepository,
+} from "../src/mvp/database.js";
 import { createMvpServer } from "../src/mvp/server.js";
 import {
   evaluatePerpsExitResilience,
+  resolveOrderbookDiscardedLevels,
   walkOrderBookForClose,
 } from "../src/perps/exit-engine.js";
 import {
   PhoenixPerpsClient,
   PhoenixUpstreamError,
   assertReadOnlyPhoenixEndpoint,
+  mapPhoenixMarketToListItem,
   type PhoenixTransport,
 } from "../src/perps/phoenix-client.js";
 import {
+  PERPS_ASSESSMENT_SCHEMA_VERSION,
   PERPS_EXECUTION_DISCLAIMER,
   PERPS_MARGIN_DISCLAIMER,
   PERPS_STRESS_DISCLAIMER,
   PerpsExitAssessmentRequestSchema,
+  computeAggregateDepthUsd,
+  computeTopOfBookMetrics,
+  detectOrderbookIntegrity,
+  normalizeOrderbookLevels,
+  normalizeOrderbookLevelsWithDiagnostics,
+  roundSchemaMetric,
+  safeRoundFinite,
+  type PerpsMarketSnapshot,
 } from "../src/perps/phoenix.schema.js";
 import { SecurityGuardrailError } from "../src/providers/jupiter.js";
 
@@ -386,6 +403,3950 @@ describe("Phoenix Perps exit calculation engine (Long, Short, multi-size, stress
     expect(longDim?.explanation).not.toContain("+12% adverse shock");
     expect(shortDim?.explanation).toContain("+12% adverse shock");
     expect(shortDim?.explanation).not.toContain("-12% adverse shock");
+  });
+});
+
+describe("Milestone M1-A: Base-contract coverage parity, duplicate aggregation, crossed books, and partial-fill reporting", () => {
+  async function makeSolSnapshot(
+    bids: [number, number][],
+    asks: [number, number][],
+    markPrice = 100.0,
+  ): Promise<PerpsMarketSnapshot> {
+    const baseTransport = createMockTransport();
+    const client = new PhoenixPerpsClient({
+      nowMs: () => 1_796_000_000_000,
+      transport: async (url, timeout) => {
+        if (url.pathname === "/v1/view/orderbook/SOL") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289900,
+              symbol: "SOL",
+              bids,
+              asks,
+            }),
+          };
+        }
+        if (url.pathname === "/v1/market/SOL/mark-price") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289900,
+              slotIndex: 1,
+              symbol: "SOL",
+              markPrice: { price: markPrice, slot: 478289900 },
+            }),
+          };
+        }
+        return baseTransport(url, timeout);
+      },
+    });
+    return client.getMarketSnapshot("SOL");
+  }
+
+  it("enforces base-contract coverage parity across walk, depth ladder, and concentration on deep Long and Short books (M-4)", async () => {
+    // Spec Long fixture: mark=$100, notional=$100,000 (1,000 units)
+    // Bids: 500 @ $99 + 500 @ $95 => totalBase=1,000 (100% base), totalUsd=$97,000 (< $100k mark notional)
+    const longSnap = await makeSolSnapshot(
+      [
+        [99, 500],
+        [95, 500],
+      ],
+      [[101, 500]],
+      100,
+    );
+    const longRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      longSnap,
+    );
+    const longFullBand = longRes.depth_ladder.find(
+      (b) => b.max_bps_from_mid === null,
+    );
+
+    expect(longRes.exit_execution_estimate.coverage_pct).toBe(100);
+    expect(longRes.exit_execution_estimate.sufficient_visible_depth).toBe(true);
+    expect(longRes.exit_execution_estimate.coverage_status).toBe("FULL_DEPTH");
+    expect(longRes.exit_execution_estimate.is_partial_fill).toBe(false);
+    expect(longRes.exit_execution_estimate.unfilled_share_pct).toBe(0);
+    expect(longRes.exit_execution_estimate.cost_basis_scope).toBe(
+      "FULL_POSITION",
+    );
+    expect(longRes.exit_execution_estimate.vwap_close_price).toBeCloseTo(97, 6);
+    expect(longFullBand?.covers_position_pct).toBe(100);
+    expect(longFullBand?.notional_usd).toBe(97_000);
+    expect(longRes.orderbook_concentration.classification).not.toBe(
+      "THIN_BOOK",
+    );
+    expect(longRes.orderbook_concentration.total_visible_closing_base).toBe(
+      1000,
+    );
+    expect(
+      longRes.orderbook_concentration.position_share_of_visible_book_pct,
+    ).toBe(100);
+
+    // Spec Short fixture: mark=$100, notional=$100,000 (1,000 units)
+    // Asks: 490 @ $101 + 490 @ $105 => totalBase=980 (98% base), totalUsd=$100,940 (> $100k mark notional!)
+    const shortSnap = await makeSolSnapshot(
+      [[99, 500]],
+      [
+        [101, 490],
+        [105, 490],
+      ],
+      100,
+    );
+    const shortRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 100_000, leverage: 5 },
+      shortSnap,
+    );
+    const shortFullBand = shortRes.depth_ladder.find(
+      (b) => b.max_bps_from_mid === null,
+    );
+
+    expect(shortRes.exit_execution_estimate.coverage_pct).toBe(98);
+    expect(shortRes.exit_execution_estimate.sufficient_visible_depth).toBe(
+      false,
+    );
+    expect(shortRes.exit_execution_estimate.coverage_status).toBe(
+      "PARTIAL_DEPTH",
+    );
+    expect(shortRes.exit_execution_estimate.is_partial_fill).toBe(true);
+    expect(shortRes.exit_execution_estimate.unfilled_base_size).toBe(20);
+    expect(shortRes.exit_execution_estimate.unfilled_share_pct).toBe(2);
+    expect(shortRes.exit_execution_estimate.cost_basis_scope).toBe(
+      "FILLED_SLICE_ONLY",
+    );
+    expect(shortRes.exit_execution_estimate.vwap_close_price).toBeCloseTo(
+      103,
+      6,
+    );
+    expect(shortFullBand?.covers_position_pct).toBe(98);
+    expect(shortFullBand?.notional_usd).toBe(100_940);
+    expect(shortRes.orderbook_concentration.classification).toBe("THIN_BOOK");
+    expect(shortRes.orderbook_concentration.total_visible_closing_base).toBe(
+      980,
+    );
+    expect(
+      shortRes.orderbook_concentration.position_share_of_visible_book_pct,
+    ).toBeCloseTo(102.04, 2);
+  });
+
+  it("reports near-100% partial fills without rounding up to 100% and handles zero depth cleanly", async () => {
+    const nearFullWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.5, 999.99]],
+      targetBaseSize: 1000,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(nearFullWalk.sufficient_visible_depth).toBe(false);
+    expect(nearFullWalk.coverage_status).toBe("PARTIAL_DEPTH");
+    expect(nearFullWalk.is_partial_fill).toBe(true);
+    expect(nearFullWalk.coverage_pct).toBe(99.99);
+    expect(nearFullWalk.unfilled_share_pct).toBe(0.01);
+    expect(nearFullWalk.cost_basis_scope).toBe("FILLED_SLICE_ONLY");
+
+    const emptyBidsSnap = await makeSolSnapshot([], [[100.5, 500]], 100);
+    expect(emptyBidsSnap.book_integrity_status).toBe("ONE_SIDED");
+    const zeroDepthRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      emptyBidsSnap,
+    );
+    expect(zeroDepthRes.exit_execution_estimate.coverage_pct).toBe(0);
+    expect(zeroDepthRes.exit_execution_estimate.unfilled_share_pct).toBe(100);
+    expect(zeroDepthRes.exit_execution_estimate.coverage_status).toBe(
+      "ZERO_DEPTH",
+    );
+    expect(zeroDepthRes.exit_execution_estimate.is_partial_fill).toBe(false);
+    expect(zeroDepthRes.exit_execution_estimate.cost_basis_scope).toBe(
+      "NO_FILL",
+    );
+    expect(zeroDepthRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "NO_CLOSING_BOOK_DEPTH",
+    );
+    expect(zeroDepthRes.orderbook_concentration.classification).toBe(
+      "THIN_BOOK",
+    );
+  });
+
+  it("aggregates duplicate price tuples before walking, depth laddering, and concentration (M-3)", async () => {
+    expect(
+      normalizeOrderbookLevels(
+        [
+          [100, 10],
+          [100, 15],
+          [99, 5],
+          [0, 50],
+          [98, 0],
+        ],
+        "bids",
+      ),
+    ).toEqual([
+      [100, 25],
+      [99, 5],
+    ]);
+
+    const directWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [
+        [100, 10],
+        [100, 15],
+      ],
+      targetBaseSize: 25,
+      midPrice: 100.5,
+      markPrice: 100.5,
+      takerFeeRate: 0.00035,
+    });
+    expect(directWalk.levels_consumed).toBe(1);
+    expect(directWalk.filled_base_size).toBe(25);
+    expect(directWalk.sufficient_visible_depth).toBe(true);
+
+    const dupSnap = await makeSolSnapshot(
+      [
+        [99.5, 100],
+        [99.5, 200],
+        [99.0, 200],
+      ],
+      [
+        [100.5, 150],
+        [100.5, 150],
+      ],
+      100,
+    );
+    expect(dupSnap.bid_levels_count).toBe(2);
+    expect(dupSnap.ask_levels_count).toBe(1);
+    expect(dupSnap.bids[0]).toEqual([99.5, 300]);
+
+    const res = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 30_000, leverage: 5 },
+      dupSnap,
+    );
+    expect(res.exit_execution_estimate.levels_consumed).toBe(1);
+    expect(res.orderbook_concentration.visible_levels_count).toBe(2);
+    expect(res.orderbook_concentration.top_1_level_usd).toBe(29_850);
+  });
+
+  it("detects crossed and locked order books and suppresses negative spread and mid-relative exit friction (M-3)", async () => {
+    expect(detectOrderbookIntegrity(100.1, 100.0)).toBe("CROSSED_OR_LOCKED");
+    expect(detectOrderbookIntegrity(100.0, 100.0)).toBe("CROSSED_OR_LOCKED");
+    expect(detectOrderbookIntegrity(99.9, 100.1)).toBe("NORMAL");
+    expect(detectOrderbookIntegrity(null, null)).toBe("EMPTY");
+
+    for (const [bestBid, bestAsk] of [
+      [100.2, 100.0], // crossed
+      [100.0, 100.0], // locked
+    ] as const) {
+      const badSnap = await makeSolSnapshot(
+        [
+          [bestBid, 600],
+          [99.5, 600],
+        ],
+        [
+          [bestAsk, 600],
+          [100.5, 600],
+        ],
+        100,
+      );
+      expect(badSnap.book_integrity_status).toBe("CROSSED_OR_LOCKED");
+      expect(badSnap.mid_price).toBeNull();
+      expect(badSnap.spread_bps).toBeNull();
+
+      const res = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+        badSnap,
+      );
+      expect(res.market_context.book_integrity_status).toBe("CROSSED_OR_LOCKED");
+      expect(res.market_context.mid_price).toBeNull();
+      expect(res.market_context.spread_bps).toBeNull();
+      expect(res.exit_execution_estimate.book_integrity_status).toBe(
+        "CROSSED_OR_LOCKED",
+      );
+      expect(res.exit_execution_estimate.close_cost_vs_mid_bps).toBeNull();
+      expect(res.exit_execution_estimate.close_cost_vs_mid_usd).toBeNull();
+      expect(
+        res.exit_execution_estimate.total_estimated_exit_friction_bps,
+      ).toBeNull();
+      expect(
+        res.exit_execution_estimate.total_estimated_exit_friction_usd,
+      ).toBeNull();
+      for (const s of res.stress_scenarios) {
+        expect(s.stressed_close_cost_vs_mid_bps).toBeNull();
+      }
+      // Depth ladder retains only Full Visible Closing Book band when mid is invalid
+      expect(res.depth_ladder).toHaveLength(1);
+      expect(res.depth_ladder[0]?.max_bps_from_mid).toBeNull();
+      expect(res.depth_ladder[0]?.covers_position_pct).toBe(100);
+      expect(
+        res.resilience_assessment.main_risks.some((r) =>
+          r.toLowerCase().includes("crossed or locked"),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("flags exhausted sensitivity curve points and discloses filled-slice-only scope on partial fills (M-2)", async () => {
+    const snap = await makeSolSnapshot(
+      [
+        [99.9, 500],
+        [99.5, 500],
+      ],
+      [[100.1, 500]],
+      100,
+    );
+    // 1x = 1,000 SOL (100% covered); 2x = 2,000 SOL (50% covered); 4x = 4,000 SOL (25% covered)
+    const res = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      snap,
+    );
+
+    const pt05 = res.size_sensitivity_curve.find((p) => p.multiplier === 0.5)!;
+    const pt1 = res.size_sensitivity_curve.find((p) => p.multiplier === 1.0)!;
+    const pt2 = res.size_sensitivity_curve.find((p) => p.multiplier === 2.0)!;
+    const pt4 = res.size_sensitivity_curve.find((p) => p.multiplier === 4.0)!;
+
+    expect(pt05.is_book_exhausted).toBe(false);
+    expect(pt05.unfilled_share_pct).toBe(0);
+    expect(pt05.cost_basis_scope).toBe("FULL_POSITION");
+
+    expect(pt1.is_book_exhausted).toBe(false);
+    expect(pt1.coverage_pct).toBe(100);
+
+    expect(pt2.is_book_exhausted).toBe(true);
+    expect(pt2.coverage_pct).toBe(50);
+    expect(pt2.unfilled_share_pct).toBe(50);
+    expect(pt2.coverage_status).toBe("PARTIAL_DEPTH");
+    expect(pt2.cost_basis_scope).toBe("FILLED_SLICE_ONLY");
+
+    expect(pt4.is_book_exhausted).toBe(true);
+    expect(pt4.coverage_pct).toBe(25);
+    expect(pt4.unfilled_share_pct).toBe(75);
+    expect(pt4.coverage_status).toBe("PARTIAL_DEPTH");
+    expect(pt4.cost_basis_scope).toBe("FILLED_SLICE_ONLY");
+
+    // Partial-fill base position explicitly discloses filled-slice-only scope
+    const partialBase = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 200_000, leverage: 5 },
+      snap,
+    );
+    expect(partialBase.exit_execution_estimate.is_partial_fill).toBe(true);
+    expect(partialBase.exit_execution_estimate.cost_basis_scope).toBe(
+      "FILLED_SLICE_ONLY",
+    );
+    expect(
+      partialBase.resilience_assessment.plain_language_summary.toLowerCase(),
+    ).toContain("filled slice only");
+    expect(
+      partialBase.resilience_assessment.main_risks.some((r) =>
+        r.toLowerCase().includes("filled slice"),
+      ),
+    ).toBe(true);
+  });
+
+  it("enforces relative baseCoverageEpsilon across tiny and huge targetBaseSize values (ISSUE 3A)", async () => {
+    const scales = [5e-13, 1e-11, 1e-9, 1e-6, 1, 1e6, 1e12];
+
+    for (const target of scales) {
+      // 1. Empty book must NEVER be sufficient
+      const emptyWalk = walkOrderBookForClose({
+        side: "long",
+        levels: [],
+        targetBaseSize: target,
+        midPrice: 100,
+        markPrice: 100,
+        takerFeeRate: 0.00035,
+      });
+      expect(emptyWalk.sufficient_visible_depth).toBe(false);
+      expect(emptyWalk.coverage_status).toBe("ZERO_DEPTH");
+      expect(emptyWalk.coverage_pct).toBe(0);
+      expect(emptyWalk.unfilled_share_pct).toBe(100);
+      expect(emptyWalk.cost_basis_scope).toBe("NO_FILL");
+
+      // 2. 90% partial fill must NEVER classify as FULL_DEPTH or 100%
+      const partialWalk = walkOrderBookForClose({
+        side: "long",
+        levels: [[99.5, target * 0.9]],
+        targetBaseSize: target,
+        midPrice: 100,
+        markPrice: 100,
+        takerFeeRate: 0.00035,
+      });
+      expect(partialWalk.sufficient_visible_depth).toBe(false);
+      expect(partialWalk.coverage_status).toBe("PARTIAL_DEPTH");
+      expect(partialWalk.is_partial_fill).toBe(true);
+      expect(partialWalk.coverage_pct).toBeCloseTo(90, 2);
+      expect(partialWalk.unfilled_share_pct).toBeCloseTo(10, 2);
+
+      // 3. Exact full fill -> FULL_DEPTH (100%)
+      const fullWalk = walkOrderBookForClose({
+        side: "long",
+        levels: [[99.5, target]],
+        targetBaseSize: target,
+        midPrice: 100,
+        markPrice: 100,
+        takerFeeRate: 0.00035,
+      });
+      expect(fullWalk.sufficient_visible_depth).toBe(true);
+      expect(fullWalk.coverage_status).toBe("FULL_DEPTH");
+      expect(fullWalk.coverage_pct).toBe(100);
+      expect(fullWalk.unfilled_base_size).toBe(0);
+    }
+
+    // 4. Floating-point summation (0.1 + 0.2 = 0.30000000000000004) satisfies target 0.3
+    const fpFullWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [
+        [99.9, 0.1],
+        [99.8, 0.2],
+      ],
+      targetBaseSize: 0.3,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(fpFullWalk.sufficient_visible_depth).toBe(true);
+    expect(fpFullWalk.coverage_status).toBe("FULL_DEPTH");
+    expect(fpFullWalk.coverage_pct).toBe(100);
+
+    // 5. Genuine tiny residual immediately above relative tolerance (1e-11 > 1e-12) stays PARTIAL_DEPTH
+    const tinyResidualWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.9, 1 - 1e-11]],
+      targetBaseSize: 1,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(tinyResidualWalk.sufficient_visible_depth).toBe(false);
+    expect(tinyResidualWalk.coverage_status).toBe("PARTIAL_DEPTH");
+    expect(tinyResidualWalk.coverage_pct).toBe(99.99);
+    expect(tinyResidualWalk.unfilled_share_pct).toBe(0.01);
+
+    // 6. Consistency with computeDepthLadder and concentration on tiny base size (mark=$1e10, notional=$10 -> base=1e-9)
+    const tinyLadderSnap = await makeSolSnapshot(
+      [[9.99e9, 9e-10]],
+      [[1.001e10, 9e-10]],
+      1e10,
+    );
+    const tinyLadderRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10, leverage: 1 },
+      tinyLadderSnap,
+    );
+    const fullBand = tinyLadderRes.depth_ladder.find(
+      (b) => b.max_bps_from_mid === null,
+    );
+    expect(tinyLadderRes.exit_execution_estimate.coverage_pct).toBeCloseTo(
+      90,
+      2,
+    );
+    expect(fullBand?.covers_position_pct).toBeCloseTo(90, 2);
+    expect(tinyLadderRes.orderbook_concentration.classification).toBe(
+      "THIN_BOOK",
+    );
+  });
+
+  it("discloses discarded invalid levels across all invalid categories and guards duplicate-sum overflow (ISSUES 1A & 1B)", async () => {
+    const dirtyLevels: [number, number][] = [
+      [100, 10],
+      [-10, 5], // negative price
+      [100, -5], // negative size
+      [0, 5], // zero price
+      [100, 0], // zero size
+      [Number.NaN, 5], // NaN price
+      [100, Number.NaN], // NaN size
+      [Number.POSITIVE_INFINITY, 5], // +Infinity price
+      [100, Number.POSITIVE_INFINITY], // +Infinity size
+      [Number.NEGATIVE_INFINITY, 5], // -Infinity price
+      [100, Number.NEGATIVE_INFINITY], // -Infinity size
+      [99, 1e308], // duplicate overflow entry 1
+      [99, 1e308], // duplicate overflow entry 2 -> Infinity
+      [1e200, 1e200], // notional overflow -> Infinity
+      [98, 25],
+    ];
+
+    const diag = normalizeOrderbookLevelsWithDiagnostics(dirtyLevels, "bids");
+    expect(diag.levels).toEqual([
+      [100, 10],
+      [98, 25],
+    ]);
+    expect(diag.overflow_detected).toBe(true);
+    expect(diag.overflow_prices_count).toBe(2);
+    // 10 invalid primitives + 2 overflowed tuples at 99 + 1 notional-overflow tuple at 1e200 = 13
+    expect(diag.discarded_invalid_levels_count).toBe(13);
+    for (const [p, s] of diag.levels) {
+      expect(Number.isFinite(p)).toBe(true);
+      expect(Number.isFinite(s)).toBe(true);
+      expect(Number.isFinite(p * s)).toBe(true);
+    }
+
+    // Very large valid quantity aggregation remains exact and finite
+    const hugeValid = normalizeOrderbookLevelsWithDiagnostics(
+      [
+        [0.0018, 5e11],
+        [0.0018, 5e11],
+      ],
+      "bids",
+    );
+    expect(hugeValid.overflow_detected).toBe(false);
+    expect(hugeValid.discarded_invalid_levels_count).toBe(0);
+    expect(hugeValid.levels).toEqual([[0.0018, 1e12]]);
+
+    // Zero-size REST levels discarded via PhoenixPerpsClient are disclosed on snapshot & assessment
+    const zeroSizeSnap = await makeSolSnapshot(
+      [
+        [99.5, 500],
+        [99.0, 0],
+        [98.5, 500],
+      ],
+      [
+        [100.5, 500],
+        [101.0, 0],
+      ],
+      100,
+    );
+    expect(zeroSizeSnap.orderbook_sanitization?.discarded_invalid_levels_count).toBe(
+      2,
+    );
+    expect(zeroSizeSnap.orderbook_sanitization?.discarded_bid_levels_count).toBe(
+      1,
+    );
+    expect(zeroSizeSnap.orderbook_sanitization?.discarded_ask_levels_count).toBe(
+      1,
+    );
+    expect(zeroSizeSnap.data_freshness.upstream_warning).toContain(
+      "discarded 2",
+    );
+
+    const sanitizedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      zeroSizeSnap,
+    );
+    expect(
+      sanitizedRes.market_context.orderbook_sanitization
+        .discarded_invalid_levels_count,
+    ).toBe(2);
+    expect(
+      sanitizedRes.resilience_assessment.main_risks.some((r) =>
+        r.includes("2 invalid or zero-size"),
+      ),
+    ).toBe(true);
+    const freshnessDim = sanitizedRes.resilience_assessment.dimensions.find(
+      (d) => d.key === "data_freshness",
+    );
+    expect(freshnessDim?.status).toBe("ELEVATED_RISK");
+
+    // Corrupted overflow snapshot passed directly to evaluatePerpsExitResilience downgrades to CRITICAL_RISK
+    const corruptedRawSnap: PerpsMarketSnapshot = {
+      ...zeroSizeSnap,
+      orderbook_sanitization: undefined,
+      data_freshness: {
+        ...zeroSizeSnap.data_freshness,
+        upstream_warning: null,
+      },
+      bids: [
+        [99.5, 1e308],
+        [99.5, 1e308],
+        [99.0, 1000],
+      ],
+      asks: [[100.5, 1000]],
+    };
+    const overflowRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      corruptedRawSnap,
+    );
+    expect(
+      overflowRes.market_context.orderbook_sanitization
+        .duplicate_overflow_detected,
+    ).toBe(true);
+    expect(
+      overflowRes.exit_execution_estimate.duplicate_overflow_detected,
+    ).toBe(true);
+    expect(
+      overflowRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "data_freshness",
+      )?.status,
+    ).toBe("CRITICAL_RISK");
+    expect(
+      overflowRes.resilience_assessment.main_risks.some((r) =>
+        r.toLowerCase().includes("overflow"),
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps ONE_SIDED books strictly consistent with null mid_price across walk, ladder, sensitivity, and stress (ISSUE 2A)", async () => {
+    const bidsOnlySnap = await makeSolSnapshot(
+      [
+        [99.5, 600],
+        [99.0, 600],
+      ],
+      [],
+      100,
+    );
+    expect(bidsOnlySnap.book_integrity_status).toBe("ONE_SIDED");
+    expect(bidsOnlySnap.mid_price).toBeNull();
+    expect(bidsOnlySnap.spread_bps).toBeNull();
+
+    const res = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      bidsOnlySnap,
+    );
+    expect(res.market_context.book_integrity_status).toBe("ONE_SIDED");
+    expect(res.market_context.mid_price).toBeNull();
+    expect(res.exit_execution_estimate.close_cost_vs_mid_bps).toBeNull();
+    expect(res.exit_execution_estimate.total_estimated_exit_friction_bps).toBeNull();
+    // Mark-relative cost remains separately computed against independent mark_price
+    expect(res.exit_execution_estimate.close_cost_vs_mark_bps).not.toBeNull();
+    // Depth ladder must NOT fabricate "Within X bps of mid" bands from markPrice
+    expect(res.depth_ladder).toHaveLength(1);
+    expect(res.depth_ladder[0]?.max_bps_from_mid).toBeNull();
+    expect(res.depth_ladder[0]?.covers_position_pct).toBe(100);
+    // Sensitivity & stress must also keep mid-relative friction strictly null
+    for (const pt of res.size_sensitivity_curve) {
+      expect(pt.close_cost_vs_mid_bps).toBeNull();
+      expect(pt.total_estimated_exit_friction_bps).toBeNull();
+    }
+    for (const s of res.stress_scenarios) {
+      expect(s.stressed_close_cost_vs_mid_bps).toBeNull();
+      expect(s.stressed_total_exit_friction_usd).toBeNull();
+    }
+  });
+
+  it("computes spread_bps from unrounded midpoint identically in client and assessment on ultra-low-priced tokens (ISSUE 4A)", async () => {
+    const bestBid = 0.0000123;
+    const bestAsk = 0.0000124;
+    const expectedSpreadBps =
+      Math.round((((bestAsk - bestBid) / ((bestBid + bestAsk) / 2)) * 10_000) * 100) /
+      100; // 80.97 bps (whereas 6-decimal rounded mid 0.000012 would distort to 83.33 bps)
+
+    const lowSnap = await makeSolSnapshot(
+      [[bestBid, 10_000_000]],
+      [[bestAsk, 10_000_000]],
+      0.00001235,
+    );
+    const lowRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100, leverage: 5 },
+      lowSnap,
+    );
+    const top = computeTopOfBookMetrics(lowSnap.bids, lowSnap.asks);
+
+    expect(expectedSpreadBps).toBe(80.97);
+    expect(top.spread_bps).toBe(80.97);
+    expect(lowSnap.spread_bps).toBe(80.97);
+    expect(lowRes.market_context.spread_bps).toBe(80.97);
+  });
+
+  it("preserves genuine micro partial-fill percentages without truncating to 0 or fabricating a floor (ISSUE 3B)", () => {
+    // 0.001% fill (1 of 100,000)
+    const fill001 = walkOrderBookForClose({
+      side: "long",
+      levels: [[99, 1]],
+      targetBaseSize: 100_000,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(fill001.coverage_status).toBe("PARTIAL_DEPTH");
+    expect(fill001.is_partial_fill).toBe(true);
+    expect(fill001.coverage_pct).toBe(0.001);
+    expect(fill001.unfilled_share_pct).toBe(99.999);
+
+    // 0.0025% fill (2.5 of 100,000)
+    const fill0025 = walkOrderBookForClose({
+      side: "short",
+      levels: [[101, 2.5]],
+      targetBaseSize: 100_000,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(fill0025.coverage_status).toBe("PARTIAL_DEPTH");
+    expect(fill0025.coverage_pct).toBe(0.0025);
+    expect(fill0025.unfilled_share_pct).toBe(99.9975);
+
+    // 0.0001% fill (1 of 1,000,000)
+    const fill0001 = walkOrderBookForClose({
+      side: "long",
+      levels: [[99, 1]],
+      targetBaseSize: 1_000_000,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(fill0001.coverage_status).toBe("PARTIAL_DEPTH");
+    expect(fill0001.coverage_pct).toBe(0.0001);
+    expect(fill0001.unfilled_share_pct).toBe(99.9999);
+    expect(fill0001.coverage_pct).toBeGreaterThan(0);
+    expect(fill0001.coverage_pct).toBeLessThan(0.01);
+  });
+
+  it("protects direct crossed-book calls, aggregates unsorted asks, and handles EMPTY books end-to-end (ISSUES 2B & 5B)", async () => {
+    // 1. Direct walkOrderBookForClose without bookIntegrityStatus infers CROSSED_OR_LOCKED when best level crosses/locks mid
+    const directCrossedLong = walkOrderBookForClose({
+      side: "long",
+      levels: [[101, 500]],
+      targetBaseSize: 100,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(directCrossedLong.book_integrity_status).toBe("CROSSED_OR_LOCKED");
+    expect(directCrossedLong.close_cost_vs_mid_bps).toBeNull();
+    expect(directCrossedLong.total_estimated_exit_friction_bps).toBeNull();
+    // Separate mark-relative metric remains independently reported (not conflated with mid)
+    expect(directCrossedLong.close_cost_vs_mark_bps).toBe(-100);
+
+    const directLockedShort = walkOrderBookForClose({
+      side: "short",
+      levels: [[100, 500]],
+      targetBaseSize: 100,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(directLockedShort.book_integrity_status).toBe("CROSSED_OR_LOCKED");
+    expect(directLockedShort.close_cost_vs_mid_bps).toBeNull();
+    expect(directLockedShort.total_estimated_exit_friction_bps).toBeNull();
+
+    // 2. Ask-side unsorted duplicate aggregation
+    expect(
+      normalizeOrderbookLevels(
+        [
+          [102, 50],
+          [100.5, 20],
+          [100.5, 30],
+          [101, 40],
+        ],
+        "asks",
+      ),
+    ).toEqual([
+      [100.5, 50],
+      [101, 40],
+      [102, 50],
+    ]);
+
+    // 3. Direct evaluatePerpsExitResilience with raw unnormalized crossed snapshot & forged mid_price
+    const cleanSnap = await makeSolSnapshot([[99.5, 500]], [[100.5, 500]], 100);
+    const rawCrossedSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      book_integrity_status: "NORMAL", // forged
+      mid_price: 100, // forged
+      spread_bps: 10, // forged
+      bids: [
+        [99.5, 100],
+        [100.2, 200],
+        [100.2, 300],
+      ],
+      asks: [
+        [101.0, 100],
+        [100.1, 250],
+        [100.1, 250],
+      ],
+    };
+    const rawCrossedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 50_000, leverage: 5 },
+      rawCrossedSnap,
+    );
+    expect(rawCrossedRes.market_context.book_integrity_status).toBe(
+      "CROSSED_OR_LOCKED",
+    );
+    expect(rawCrossedRes.market_context.mid_price).toBeNull();
+    expect(rawCrossedRes.market_context.spread_bps).toBeNull();
+    expect(rawCrossedRes.exit_execution_estimate.levels_consumed).toBe(1);
+    expect(rawCrossedRes.exit_execution_estimate.close_cost_vs_mid_bps).toBeNull();
+    expect(
+      rawCrossedRes.exit_execution_estimate.total_estimated_exit_friction_bps,
+    ).toBeNull();
+
+    // 4. Completely EMPTY book through PhoenixPerpsClient + evaluatePerpsExitResilience
+    const emptySnap = await makeSolSnapshot([], [], 100);
+    expect(emptySnap.book_integrity_status).toBe("EMPTY");
+    expect(emptySnap.mid_price).toBeNull();
+    expect(emptySnap.spread_bps).toBeNull();
+    const emptyRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 25_000, leverage: 5 },
+      emptySnap,
+    );
+    expect(emptyRes.market_context.book_integrity_status).toBe("EMPTY");
+    expect(emptyRes.exit_execution_estimate.coverage_pct).toBe(0);
+    expect(emptyRes.exit_execution_estimate.coverage_status).toBe("ZERO_DEPTH");
+    expect(emptyRes.exit_execution_estimate.sufficient_visible_depth).toBe(false);
+    expect(emptyRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "NO_CLOSING_BOOK_DEPTH",
+    );
+  });
+
+  it("enforces integrity-state precedence (CROSSED_OR_LOCKED > DEGRADED_SANITIZED > EMPTY > ONE_SIDED > NORMAL)", () => {
+    const dirtyDiag = {
+      discarded_invalid_levels_count: 1,
+      duplicate_overflow_detected: false,
+    };
+    const overflowDiag = {
+      discarded_invalid_levels_count: 2,
+      duplicate_overflow_detected: true,
+    };
+    const cleanDiag = {
+      discarded_invalid_levels_count: 0,
+      duplicate_overflow_detected: false,
+    };
+
+    // Active price inversion always takes top precedence
+    expect(detectOrderbookIntegrity(100.5, 100.5, dirtyDiag)).toBe(
+      "CROSSED_OR_LOCKED",
+    );
+    expect(detectOrderbookIntegrity(101.0, 100.5, overflowDiag)).toBe(
+      "CROSSED_OR_LOCKED",
+    );
+    // Corruption preserves DEGRADED_SANITIZED even when 0 surviving levels remain on one or both sides
+    expect(detectOrderbookIntegrity(null, null, dirtyDiag)).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(detectOrderbookIntegrity(99.5, null, dirtyDiag)).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(detectOrderbookIntegrity(null, 100.5, overflowDiag)).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(detectOrderbookIntegrity(99.5, 100.5, dirtyDiag)).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(detectOrderbookIntegrity(99.5, 100.5, overflowDiag)).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    // Clean empty / one-sided / normal classifications preserved when zero corruption occurred
+    expect(detectOrderbookIntegrity(null, null, cleanDiag)).toBe("EMPTY");
+    expect(detectOrderbookIntegrity(99.5, null, cleanDiag)).toBe("ONE_SIDED");
+    expect(detectOrderbookIntegrity(null, 100.5, cleanDiag)).toBe("ONE_SIDED");
+    expect(detectOrderbookIntegrity(99.5, 100.5, cleanDiag)).toBe("NORMAL");
+  });
+
+  it("prevents false-confidence FULL_DEPTH / NORMAL / FAVORABLE after overflowed or NaN top bid is discarded", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.0, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+
+    // 1. Overflowed duplicate best bid (99.5) with sufficient remaining bid (99.0) covering 100% of 500 SOL
+    const overflowSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      orderbook_sanitization: undefined,
+      bids: [
+        [99.5, 1e308],
+        [99.5, 1e308],
+        [99.0, 1000],
+      ],
+      asks: [[100.5, 1000]],
+    };
+    const overflowRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      overflowSnap,
+    );
+
+    expect(overflowRes.market_context.book_integrity_status).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(overflowRes.market_context.closing_side_depth_integrity).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+    expect(overflowRes.market_context.opposite_side_corrupted).toBe(false);
+    expect(overflowRes.market_context.mid_price).toBeNull();
+    expect(overflowRes.market_context.spread_bps).toBeNull();
+    expect(overflowRes.exit_execution_estimate.coverage_pct).toBe(100);
+    expect(
+      overflowRes.exit_execution_estimate.sanitized_subset_covers_position,
+    ).toBe(true);
+    expect(overflowRes.exit_execution_estimate.sufficient_visible_depth).toBe(
+      false,
+    );
+    expect(overflowRes.exit_execution_estimate.coverage_status).toBe(
+      "UNVERIFIED_SANITIZED_DEPTH",
+    );
+    expect(overflowRes.exit_execution_estimate.coverage_trust_status).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+    expect(overflowRes.exit_execution_estimate.cost_basis_scope).toBe(
+      "SANITIZED_SUBSET_ONLY",
+    );
+    expect(overflowRes.exit_execution_estimate.close_cost_vs_mid_bps).toBeNull();
+    expect(
+      overflowRes.exit_execution_estimate.total_estimated_exit_friction_bps,
+    ).toBeNull();
+    // Unaffected closing-side calculations over sanitized subset remain available
+    expect(overflowRes.exit_execution_estimate.vwap_close_price).toBe(99);
+    expect(overflowRes.exit_execution_estimate.close_cost_vs_mark_bps).toBe(100);
+    expect(
+      overflowRes.exit_execution_estimate.estimated_taker_fee_usd,
+    ).toBeGreaterThan(0);
+    expect(overflowRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+    expect(
+      overflowRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "book_coverage",
+      )?.status,
+    ).toBe("CRITICAL_RISK");
+    expect(
+      overflowRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "data_freshness",
+      )?.status,
+    ).toBe("CRITICAL_RISK");
+    expect(overflowRes.depth_ladder).toHaveLength(1);
+    expect(overflowRes.depth_ladder[0]?.is_sanitized_subset).toBe(true);
+    expect(overflowRes.orderbook_concentration.is_sanitized_subset).toBe(true);
+
+    // 2. Invalid/NaN best bid (101.0) that would otherwise cross the 100.5 ask
+    const hiddenCrossSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      orderbook_sanitization: undefined,
+      bids: [
+        [101.0, Number.NaN],
+        [99.5, 1000],
+      ],
+      asks: [[100.5, 1000]],
+    };
+    const hiddenCrossRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      hiddenCrossSnap,
+    );
+    expect(hiddenCrossRes.market_context.book_integrity_status).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(hiddenCrossRes.market_context.mid_price).toBeNull();
+    expect(hiddenCrossRes.market_context.spread_bps).toBeNull();
+    expect(hiddenCrossRes.exit_execution_estimate.coverage_status).toBe(
+      "UNVERIFIED_SANITIZED_DEPTH",
+    );
+    expect(hiddenCrossRes.exit_execution_estimate.sufficient_visible_depth).toBe(
+      false,
+    );
+    expect(hiddenCrossRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+    expect(
+      hiddenCrossRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "book_coverage",
+      )?.status,
+    ).not.toBe("FAVORABLE");
+  });
+
+  it("propagates client-side discarded levels and overflow into exit_execution_estimate without double-counting", async () => {
+    // 1. Client-side discarded zero-size bids
+    const clientDiscardSnap = await makeSolSnapshot(
+      [
+        [99.5, 500],
+        [99.0, 0],
+        [98.5, 500],
+        [98.0, 0],
+      ],
+      [[100.5, 1000]],
+      100,
+    );
+    expect(clientDiscardSnap.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(clientDiscardSnap.mid_price).toBeNull();
+    expect(clientDiscardSnap.spread_bps).toBeNull();
+    expect(
+      clientDiscardSnap.orderbook_sanitization?.discarded_bid_levels_count,
+    ).toBe(2);
+
+    const discardRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      clientDiscardSnap,
+    );
+    expect(
+      discardRes.market_context.orderbook_sanitization
+        .discarded_bid_levels_count,
+    ).toBe(2);
+    expect(
+      discardRes.market_context.orderbook_sanitization
+        .discarded_invalid_levels_count,
+    ).toBe(2);
+    // Must propagate exact count (2, NOT 0 and NOT double-counted 4) into exit_execution_estimate
+    expect(
+      discardRes.exit_execution_estimate.discarded_invalid_levels_count,
+    ).toBe(2);
+    expect(discardRes.exit_execution_estimate.coverage_status).toBe(
+      "UNVERIFIED_SANITIZED_DEPTH",
+    );
+    expect(discardRes.exit_execution_estimate.coverage_trust_status).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+    expect(discardRes.exit_execution_estimate.sufficient_visible_depth).toBe(
+      false,
+    );
+    expect(discardRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+
+    // 2. Client-side duplicate overflow propagation (1e308 + 1e308 serialized in JSON)
+    const clientOverflowSnap = await makeSolSnapshot(
+      [
+        [99.5, 1e308],
+        [99.5, 1e308],
+        [99.0, 1000],
+      ],
+      [[100.5, 1000]],
+      100,
+    );
+    expect(clientOverflowSnap.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(
+      clientOverflowSnap.orderbook_sanitization?.duplicate_overflow_detected,
+    ).toBe(true);
+    expect(
+      clientOverflowSnap.orderbook_sanitization?.bid_overflow_detected,
+    ).toBe(true);
+
+    const overflowRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      clientOverflowSnap,
+    );
+    expect(
+      overflowRes.market_context.orderbook_sanitization
+        .duplicate_overflow_detected,
+    ).toBe(true);
+    expect(
+      overflowRes.market_context.orderbook_sanitization
+        .discarded_bid_levels_count,
+    ).toBe(2);
+    expect(
+      overflowRes.exit_execution_estimate.duplicate_overflow_detected,
+    ).toBe(true);
+    expect(
+      overflowRes.exit_execution_estimate.discarded_invalid_levels_count,
+    ).toBe(2);
+    expect(overflowRes.exit_execution_estimate.coverage_status).toBe(
+      "UNVERIFIED_SANITIZED_DEPTH",
+    );
+    expect(overflowRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+  });
+
+  it("handles opposite-side-only corruption for both Long and Short while preserving valid closing-side depth (P1)", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+
+    // 1. Long close: clean bids, corrupted asks (NaN size)
+    const longOppCorruptSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      orderbook_sanitization: undefined,
+      bids: [
+        [99.5, 600],
+        [99.0, 600],
+      ],
+      asks: [
+        [100.5, Number.NaN],
+        [101.0, 500],
+      ],
+    };
+    const longRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      longOppCorruptSnap,
+    );
+    // Whole-book integrity degraded & mid/spread suppressed
+    expect(longRes.market_context.book_integrity_status).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(longRes.market_context.opposite_side_corrupted).toBe(true);
+    expect(longRes.market_context.mid_price).toBeNull();
+    expect(longRes.market_context.spread_bps).toBeNull();
+    expect(longRes.exit_execution_estimate.close_cost_vs_mid_bps).toBeNull();
+    expect(
+      longRes.exit_execution_estimate.total_estimated_exit_friction_bps,
+    ).toBeNull();
+    expect(longRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+    expect(
+      longRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "book_coverage",
+      )?.status,
+    ).not.toBe("FAVORABLE");
+    // Closing-side depth itself explicitly marked clean & valid
+    expect(longRes.market_context.closing_side_depth_integrity).toBe(
+      "COMPLETE_VISIBLE_BOOK",
+    );
+    expect(longRes.exit_execution_estimate.coverage_trust_status).toBe(
+      "AUTHORITATIVE_VISIBLE_BOOK",
+    );
+    expect(longRes.exit_execution_estimate.coverage_status).toBe("FULL_DEPTH");
+    expect(longRes.exit_execution_estimate.coverage_pct).toBe(100);
+    expect(longRes.exit_execution_estimate.discarded_invalid_levels_count).toBe(
+      0,
+    );
+    expect(longRes.exit_execution_estimate.vwap_close_price).toBe(99.5);
+    expect(longRes.exit_execution_estimate.close_cost_vs_mark_bps).toBe(50);
+    expect(longRes.depth_ladder[0]?.is_sanitized_subset).toBe(false);
+
+    // 2. Short close: corrupted bids (overflow), clean asks
+    const shortOppCorruptSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      orderbook_sanitization: undefined,
+      bids: [
+        [99.5, 1e308],
+        [99.5, 1e308],
+        [99.0, 500],
+      ],
+      asks: [
+        [100.5, 600],
+        [101.0, 600],
+      ],
+    };
+    const shortRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 50_000, leverage: 5 },
+      shortOppCorruptSnap,
+    );
+    expect(shortRes.market_context.book_integrity_status).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(shortRes.market_context.opposite_side_corrupted).toBe(true);
+    expect(shortRes.market_context.closing_side_depth_integrity).toBe(
+      "COMPLETE_VISIBLE_BOOK",
+    );
+    expect(shortRes.market_context.mid_price).toBeNull();
+    expect(shortRes.market_context.spread_bps).toBeNull();
+    expect(shortRes.exit_execution_estimate.close_cost_vs_mid_bps).toBeNull();
+    expect(shortRes.exit_execution_estimate.coverage_trust_status).toBe(
+      "AUTHORITATIVE_VISIBLE_BOOK",
+    );
+    expect(shortRes.exit_execution_estimate.coverage_status).toBe("FULL_DEPTH");
+    expect(shortRes.exit_execution_estimate.duplicate_overflow_detected).toBe(
+      false,
+    );
+    expect(shortRes.exit_execution_estimate.vwap_close_price).toBe(100.5);
+    expect(shortRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+    expect(
+      shortRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "data_freshness",
+      )?.status,
+    ).toBe("CRITICAL_RISK");
+
+    // 3. Clean uncorrupted book retains authoritative NORMAL / FULL_DEPTH / FAVORABLE behavior
+    const cleanRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      cleanSnap,
+    );
+    expect(cleanRes.market_context.book_integrity_status).toBe("NORMAL");
+    expect(cleanRes.market_context.closing_side_depth_integrity).toBe(
+      "COMPLETE_VISIBLE_BOOK",
+    );
+    expect(cleanRes.market_context.opposite_side_corrupted).toBe(false);
+    expect(cleanRes.market_context.mid_price).toBe(100);
+    expect(cleanRes.market_context.spread_bps).toBe(100);
+    expect(cleanRes.exit_execution_estimate.coverage_status).toBe("FULL_DEPTH");
+    expect(cleanRes.exit_execution_estimate.coverage_trust_status).toBe(
+      "AUTHORITATIVE_VISIBLE_BOOK",
+    );
+    expect(cleanRes.exit_execution_estimate.cost_basis_scope).toBe(
+      "FULL_POSITION",
+    );
+    expect(cleanRes.exit_execution_estimate.sufficient_visible_depth).toBe(
+      true,
+    );
+    expect(cleanRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+    );
+    expect(
+      cleanRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "book_coverage",
+      )?.status,
+    ).toBe("FAVORABLE");
+  });
+
+  it("blocks explicit bookIntegrityStatus: NORMAL bypass in direct walkOrderBookForClose calls (Defect 1)", () => {
+    // 1. Explicit NORMAL with negative-size level
+    const negWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [
+        [99.5, 1000],
+        [99.0, -5],
+      ],
+      targetBaseSize: 500,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "NORMAL",
+    });
+    expect(negWalk.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(negWalk.discarded_invalid_levels_count).toBe(1);
+    expect(negWalk.close_cost_vs_mid_bps).toBeNull();
+    expect(negWalk.total_estimated_exit_friction_bps).toBeNull();
+    expect(negWalk.coverage_status).toBe("UNVERIFIED_SANITIZED_DEPTH");
+    expect(negWalk.coverage_trust_status).toBe("UNVERIFIED_SANITIZED_SUBSET");
+    expect(negWalk.sufficient_visible_depth).toBe(false);
+    expect(negWalk.sanitized_subset_covers_position).toBe(true);
+    expect(negWalk.vwap_close_price).toBe(99.5);
+
+    // 2. Explicit NORMAL with NaN and Infinity input
+    const nanInfWalk = walkOrderBookForClose({
+      side: "short",
+      levels: [
+        [100.5, 1000],
+        [101.0, Number.NaN],
+        [101.5, Number.POSITIVE_INFINITY],
+      ],
+      targetBaseSize: 500,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "NORMAL",
+    });
+    expect(nanInfWalk.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(nanInfWalk.discarded_invalid_levels_count).toBe(2);
+    expect(nanInfWalk.close_cost_vs_mid_bps).toBeNull();
+    expect(nanInfWalk.total_estimated_exit_friction_bps).toBeNull();
+    expect(nanInfWalk.coverage_status).toBe("UNVERIFIED_SANITIZED_DEPTH");
+    expect(nanInfWalk.sufficient_visible_depth).toBe(false);
+
+    // 3. Explicit NORMAL with crossed/locked levels
+    const crossedWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [[101.0, 1000]],
+      targetBaseSize: 500,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "NORMAL",
+    });
+    expect(crossedWalk.book_integrity_status).toBe("CROSSED_OR_LOCKED");
+    expect(crossedWalk.close_cost_vs_mid_bps).toBeNull();
+    expect(crossedWalk.total_estimated_exit_friction_bps).toBeNull();
+
+    const lockedWalk = walkOrderBookForClose({
+      side: "short",
+      levels: [[100.0, 1000]],
+      targetBaseSize: 500,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "NORMAL",
+    });
+    expect(lockedWalk.book_integrity_status).toBe("CROSSED_OR_LOCKED");
+    expect(lockedWalk.close_cost_vs_mid_bps).toBeNull();
+    expect(lockedWalk.total_estimated_exit_friction_bps).toBeNull();
+
+    // 4. Explicit NORMAL with a clean book preserves prior behavior
+    const cleanWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.5, 1000]],
+      targetBaseSize: 500,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "NORMAL",
+    });
+    expect(cleanWalk.book_integrity_status).toBe("NORMAL");
+    expect(cleanWalk.close_cost_vs_mid_bps).toBe(50);
+    expect(cleanWalk.total_estimated_exit_friction_bps).toBe(53.5);
+    expect(cleanWalk.coverage_status).toBe("FULL_DEPTH");
+    expect(cleanWalk.coverage_trust_status).toBe("AUTHORITATIVE_VISIBLE_BOOK");
+    expect(cleanWalk.sufficient_visible_depth).toBe(true);
+
+    // 5. Audit counterexample (Fix 1): contradictory callerStatus="EMPTY" with valid non-empty levels
+    //    must never produce EMPTY + FULL_DEPTH and must keep mid-relative metrics strictly suppressed.
+    const contradictoryEmptyWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.5, 500]],
+      targetBaseSize: 100,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "EMPTY",
+    });
+    expect(contradictoryEmptyWalk.book_integrity_status).toBe("ONE_SIDED");
+    expect(contradictoryEmptyWalk.book_integrity_status).not.toBe("EMPTY");
+    expect(contradictoryEmptyWalk.filled_base_size).toBe(100);
+    expect(contradictoryEmptyWalk.coverage_status).toBe("FULL_DEPTH");
+    expect(contradictoryEmptyWalk.coverage_trust_status).toBe(
+      "AUTHORITATIVE_VISIBLE_BOOK",
+    );
+    expect(contradictoryEmptyWalk.close_cost_vs_mid_bps).toBeNull();
+    expect(contradictoryEmptyWalk.close_cost_vs_mid_usd).toBeNull();
+    expect(
+      contradictoryEmptyWalk.total_estimated_exit_friction_bps,
+    ).toBeNull();
+    expect(
+      contradictoryEmptyWalk.total_estimated_exit_friction_usd,
+    ).toBeNull();
+
+    // 6. Legitimate whole-book ONE_SIDED (both empty closing side and non-empty closing side)
+    const oneSidedEmptyClosing = walkOrderBookForClose({
+      side: "long",
+      levels: [],
+      targetBaseSize: 100,
+      midPrice: null,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "ONE_SIDED",
+    });
+    expect(oneSidedEmptyClosing.book_integrity_status).toBe("ONE_SIDED");
+    expect(oneSidedEmptyClosing.coverage_status).toBe("ZERO_DEPTH");
+    expect(oneSidedEmptyClosing.close_cost_vs_mid_bps).toBeNull();
+
+    const oneSidedFilledClosing = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.5, 500]],
+      targetBaseSize: 100,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "ONE_SIDED",
+    });
+    expect(oneSidedFilledClosing.book_integrity_status).toBe("ONE_SIDED");
+    expect(oneSidedFilledClosing.coverage_status).toBe("FULL_DEPTH");
+    expect(oneSidedFilledClosing.close_cost_vs_mid_bps).toBeNull();
+
+    // 7. Caller NORMAL on empty levels cannot override discovered EMPTY;
+    //    caller EMPTY on genuinely empty levels stays EMPTY;
+    //    caller EMPTY on overflowed or crossed levels yields DEGRADED_SANITIZED / CROSSED_OR_LOCKED.
+    const normalOnEmpty = walkOrderBookForClose({
+      side: "long",
+      levels: [],
+      targetBaseSize: 100,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "NORMAL",
+    });
+    expect(normalOnEmpty.book_integrity_status).toBe("EMPTY");
+    expect(normalOnEmpty.coverage_status).toBe("ZERO_DEPTH");
+    expect(normalOnEmpty.close_cost_vs_mid_bps).toBeNull();
+
+    const trueEmpty = walkOrderBookForClose({
+      side: "long",
+      levels: [],
+      targetBaseSize: 100,
+      midPrice: null,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "EMPTY",
+    });
+    expect(trueEmpty.book_integrity_status).toBe("EMPTY");
+    expect(trueEmpty.coverage_status).toBe("ZERO_DEPTH");
+
+    const emptyCallerAllOverflow = walkOrderBookForClose({
+      side: "long",
+      levels: [
+        [99.5, 1e308],
+        [99.5, 1e308],
+      ],
+      targetBaseSize: 100,
+      midPrice: null,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "EMPTY",
+    });
+    expect(emptyCallerAllOverflow.book_integrity_status).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(emptyCallerAllOverflow.coverage_status).toBe("ZERO_DEPTH");
+    expect(emptyCallerAllOverflow.coverage_trust_status).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+
+    const emptyCallerCrossed = walkOrderBookForClose({
+      side: "long",
+      levels: [[100.5, 500]],
+      targetBaseSize: 100,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+      bookIntegrityStatus: "EMPTY",
+    });
+    expect(emptyCallerCrossed.book_integrity_status).toBe("CROSSED_OR_LOCKED");
+    expect(emptyCallerCrossed.close_cost_vs_mid_bps).toBeNull();
+  });
+
+  it("aggregates partial/legacy and mixed client+engine overflow diagnostics without double-counting or fabricating counts (Defect 3)", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+
+    // 1. Exact reported audit counterexample: partial legacy prior (overflow_prices_count=1, bid discards=2, ask discards=0, no per-side counts) + 1 new engine ask overflow
+    const legacyCounterexampleSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      bids: [[99.5, 1000]],
+      asks: [
+        [100.5, 1000],
+        [101.0, 1e308],
+        [101.0, 1e308],
+      ],
+      orderbook_sanitization: {
+        discarded_invalid_levels_count: 2,
+        discarded_bid_levels_count: 2,
+        discarded_ask_levels_count: 0,
+        duplicate_overflow_detected: true,
+        overflow_prices_count: 1,
+      } as unknown as NonNullable<PerpsMarketSnapshot["orderbook_sanitization"]>,
+    };
+    const legacyRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      legacyCounterexampleSnap,
+    );
+    expect(
+      legacyRes.market_context.orderbook_sanitization.overflow_prices_count,
+    ).toBe(2);
+    expect(
+      legacyRes.market_context.orderbook_sanitization.bid_overflow_detected,
+    ).toBe(true);
+    expect(
+      legacyRes.market_context.orderbook_sanitization.ask_overflow_detected,
+    ).toBe(true);
+    expect(
+      legacyRes.market_context.orderbook_sanitization.bid_overflow_prices_count,
+    ).toBe(1);
+    expect(
+      legacyRes.market_context.orderbook_sanitization.ask_overflow_prices_count,
+    ).toBe(1);
+    expect(
+      legacyRes.market_context.orderbook_sanitization
+        .discarded_invalid_levels_count,
+    ).toBe(4);
+
+    // 2. Ambiguous legacy prior (both sides had discards, aggregate overflow_prices_count=3, no per-side counts) + 1 new engine ask overflow -> per-side counts explicitly null (unknown), aggregate exact 4
+    const ambiguousLegacySnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      bids: [[99.5, 1000]],
+      asks: [
+        [100.5, 1000],
+        [101.0, 1e308],
+        [101.0, 1e308],
+      ],
+      orderbook_sanitization: {
+        discarded_invalid_levels_count: 4,
+        discarded_bid_levels_count: 2,
+        discarded_ask_levels_count: 2,
+        duplicate_overflow_detected: true,
+        overflow_prices_count: 3,
+      } as unknown as NonNullable<PerpsMarketSnapshot["orderbook_sanitization"]>,
+    };
+    const ambiguousRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      ambiguousLegacySnap,
+    );
+    expect(
+      ambiguousRes.market_context.orderbook_sanitization.overflow_prices_count,
+    ).toBe(4);
+    expect(
+      ambiguousRes.market_context.orderbook_sanitization.bid_overflow_detected,
+    ).toBe(true);
+    expect(
+      ambiguousRes.market_context.orderbook_sanitization.ask_overflow_detected,
+    ).toBe(true);
+    expect(
+      ambiguousRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBeNull();
+    expect(
+      ambiguousRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBeNull();
+
+    // 3. Mixed client + engine discards and overflows with full prior per-side counts (zero double-counting)
+    const mixedSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      bids: [
+        [99.5, 1000],
+        [99.0, -5],
+      ],
+      asks: [
+        [100.5, 1000],
+        [101.0, 1e308],
+        [101.0, 1e308],
+      ],
+      orderbook_sanitization: {
+        discarded_invalid_levels_count: 3,
+        discarded_bid_levels_count: 2,
+        discarded_ask_levels_count: 1,
+        duplicate_overflow_detected: true,
+        bid_overflow_detected: true,
+        ask_overflow_detected: false,
+        overflow_prices_count: 1,
+        bid_overflow_prices_count: 1,
+        ask_overflow_prices_count: 0,
+      },
+    };
+    const mixedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      mixedSnap,
+    );
+    expect(mixedRes.market_context.orderbook_sanitization).toEqual({
+      discarded_invalid_levels_count: 6,
+      discarded_bid_levels_count: 3,
+      discarded_ask_levels_count: 3,
+      discarded_levels_detected: true,
+      discarded_count_status: "EXACT",
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: true,
+      ask_overflow_detected: true,
+      overflow_prices_count: 2,
+      bid_overflow_prices_count: 1,
+      ask_overflow_prices_count: 1,
+    });
+    expect(
+      mixedRes.exit_execution_estimate.discarded_invalid_levels_count,
+    ).toBe(3);
+    expect(mixedRes.exit_execution_estimate.duplicate_overflow_detected).toBe(
+      true,
+    );
+
+    // 4. Fix 1 (Case 1) — Bid count 1, ask flagged, ask count & aggregate missing ->
+    //    ask count AND exact aggregate MUST both be null (never 1 or 0)
+    const askFlaggedOmittedAggSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      bids: [[99.5, 1000]],
+      asks: [[100.5, 1000]],
+      orderbook_sanitization: {
+        discarded_invalid_levels_count: 4,
+        discarded_bid_levels_count: 2,
+        discarded_ask_levels_count: 2,
+        duplicate_overflow_detected: true,
+        bid_overflow_detected: true,
+        ask_overflow_detected: true,
+        bid_overflow_prices_count: 1,
+      } as unknown as NonNullable<PerpsMarketSnapshot["orderbook_sanitization"]>,
+    };
+    const askFlaggedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      askFlaggedOmittedAggSnap,
+    );
+    expect(
+      askFlaggedRes.market_context.orderbook_sanitization.overflow_prices_count,
+    ).toBeNull();
+    expect(
+      askFlaggedRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBe(1);
+    expect(
+      askFlaggedRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBeNull();
+    expect(
+      askFlaggedRes.market_context.orderbook_sanitization.ask_overflow_detected,
+    ).toBe(true);
+    // All 3 narrative outputs must report unknown aggregate rather than misleading "1" or "0"
+    const askFlaggedFreshnessDim =
+      askFlaggedRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "data_freshness",
+      );
+    const askFlaggedOverflowRisk =
+      askFlaggedRes.resilience_assessment.main_risks.find((r) =>
+        r.includes("duplicate-price aggregation overflow"),
+      );
+    expect(askFlaggedFreshnessDim?.explanation).toContain(
+      "an unknown number of price level(s)",
+    );
+    expect(askFlaggedFreshnessDim?.explanation).not.toMatch(
+      /across [01] (price )?level/,
+    );
+    expect(askFlaggedOverflowRisk).toContain(
+      "an unknown number of price level(s)",
+    );
+    expect(askFlaggedOverflowRisk).not.toMatch(/at [01] (price )?level/);
+    expect(askFlaggedRes.resilience_assessment.plain_language_summary).toContain(
+      "an unknown number of price level(s)",
+    );
+    expect(
+      askFlaggedRes.resilience_assessment.plain_language_summary,
+    ).not.toMatch(/at [01] (price )?level/);
+
+    // 4b. Same unknown-aggregate prior + 1 newly discovered engine ask overflow ->
+    //     aggregate remains null (never fabricates exact total 2 from unknown prior)
+    const askFlaggedPlusEngineRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      {
+        ...askFlaggedOmittedAggSnap,
+        asks: [
+          [100.5, 1000],
+          [101.0, 1e308],
+          [101.0, 1e308],
+        ],
+      },
+    );
+    expect(
+      askFlaggedPlusEngineRes.market_context.orderbook_sanitization
+        .overflow_prices_count,
+    ).toBeNull();
+    expect(
+      askFlaggedPlusEngineRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBe(1);
+    expect(
+      askFlaggedPlusEngineRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBeNull();
+
+    // 4c. Fix 1 (Case 2) — Bid count=1, ask flagged, explicit aggregate=1 (contradicts bid=1 + ask>=1) ->
+    //     both ask count AND aggregate MUST be null
+    const askFlaggedZeroRemainderRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      {
+        ...cleanSnap,
+        orderbook_sanitization: {
+          discarded_invalid_levels_count: 4,
+          discarded_bid_levels_count: 2,
+          discarded_ask_levels_count: 2,
+          duplicate_overflow_detected: true,
+          bid_overflow_detected: true,
+          ask_overflow_detected: true,
+          overflow_prices_count: 1,
+          bid_overflow_prices_count: 1,
+        } as unknown as NonNullable<
+          PerpsMarketSnapshot["orderbook_sanitization"]
+        >,
+      },
+    );
+    expect(
+      askFlaggedZeroRemainderRes.market_context.orderbook_sanitization
+        .overflow_prices_count,
+    ).toBeNull();
+    expect(
+      askFlaggedZeroRemainderRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBe(1);
+    expect(
+      askFlaggedZeroRemainderRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBeNull();
+
+    // 4d. Fix 1 (Case 3) — Both sides flagged, no counts, no aggregate ->
+    //     aggregate and per-side counts MUST all be null (NEVER 0) and narratives never print "0 level(s)"
+    const bothFlaggedEmptyRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      {
+        ...cleanSnap,
+        orderbook_sanitization: {
+          discarded_invalid_levels_count: 4,
+          discarded_bid_levels_count: 2,
+          discarded_ask_levels_count: 2,
+          duplicate_overflow_detected: true,
+          bid_overflow_detected: true,
+          ask_overflow_detected: true,
+        } as unknown as NonNullable<
+          PerpsMarketSnapshot["orderbook_sanitization"]
+        >,
+      },
+    );
+    expect(
+      bothFlaggedEmptyRes.market_context.orderbook_sanitization
+        .overflow_prices_count,
+    ).toBeNull();
+    expect(
+      bothFlaggedEmptyRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBeNull();
+    expect(
+      bothFlaggedEmptyRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBeNull();
+    const bothFlaggedFreshness =
+      bothFlaggedEmptyRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "data_freshness",
+      );
+    const bothFlaggedRisk =
+      bothFlaggedEmptyRes.resilience_assessment.main_risks.find((r) =>
+        r.includes("duplicate-price aggregation overflow"),
+      );
+    expect(bothFlaggedFreshness?.explanation).toContain(
+      "an unknown number of price level(s)",
+    );
+    expect(bothFlaggedFreshness?.explanation).not.toContain("0 ");
+    expect(bothFlaggedRisk).toContain("an unknown number of price level(s)");
+    expect(bothFlaggedRisk).not.toMatch(/at 0 (price )?level/);
+    expect(
+      bothFlaggedEmptyRes.resilience_assessment.plain_language_summary,
+    ).toContain("an unknown number of price level(s)");
+    expect(
+      bothFlaggedEmptyRes.resilience_assessment.plain_language_summary,
+    ).not.toMatch(/at 0 (price )?level/);
+
+    // 4e. Fix 1 (Case 4) — Both sides flagged, known bid count=2, insufficient aggregate=2 (and <2) ->
+    //     ask count AND aggregate MUST both be null
+    const insufficientAggRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      {
+        ...cleanSnap,
+        orderbook_sanitization: {
+          discarded_invalid_levels_count: 6,
+          discarded_bid_levels_count: 4,
+          discarded_ask_levels_count: 2,
+          duplicate_overflow_detected: true,
+          bid_overflow_detected: true,
+          ask_overflow_detected: true,
+          overflow_prices_count: 2,
+          bid_overflow_prices_count: 2,
+        } as unknown as NonNullable<
+          PerpsMarketSnapshot["orderbook_sanitization"]
+        >,
+      },
+    );
+    expect(
+      insufficientAggRes.market_context.orderbook_sanitization
+        .overflow_prices_count,
+    ).toBeNull();
+    expect(
+      insufficientAggRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBe(2);
+    expect(
+      insufficientAggRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBeNull();
+
+    // 4f. Fix 1 (Case 5) — Both sides flagged with consistent exact aggregate=3, bid count=1 -> exact subtraction gives ask=2, total=3
+    const askFlaggedExactRemainderRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      {
+        ...cleanSnap,
+        orderbook_sanitization: {
+          discarded_invalid_levels_count: 6,
+          discarded_bid_levels_count: 2,
+          discarded_ask_levels_count: 4,
+          duplicate_overflow_detected: true,
+          bid_overflow_detected: true,
+          ask_overflow_detected: true,
+          overflow_prices_count: 3,
+          bid_overflow_prices_count: 1,
+        } as unknown as NonNullable<
+          PerpsMarketSnapshot["orderbook_sanitization"]
+        >,
+      },
+    );
+    expect(
+      askFlaggedExactRemainderRes.market_context.orderbook_sanitization
+        .overflow_prices_count,
+    ).toBe(3);
+    expect(
+      askFlaggedExactRemainderRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBe(1);
+    expect(
+      askFlaggedExactRemainderRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBe(2);
+
+    // 5. Fix 1 (Symmetric) — Bid flagged, bid count missing, ask count known, aggregate omitted ->
+    //    bid count AND exact aggregate MUST both be null
+    const bidFlaggedOmittedAggSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      bids: [[99.5, 1000]],
+      asks: [[100.5, 1000]],
+      orderbook_sanitization: {
+        discarded_invalid_levels_count: 4,
+        discarded_bid_levels_count: 2,
+        discarded_ask_levels_count: 2,
+        duplicate_overflow_detected: true,
+        bid_overflow_detected: true,
+        ask_overflow_detected: true,
+        ask_overflow_prices_count: 1,
+      } as unknown as NonNullable<PerpsMarketSnapshot["orderbook_sanitization"]>,
+    };
+    const bidFlaggedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 50_000, leverage: 5 },
+      bidFlaggedOmittedAggSnap,
+    );
+    expect(
+      bidFlaggedRes.market_context.orderbook_sanitization.overflow_prices_count,
+    ).toBeNull();
+    expect(
+      bidFlaggedRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBeNull();
+    expect(
+      bidFlaggedRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBe(1);
+    expect(
+      bidFlaggedRes.market_context.orderbook_sanitization.bid_overflow_detected,
+    ).toBe(true);
+
+    // 5b. Symmetric exact subtraction: bid flagged, bid count missing, ask count=1, explicit aggregate=4 -> bid=3, total=4
+    const bidFlaggedExactRemainderRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 50_000, leverage: 5 },
+      {
+        ...cleanSnap,
+        orderbook_sanitization: {
+          discarded_invalid_levels_count: 8,
+          discarded_bid_levels_count: 6,
+          discarded_ask_levels_count: 2,
+          duplicate_overflow_detected: true,
+          bid_overflow_detected: true,
+          ask_overflow_detected: true,
+          overflow_prices_count: 4,
+          ask_overflow_prices_count: 1,
+        } as unknown as NonNullable<
+          PerpsMarketSnapshot["orderbook_sanitization"]
+        >,
+      },
+    );
+    expect(
+      bidFlaggedExactRemainderRes.market_context.orderbook_sanitization
+        .overflow_prices_count,
+    ).toBe(4);
+    expect(
+      bidFlaggedExactRemainderRes.market_context.orderbook_sanitization
+        .bid_overflow_prices_count,
+    ).toBe(3);
+    expect(
+      bidFlaggedExactRemainderRes.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBe(1);
+
+    // 6. Fix 1 (Case 7) — Clean no-overflow snapshot remains exact 0 across aggregate and both sides
+    const cleanNoOverflowRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      cleanSnap,
+    );
+    expect(
+      cleanNoOverflowRes.market_context.orderbook_sanitization,
+    ).toEqual({
+      discarded_invalid_levels_count: 0,
+      discarded_bid_levels_count: 0,
+      discarded_ask_levels_count: 0,
+      discarded_levels_detected: false,
+      discarded_count_status: "EXACT",
+      duplicate_overflow_detected: false,
+      bid_overflow_detected: false,
+      ask_overflow_detected: false,
+      overflow_prices_count: 0,
+      bid_overflow_prices_count: 0,
+      ask_overflow_prices_count: 0,
+    });
+    expect(
+      cleanNoOverflowRes.stress_scenarios.every(
+        (s) => s.stressed_coverage_trust_status === "AUTHORITATIVE_VISIBLE_BOOK",
+      ),
+    ).toBe(true);
+
+    // 7. Fix 1 & Fix 3 — JSON + SQLite round-trip preserves null overflow_prices_count,
+    //    null per-side attribution, and per-scenario stressed_coverage_trust_status
+    expect(
+      askFlaggedRes.stress_scenarios.every(
+        (s) => s.stressed_coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET",
+      ),
+    ).toBe(true);
+    const jsonRoundTrip = JSON.parse(
+      JSON.stringify(askFlaggedRes),
+    ) as typeof askFlaggedRes;
+    expect(
+      jsonRoundTrip.market_context.orderbook_sanitization.overflow_prices_count,
+    ).toBeNull();
+    expect(
+      jsonRoundTrip.market_context.orderbook_sanitization
+        .ask_overflow_prices_count,
+    ).toBeNull();
+    expect(
+      jsonRoundTrip.stress_scenarios.every(
+        (s) => s.stressed_coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET",
+      ),
+    ).toBe(true);
+
+    const repo = new MvpAssessmentRepository(":memory:");
+    try {
+      const saved = repo.savePerpsAssessment(askFlaggedRes);
+      const loaded = repo.getPerpsAssessmentById(saved.saved_id);
+      expect(loaded).not.toBeNull();
+      expect(
+        loaded?.assessment.market_context.orderbook_sanitization
+          .overflow_prices_count,
+      ).toBeNull();
+      expect(
+        loaded?.assessment.market_context.orderbook_sanitization
+          .bid_overflow_prices_count,
+      ).toBe(1);
+      expect(
+        loaded?.assessment.market_context.orderbook_sanitization
+          .ask_overflow_prices_count,
+      ).toBeNull();
+      expect(
+        loaded?.assessment.stress_scenarios.every(
+          (s) =>
+            s.stressed_coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET",
+        ),
+      ).toBe(true);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("preserves DEGRADED_SANITIZED and UNVERIFIED_DEGRADED_BOOK when all closing-side levels are lost to corruption", async () => {
+    // 1. All bids overflowed while asks remain
+    const allBidsOverflowSnap = await makeSolSnapshot(
+      [
+        [99.5, 1e308],
+        [99.5, 1e308],
+      ],
+      [[100.5, 1000]],
+      100,
+    );
+    expect(allBidsOverflowSnap.book_integrity_status).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    const res = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      allBidsOverflowSnap,
+    );
+    expect(res.market_context.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(res.market_context.closing_side_depth_integrity).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+    expect(res.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+    expect(res.exit_execution_estimate.coverage_pct).toBe(0);
+    expect(res.exit_execution_estimate.filled_base_size).toBe(0);
+    expect(res.exit_execution_estimate.coverage_status).toBe("ZERO_DEPTH");
+    expect(res.exit_execution_estimate.coverage_trust_status).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+    expect(res.exit_execution_estimate.sufficient_visible_depth).toBe(false);
+    expect(res.exit_execution_estimate.duplicate_overflow_detected).toBe(true);
+    expect(
+      res.resilience_assessment.dimensions.find(
+        (d) => d.key === "book_coverage",
+      )?.status,
+    ).toBe("CRITICAL_RISK");
+
+    // 2. Both sides completely wiped out by NaN -> still DEGRADED_SANITIZED, NOT clean EMPTY
+    const allCorruptSnap: PerpsMarketSnapshot = {
+      ...allBidsOverflowSnap,
+      orderbook_sanitization: undefined,
+      bids: [[99.5, Number.NaN]],
+      asks: [[100.5, Number.NaN]],
+    };
+    const allCorruptRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      allCorruptSnap,
+    );
+    expect(allCorruptRes.market_context.book_integrity_status).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(allCorruptRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+    expect(allCorruptRes.exit_execution_estimate.coverage_trust_status).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+  });
+
+  it("persists and retrieves UNVERIFIED_DEGRADED_BOOK with nullable spread_bps and total_friction_bps in SQLite", async () => {
+    const baseTransport = createMockTransport();
+    const degradedClient = new PhoenixPerpsClient({
+      nowMs: () => 1_796_000_000_000,
+      transport: async (url, timeout) => {
+        if (url.pathname === "/v1/view/orderbook/SOL") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289950,
+              symbol: "SOL",
+              bids: [
+                [99.5, 500],
+                [99.0, 0],
+                [98.5, 500],
+              ],
+              asks: [[100.5, 1000]],
+            }),
+          };
+        }
+        return baseTransport(url, timeout);
+      },
+    });
+    const app = createMvpServer({
+      dbPath: ":memory:",
+      phoenixClient: degradedClient,
+    });
+    await new Promise<void>((res) => app.server.listen(0, "127.0.0.1", res));
+    const port = (app.server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const saveResp = await fetch(`${base}/api/perps/assessments?save=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 50_000,
+          leverage: 5,
+        }),
+      });
+      expect(saveResp.status).toBe(200);
+      const savedBody = (await saveResp.json()) as {
+        saved_snapshot: { saved_id: string };
+        market_context: {
+          book_integrity_status: string;
+          spread_bps: number | null;
+        };
+        exit_execution_estimate: {
+          total_estimated_exit_friction_bps: number | null;
+          coverage_trust_status: string;
+        };
+        resilience_assessment: { overall_liquidity_verdict: string };
+      };
+      expect(savedBody.market_context.book_integrity_status).toBe(
+        "DEGRADED_SANITIZED",
+      );
+      expect(savedBody.market_context.spread_bps).toBeNull();
+      expect(
+        savedBody.exit_execution_estimate.total_estimated_exit_friction_bps,
+      ).toBeNull();
+      expect(savedBody.exit_execution_estimate.coverage_trust_status).toBe(
+        "UNVERIFIED_SANITIZED_SUBSET",
+      );
+      expect(savedBody.resilience_assessment.overall_liquidity_verdict).toBe(
+        "UNVERIFIED_DEGRADED_BOOK",
+      );
+
+      // List summary row preserves UNVERIFIED_DEGRADED_BOOK and null spread/friction
+      const listResp = await fetch(`${base}/api/perps/assessments?symbol=SOL`);
+      expect(listResp.status).toBe(200);
+      const listBody = (await listResp.json()) as {
+        count: number;
+        assessments: Array<{
+          saved_id: string;
+          overall_verdict: string;
+          spread_bps: number | null;
+          total_friction_bps: number | null;
+        }>;
+      };
+      expect(listBody.count).toBe(1);
+      expect(listBody.assessments[0]?.overall_verdict).toBe(
+        "UNVERIFIED_DEGRADED_BOOK",
+      );
+      expect(listBody.assessments[0]?.spread_bps).toBeNull();
+      expect(listBody.assessments[0]?.total_friction_bps).toBeNull();
+
+      // Single-record retrieval round-trips full degraded assessment cleanly
+      const getResp = await fetch(
+        `${base}/api/perps/assessments/${savedBody.saved_snapshot.saved_id}`,
+      );
+      expect(getResp.status).toBe(200);
+      const getBody = (await getResp.json()) as {
+        assessment: {
+          market_context: {
+            book_integrity_status: string;
+            spread_bps: number | null;
+            orderbook_sanitization: { discarded_bid_levels_count: number };
+          };
+          exit_execution_estimate: {
+            total_estimated_exit_friction_bps: number | null;
+            discarded_invalid_levels_count: number;
+          };
+          resilience_assessment: { overall_liquidity_verdict: string };
+        };
+      };
+      expect(getBody.assessment.market_context.book_integrity_status).toBe(
+        "DEGRADED_SANITIZED",
+      );
+      expect(getBody.assessment.market_context.spread_bps).toBeNull();
+      expect(
+        getBody.assessment.market_context.orderbook_sanitization
+          .discarded_bid_levels_count,
+      ).toBe(1);
+      expect(
+        getBody.assessment.exit_execution_estimate
+          .total_estimated_exit_friction_bps,
+      ).toBeNull();
+      expect(
+        getBody.assessment.exit_execution_estimate
+          .discarded_invalid_levels_count,
+      ).toBe(1);
+      expect(
+        getBody.assessment.resilience_assessment.overall_liquidity_verdict,
+      ).toBe("UNVERIFIED_DEGRADED_BOOK");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("guards roundSchemaMetric, safeRoundFinite, and computeTopOfBookMetrics against overflow and downgrades integrity on arithmetic failure", () => {
+    const assertAllFiniteNumbers = (value: unknown, path = "$"): void => {
+      if (typeof value === "number") {
+        expect(Number.isFinite(value), `Non-finite number at ${path}: ${value}`).toBe(true);
+        return;
+      }
+      if (Array.isArray(value)) {
+        value.forEach((item, idx) => assertAllFiniteNumbers(item, `${path}[${idx}]`));
+        return;
+      }
+      if (value && typeof value === "object") {
+        for (const [k, v] of Object.entries(value)) {
+          assertAllFiniteNumbers(v, `${path}.${k}`);
+        }
+      }
+    };
+
+    // 1. roundSchemaMetric / safeRoundFinite never overflow on large finite magnitudes
+    expect(roundSchemaMetric(1e305, 6)).toBe(1e305);
+    expect(safeRoundFinite(Number.MAX_VALUE, 2)).toBe(Number.MAX_VALUE);
+    expect(roundSchemaMetric(12.3456789, 6)).toBe(12.345679);
+    expect(roundSchemaMetric(0, 6)).toBe(0);
+    expect(roundSchemaMetric(Number.NaN, 2)).toBeNull();
+    expect(roundSchemaMetric(Number.POSITIVE_INFINITY, 2)).toBeNull();
+    expect(roundSchemaMetric(Number.NEGATIVE_INFINITY, 2)).toBeNull();
+
+    // 2. computeTopOfBookMetrics uses overflow-safe midpoint when bestBid + bestAsk overflows
+    const hugeNormal = computeTopOfBookMetrics(
+      [[1e308, 1]],
+      [[1.5e308, 1]],
+    );
+    assertAllFiniteNumbers(hugeNormal);
+    expect(hugeNormal.book_integrity_status).toBe("NORMAL");
+    expect(hugeNormal.raw_mid_price).toBe(1.25e308);
+    expect(hugeNormal.display_mid_price).toBe(1.25e308);
+    expect(hugeNormal.spread_bps).toBe(4000);
+
+    // 3. Direct-call inputs whose required top-of-book arithmetic fails (e.g. non-positive or overflowed diff)
+    //    MUST NOT report NORMAL quality and must suppress midpoint/spread
+    const failedDiffOverflow = computeTopOfBookMetrics(
+      [[-1e308, 1]],
+      [[1e308, 1]],
+    );
+    assertAllFiniteNumbers(failedDiffOverflow);
+    expect(failedDiffOverflow.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(failedDiffOverflow.raw_mid_price).toBeNull();
+    expect(failedDiffOverflow.display_mid_price).toBeNull();
+    expect(failedDiffOverflow.spread_bps).toBeNull();
+
+    const failedZeroBid = computeTopOfBookMetrics([[0, 1]], [[100, 1]]);
+    assertAllFiniteNumbers(failedZeroBid);
+    expect(failedZeroBid.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(failedZeroBid.raw_mid_price).toBeNull();
+    expect(failedZeroBid.display_mid_price).toBeNull();
+    expect(failedZeroBid.spread_bps).toBeNull();
+
+    const failedNanTop = computeTopOfBookMetrics(
+      [[Number.NaN, 1]],
+      [[100, 1]],
+    );
+    assertAllFiniteNumbers(failedNanTop);
+    expect(failedNanTop.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(failedNanTop.raw_mid_price).toBeNull();
+    expect(failedNanTop.spread_bps).toBeNull();
+  });
+
+  it("guards Phoenix client and exit-engine USD depth, base totals, concentration, depth ladder, stress math, and HTTP API against overflow", async () => {
+    const assertAllFiniteNumbers = (value: unknown, path = "$"): void => {
+      if (typeof value === "number") {
+        expect(Number.isFinite(value), `Non-finite number at ${path}: ${value}`).toBe(true);
+        return;
+      }
+      if (Array.isArray(value)) {
+        value.forEach((item, idx) => assertAllFiniteNumbers(item, `${path}[${idx}]`));
+        return;
+      }
+      if (value && typeof value === "object") {
+        for (const [k, v] of Object.entries(value)) {
+          assertAllFiniteNumbers(v, `${path}.${k}`);
+        }
+      }
+    };
+
+    // 1. computeAggregateDepthUsd: product overflow, cumulative-sum overflow, empty, normal
+    expect(computeAggregateDepthUsd([])).toEqual({
+      total_usd: 0,
+      overflow_detected: false,
+    });
+    expect(computeAggregateDepthUsd([[99.5, 100]])).toEqual({
+      total_usd: 9950,
+      overflow_detected: false,
+    });
+    expect(computeAggregateDepthUsd([[1e200, 1e200]])).toEqual({
+      total_usd: null,
+      overflow_detected: true,
+    });
+    expect(
+      computeAggregateDepthUsd([
+        [1e200, 1e108],
+        [0.99e200, 1e108],
+      ]),
+    ).toEqual({
+      total_usd: null,
+      overflow_detected: true,
+    });
+
+    // 2. PhoenixPerpsClient + HTTP API: finite levels whose cumulative USD sum overflows
+    //    must report total_bid_depth_usd = null (never Infinity, never 0) and zero non-finite JSON values
+    const baseTransport = createMockTransport();
+    const overflowClient = new PhoenixPerpsClient({
+      nowMs: () => 1_796_000_000_000,
+      transport: async (url, timeout) => {
+        if (url.pathname === "/v1/view/orderbook/SOL") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289960,
+              symbol: "SOL",
+              bids: [
+                [1e200, 1e108],
+                [0.99e200, 1e108],
+                [0.98e200, 1e108],
+              ],
+              asks: [[1.01e200, 1e108]],
+            }),
+          };
+        }
+        if (url.pathname === "/v1/market/SOL/mark-price") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289960,
+              symbol: "SOL",
+              markPrice: { price: 1e200, slot: 478289960 },
+            }),
+          };
+        }
+        return baseTransport(url, timeout);
+      },
+    });
+
+    const snap = await overflowClient.getMarketSnapshot("SOL");
+    assertAllFiniteNumbers(snap);
+    expect(snap.total_bid_depth_usd).toBeNull();
+    expect(snap.total_ask_depth_usd).toBe(1.01e200 * 1e108);
+    expect(snap.data_freshness.upstream_warning).toContain(
+      "aggregate USD depth overflow on bid side",
+    );
+
+    // 3. Exit-engine concentration + depth ladder on cumulative USD overflow:
+    //    top_1 stays finite (1e308), total_usd / top_3 / top_5 / share_pcts are explicitly null (never NaN/Infinity/0)
+    const assessUsdOverflow = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      snap,
+    );
+    assertAllFiniteNumbers(assessUsdOverflow);
+    expect(
+      assessUsdOverflow.orderbook_concentration.total_visible_closing_depth_usd,
+    ).toBeNull();
+    expect(assessUsdOverflow.orderbook_concentration.top_1_level_usd).toBe(
+      1e308,
+    );
+    expect(
+      assessUsdOverflow.orderbook_concentration.top_3_levels_usd,
+    ).toBeNull();
+    expect(
+      assessUsdOverflow.orderbook_concentration.top_5_levels_usd,
+    ).toBeNull();
+    expect(
+      assessUsdOverflow.orderbook_concentration.top_1_level_share_pct,
+    ).toBeNull();
+    expect(
+      assessUsdOverflow.orderbook_concentration.top_3_levels_share_pct,
+    ).toBeNull();
+    expect(
+      assessUsdOverflow.orderbook_concentration.top_5_levels_share_pct,
+    ).toBeNull();
+    expect(
+      assessUsdOverflow.orderbook_concentration.classification,
+    ).toBe("UNAVAILABLE_NUMERIC_OVERFLOW");
+    expect(
+      assessUsdOverflow.orderbook_concentration.classification,
+    ).not.toBe("HIGH_TOP_LEVEL_CONCENTRATION");
+    const usdFullBand = assessUsdOverflow.depth_ladder.find(
+      (b) => b.max_bps_from_mid === null,
+    );
+    expect(usdFullBand?.notional_usd).toBeNull();
+    // USD overflow and base overflow are handled independently: base did NOT overflow
+    expect(usdFullBand?.base_size).toBe(1e108 + 1e108 + 1e108);
+    expect(usdFullBand?.covers_position_pct).toBe(100);
+    const usdConcDim = assessUsdOverflow.resilience_assessment.dimensions.find(
+      (d) => d.key === "book_concentration",
+    );
+    expect(usdConcDim?.status).toBe("INFO");
+    expect(usdConcDim?.headline_value).toBe("Unavailable (numeric overflow)");
+
+    // 4. Cumulative total-base overflow (2 finite levels summing > MAX_VALUE):
+    //    depth ladder MUST report covers_position_pct = null (never false 100% or 0%)
+    const baseOverflowSnap: PerpsMarketSnapshot = {
+      ...snap,
+      mark_price: 1,
+      best_bid: 1,
+      best_ask: 1.01,
+      mid_price: 1.005,
+      spread_bps: 99.5,
+      bids: [
+        [1, 1e308],
+        [0.99, 1e308],
+      ],
+      asks: [[1.01, 1000]],
+      total_bid_depth_usd: null,
+      total_ask_depth_usd: 1010,
+    };
+    const assessBaseOverflow = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      baseOverflowSnap,
+    );
+    assertAllFiniteNumbers(assessBaseOverflow);
+    expect(
+      assessBaseOverflow.orderbook_concentration.total_visible_closing_base,
+    ).toBeNull();
+    expect(
+      assessBaseOverflow.orderbook_concentration.total_visible_closing_depth_usd,
+    ).toBeNull();
+    expect(
+      assessBaseOverflow.orderbook_concentration.classification,
+    ).toBe("UNAVAILABLE_NUMERIC_OVERFLOW");
+    expect(
+      assessBaseOverflow.orderbook_concentration
+        .position_share_of_visible_book_pct,
+    ).toBeNull();
+    const baseFullBand = assessBaseOverflow.depth_ladder.find(
+      (b) => b.max_bps_from_mid === null,
+    );
+    expect(baseFullBand?.base_size).toBeNull();
+    expect(baseFullBand?.notional_usd).toBeNull();
+    expect(baseFullBand?.covers_position_pct).toBeNull();
+
+    // 5. Stress arithmetic overflow (Short position where +20% adverse shock overflows stressedMark > MAX_VALUE)
+    const hugeMarkShortSnap: PerpsMarketSnapshot = {
+      ...snap,
+      mark_price: 1.6e308,
+      best_bid: 1.5e308,
+      best_ask: 1.6e308,
+      mid_price: 1.55e308,
+      spread_bps: 645.16,
+      bids: [[1.5e308, 1]],
+      asks: [[1.6e308, 1]],
+      total_bid_depth_usd: 1.5e308,
+      total_ask_depth_usd: 1.6e308,
+    };
+    const assessStressOverflow = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 50_000, leverage: 5 },
+      hugeMarkShortSnap,
+    );
+    assertAllFiniteNumbers(assessStressOverflow);
+    const severeShort = assessStressOverflow.stress_scenarios.find(
+      (s) => s.scenario_id === "severe_liquidity_crunch",
+    );
+    expect(severeShort?.stressed_mark_price).toBeNull();
+    expect(severeShort?.stressed_position_notional_usd).toBeNull();
+    expect(severeShort?.stressed_unrealized_pnl_usd).toBeNull();
+    expect(severeShort?.stressed_estimated_equity_usd).toBeNull();
+    expect(severeShort?.illustrative_maintenance_margin.status).toBe(
+      "UNAVAILABLE",
+    );
+    expect(
+      severeShort?.illustrative_maintenance_margin
+        .estimated_maintenance_margin_usd,
+    ).toBeNull();
+    expect(
+      severeShort?.illustrative_maintenance_margin
+        .estimated_buffer_above_maintenance_usd,
+    ).toBeNull();
+
+    // 6. Live HTTP API + SQLite save round-trip: zero NaN/Infinity tokens and nullable top_3_share_pct preserved
+    const app = createMvpServer({
+      dbPath: ":memory:",
+      phoenixClient: overflowClient,
+    });
+    await new Promise<void>((res) => app.server.listen(0, "127.0.0.1", res));
+    const port = (app.server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const mktResp = await fetch(`${base}/api/perps/market/SOL`);
+      expect(mktResp.status).toBe(200);
+      const mktText = await mktResp.text();
+      expect(mktText).not.toMatch(/\b(NaN|Infinity|-Infinity)\b/);
+      const mktJson = JSON.parse(mktText) as {
+        total_bid_depth_usd: number | null;
+        total_ask_depth_usd: number | null;
+      };
+      expect(mktJson.total_bid_depth_usd).toBeNull();
+      expect(mktJson.total_ask_depth_usd).toBe(1.01e200 * 1e108);
+
+      const postResp = await fetch(`${base}/api/perps/assessments?save=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          leverage: 5,
+        }),
+      });
+      expect(postResp.status).toBe(200);
+      const postText = await postResp.text();
+      expect(postText).not.toMatch(/\b(NaN|Infinity|-Infinity)\b/);
+      const postJson = JSON.parse(postText) as {
+        saved_snapshot: { saved_id: string };
+        orderbook_concentration: {
+          total_visible_closing_depth_usd: number | null;
+          top_3_levels_share_pct: number | null;
+        };
+      };
+      expect(
+        postJson.orderbook_concentration.total_visible_closing_depth_usd,
+      ).toBeNull();
+      expect(postJson.orderbook_concentration.top_3_levels_share_pct).toBeNull();
+      expect(postJson.saved_snapshot.saved_id).toMatch(/^[0-9a-f-]{36}$/i);
+
+      const listResp = await fetch(`${base}/api/perps/assessments?symbol=SOL`);
+      expect(listResp.status).toBe(200);
+      const listJson = (await listResp.json()) as {
+        assessments: Array<{ top_3_share_pct: number | null }>;
+      };
+      expect(listJson.assessments[0]?.top_3_share_pct).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does not silently coerce unavailable stress cost into zero or classify unavailable stress as MODERATE", async () => {
+    // Opposite-side corruption (zero-size ask discarded) suppresses mid-relative stressed
+    // close cost (null) while closing-side depth (bids) remains sufficient and above illustrative MM.
+    const oppCorruptSnap = await makeSolSnapshot(
+      [[99.5, 5000]],
+      [
+        [100.5, 1000],
+        [101.0, 0],
+      ],
+      100,
+    );
+    const res = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 2 },
+      oppCorruptSnap,
+    );
+    const sharpStress = res.stress_scenarios[1]!;
+    expect(sharpStress.stressed_sufficient_visible_depth).toBe(true);
+    expect(sharpStress.illustrative_maintenance_margin.status).toBe(
+      "ABOVE_ILLUSTRATIVE_MM",
+    );
+    expect(sharpStress.stressed_close_cost_vs_mid_bps).toBeNull();
+
+    const stressDim = res.resilience_assessment.dimensions.find(
+      (d) => d.key === "size_and_stress",
+    );
+    expect(stressDim?.status).toBe("INFO");
+    expect(stressDim?.status).not.toBe("MODERATE");
+    expect(stressDim?.explanation).toContain(
+      "mid-relative stressed close cost is unavailable",
+    );
+  });
+
+  it("preserves missing vs explicit-false flags, rejects contradictions, and enforces safe-integer overflow counts", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+    const evalSan = (
+      san: Record<string, unknown>,
+      extra: Partial<PerpsMarketSnapshot> = {},
+    ) =>
+      evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+        {
+          ...cleanSnap,
+          ...extra,
+          orderbook_sanitization:
+            san as unknown as PerpsMarketSnapshot["orderbook_sanitization"],
+        },
+      ).market_context.orderbook_sanitization;
+
+    // 1. Bid true, ask omitted (no clean-ask proof) -> ask must NOT be silently declared clean
+    const bidTrueAskOmitted = evalSan({
+      discarded_invalid_levels_count: 2,
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: true,
+      bid_overflow_prices_count: 1,
+    });
+    expect(bidTrueAskOmitted.bid_overflow_detected).toBe(true);
+    expect(bidTrueAskOmitted.ask_overflow_detected).toBe(true);
+    expect(bidTrueAskOmitted.bid_overflow_prices_count).toBe(1);
+    expect(bidTrueAskOmitted.ask_overflow_prices_count).toBeNull();
+    expect(bidTrueAskOmitted.overflow_prices_count).toBeNull();
+
+    // 2. Ask true, bid omitted (symmetric) -> bid must NOT be silently declared clean
+    const askTrueBidOmitted = evalSan({
+      discarded_invalid_levels_count: 2,
+      duplicate_overflow_detected: true,
+      ask_overflow_detected: true,
+      ask_overflow_prices_count: 1,
+    });
+    expect(askTrueBidOmitted.bid_overflow_detected).toBe(true);
+    expect(askTrueBidOmitted.ask_overflow_detected).toBe(true);
+    expect(askTrueBidOmitted.bid_overflow_prices_count).toBeNull();
+    expect(askTrueBidOmitted.ask_overflow_prices_count).toBe(1);
+    expect(askTrueBidOmitted.overflow_prices_count).toBeNull();
+
+    // 3. Bid explicit false, ask omitted, with aggregate overflow evidence -> ask inferred true (2), bid clean (0)
+    const bidFalseAskOmittedAgg = evalSan({
+      discarded_invalid_levels_count: 4,
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: false,
+      overflow_prices_count: 2,
+    });
+    expect(bidFalseAskOmittedAgg.bid_overflow_detected).toBe(false);
+    expect(bidFalseAskOmittedAgg.ask_overflow_detected).toBe(true);
+    expect(bidFalseAskOmittedAgg.bid_overflow_prices_count).toBe(0);
+    expect(bidFalseAskOmittedAgg.ask_overflow_prices_count).toBe(2);
+    expect(bidFalseAskOmittedAgg.overflow_prices_count).toBe(2);
+
+    // 4. Both explicit false with contradictory positive aggregate count -> conservative flags + all counts null
+    const bothFalseContradict = evalSan({
+      discarded_invalid_levels_count: 4,
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: false,
+      ask_overflow_detected: false,
+      overflow_prices_count: 2,
+    });
+    expect(bothFalseContradict.bid_overflow_detected).toBe(true);
+    expect(bothFalseContradict.ask_overflow_detected).toBe(true);
+    expect(bothFalseContradict.bid_overflow_prices_count).toBeNull();
+    expect(bothFalseContradict.ask_overflow_prices_count).toBeNull();
+    expect(bothFalseContradict.overflow_prices_count).toBeNull();
+
+    // 5. Per-side count contradictions (explicit bid flag true with count 0; explicit flag false with positive count)
+    const flagTrueZeroCount = evalSan({
+      discarded_invalid_levels_count: 4,
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: true,
+      ask_overflow_detected: true,
+      bid_overflow_prices_count: 0,
+      ask_overflow_prices_count: 1,
+      overflow_prices_count: 2,
+    });
+    expect(flagTrueZeroCount.bid_overflow_prices_count).toBeNull();
+    expect(flagTrueZeroCount.overflow_prices_count).toBeNull();
+
+    const flagFalsePosCount = evalSan({
+      discarded_invalid_levels_count: 4,
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: false,
+      ask_overflow_detected: false,
+      bid_overflow_prices_count: 2,
+      overflow_prices_count: 2,
+    });
+    expect(flagFalsePosCount.bid_overflow_detected).toBe(true);
+    expect(flagFalsePosCount.bid_overflow_prices_count).toBeNull();
+    expect(flagFalsePosCount.overflow_prices_count).toBeNull();
+
+    // 6. Legacy aggregate-only summaries (no side flags, no per-side counts)
+    const legacyAggAmbiguous = evalSan({
+      discarded_invalid_levels_count: 4,
+      discarded_bid_levels_count: 2,
+      discarded_ask_levels_count: 2,
+      duplicate_overflow_detected: true,
+      overflow_prices_count: 1,
+    });
+    expect(legacyAggAmbiguous.bid_overflow_detected).toBe(true);
+    expect(legacyAggAmbiguous.ask_overflow_detected).toBe(true);
+    expect(legacyAggAmbiguous.bid_overflow_prices_count).toBeNull();
+    expect(legacyAggAmbiguous.ask_overflow_prices_count).toBeNull();
+    expect(legacyAggAmbiguous.overflow_prices_count).toBe(1);
+
+    // 7. Exact consistent per-side counts
+    const exactConsistent = evalSan({
+      discarded_invalid_levels_count: 6,
+      discarded_bid_levels_count: 2,
+      discarded_ask_levels_count: 4,
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: true,
+      ask_overflow_detected: true,
+      bid_overflow_prices_count: 1,
+      ask_overflow_prices_count: 2,
+      overflow_prices_count: 3,
+    });
+    expect(exactConsistent.bid_overflow_prices_count).toBe(1);
+    expect(exactConsistent.ask_overflow_prices_count).toBe(2);
+    expect(exactConsistent.overflow_prices_count).toBe(3);
+
+    // 8. Safe-integer validation: reject fractional, negative, infinite, unsafe integers, and unsafe addition
+    const fractionalCount = evalSan({
+      discarded_invalid_levels_count: 2,
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: true,
+      ask_overflow_detected: false,
+      bid_overflow_prices_count: 1.5,
+      ask_overflow_prices_count: 0,
+      overflow_prices_count: 1.5,
+    });
+    expect(fractionalCount.bid_overflow_prices_count).toBeNull();
+    expect(fractionalCount.overflow_prices_count).toBeNull();
+
+    const unsafeIntCount = evalSan({
+      discarded_invalid_levels_count: 2,
+      duplicate_overflow_detected: true,
+      bid_overflow_detected: true,
+      ask_overflow_detected: false,
+      bid_overflow_prices_count: Number.MAX_SAFE_INTEGER + 2,
+      ask_overflow_prices_count: 0,
+      overflow_prices_count: Number.MAX_SAFE_INTEGER + 2,
+    });
+    expect(unsafeIntCount.bid_overflow_prices_count).toBeNull();
+    expect(unsafeIntCount.overflow_prices_count).toBeNull();
+
+    const safeAddOverflow = evalSan(
+      {
+        discarded_invalid_levels_count: 2,
+        discarded_bid_levels_count: 2,
+        discarded_ask_levels_count: 0,
+        duplicate_overflow_detected: true,
+        bid_overflow_detected: true,
+        ask_overflow_detected: false,
+        bid_overflow_prices_count: Number.MAX_SAFE_INTEGER,
+        ask_overflow_prices_count: 0,
+        overflow_prices_count: Number.MAX_SAFE_INTEGER,
+      },
+      {
+        asks: [
+          [100.5, 1000],
+          [101.0, 1e308],
+          [101.0, 1e308],
+        ],
+      },
+    );
+    expect(safeAddOverflow.bid_overflow_prices_count).toBe(
+      Number.MAX_SAFE_INTEGER,
+    );
+    expect(safeAddOverflow.ask_overflow_prices_count).toBe(1);
+    expect(safeAddOverflow.overflow_prices_count).toBeNull();
+  });
+
+  it("migrates legacy main SQLite schema (top_3_share_pct NOT NULL) atomically while preserving records and indexes", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-sqlite-mig-"));
+    const dbPath = join(tmpDir, "legacy.sqlite");
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+    const historicalAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      cleanSnap,
+    );
+    const overflowAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      {
+        ...cleanSnap,
+        mark_price: 1,
+        best_bid: 1,
+        best_ask: 1.01,
+        bids: [
+          [1, 1e308],
+          [0.99, 1e308],
+        ],
+        asks: [[1.01, 1000]],
+        total_bid_depth_usd: null,
+      },
+    );
+    expect(overflowAssess.orderbook_concentration.top_3_levels_share_pct).toBeNull();
+
+    try {
+      // 1. Seed a legacy `main`-schema database (`user_version = 0`, `top_3_share_pct REAL NOT NULL`)
+      const legacyDb = new DatabaseSync(dbPath);
+      try {
+        legacyDb.exec(`
+          CREATE TABLE perps_assessments (
+            saved_id TEXT PRIMARY KEY,
+            saved_at_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            notional_usd REAL NOT NULL,
+            leverage REAL NOT NULL,
+            mark_price REAL NOT NULL,
+            orderbook_slot INTEGER NOT NULL,
+            freshness_status TEXT NOT NULL,
+            coverage_pct REAL NOT NULL,
+            total_friction_bps REAL,
+            total_friction_usd REAL,
+            spread_bps REAL,
+            top_3_share_pct REAL NOT NULL,
+            overall_verdict TEXT NOT NULL,
+            full_payload_json TEXT NOT NULL
+          );
+          CREATE INDEX idx_perps_assessments_saved_at ON perps_assessments (saved_at_utc DESC);
+          CREATE INDEX idx_perps_assessments_symbol ON perps_assessments (symbol, saved_at_utc DESC);
+        `);
+        legacyDb
+          .prepare(
+            `INSERT INTO perps_assessments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            "11111111-1111-4111-8111-111111111111",
+            "2026-12-01T00:00:00.000Z",
+            "SOL",
+            "long",
+            50_000,
+            5,
+            100,
+            478289900,
+            "live",
+            100,
+            53.5,
+            267.5,
+            100,
+            100,
+            "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+            JSON.stringify(historicalAssess),
+          );
+
+        // Prove old schema rejects NULL in top_3_share_pct
+        expect(() =>
+          legacyDb
+            .prepare(
+              `INSERT INTO perps_assessments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              "22222222-2222-4222-8222-222222222222",
+              "2026-12-02T00:00:00.000Z",
+              "SOL",
+              "long",
+              50_000,
+              5,
+              1,
+              478289901,
+              "live",
+              100,
+              null,
+              null,
+              null,
+              null,
+              "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+              JSON.stringify(overflowAssess),
+            ),
+        ).toThrow();
+      } finally {
+        legacyDb.close();
+      }
+
+      // 2. Initialize updated MvpAssessmentRepository -> runs versioned v2 migration
+      const repo1 = new MvpAssessmentRepository(dbPath);
+      let nullSavedId: string;
+      try {
+        expect(repo1.getSchemaVersion()).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
+
+        // Historical record preserved verbatim
+        const histRecord = repo1.getPerpsAssessmentById(
+          "11111111-1111-4111-8111-111111111111",
+        );
+        expect(histRecord).not.toBeNull();
+        expect(histRecord?.saved_at_utc).toBe("2026-12-01T00:00:00.000Z");
+
+        // Inserting NULL top_3_share_pct now succeeds and round-trips as null
+        const savedNull = repo1.savePerpsAssessment(overflowAssess);
+        nullSavedId = savedNull.saved_id;
+        expect(savedNull.top_3_share_pct).toBeNull();
+
+        const listed = repo1.listPerpsAssessments({ symbol: "SOL" });
+        expect(listed.length).toBe(2);
+        const histRow = listed.find(
+          (r) => r.saved_id === "11111111-1111-4111-8111-111111111111",
+        );
+        const nullRow = listed.find((r) => r.saved_id === nullSavedId);
+        expect(histRow?.top_3_share_pct).toBe(100);
+        expect(nullRow?.top_3_share_pct).toBeNull();
+      } finally {
+        repo1.close();
+      }
+
+      // 3. Re-opening repository is idempotent and indexes remain intact
+      const repo2 = new MvpAssessmentRepository(dbPath);
+      try {
+        expect(repo2.getSchemaVersion()).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
+        expect(repo2.listPerpsAssessments({ symbol: "SOL" }).length).toBe(2);
+      } finally {
+        repo2.close();
+      }
+
+      const verifyDb = new DatabaseSync(dbPath);
+      try {
+        const idxRows = verifyDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'perps_assessments'`,
+          )
+          .all() as Array<{ name: string }>;
+        const idxNames = idxRows.map((r) => r.name);
+        expect(idxNames).toContain("idx_perps_assessments_saved_at");
+        expect(idxNames).toContain("idx_perps_assessments_symbol");
+      } finally {
+        verifyDb.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Test 1 (M1A-1): rejects invalid direct walkOrderBookForClose targets (0, -1, NaN, Infinity, -Infinity) as unavailable while preserving genuine zero depth", () => {
+    const healthyBids: [number, number][] = [
+      [99.5, 1000],
+      [99.0, 2000],
+    ];
+    const invalidTargets = [
+      0,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ];
+
+    for (const badTarget of invalidTargets) {
+      const res = walkOrderBookForClose({
+        side: "long",
+        levels: healthyBids,
+        targetBaseSize: badTarget,
+        midPrice: 100,
+        markPrice: 100,
+        takerFeeRate: 0.00035,
+      });
+
+      expect(res.coverage_pct).toBeNull();
+      expect(res.unfilled_share_pct).toBeNull();
+      expect(res.target_base_size).toBeNull();
+      expect(res.filled_base_size).toBeNull();
+      expect(res.unfilled_base_size).toBeNull();
+      expect(res.coverage_status).toBe("UNAVAILABLE_INVALID_TARGET");
+      expect(res.coverage_trust_status).toBe("UNAVAILABLE");
+      expect(res.measurement_reason).toBe("INVALID_TARGET_SIZE");
+      expect(res.cost_basis_scope).toBe("UNAVAILABLE");
+      expect(res.sufficient_visible_depth).toBe(false);
+      expect(res.is_partial_fill).toBe(false);
+      expect(res.vwap_close_price).toBeNull();
+      expect(res.estimated_close_notional_usd).toBeNull();
+      // Independent unaffected metrics remain preserved
+      expect(res.best_level_price).toBe(99.5);
+      expect(res.book_integrity_status).toBe("NORMAL");
+      expect(res.estimated_taker_fee_bps).toBe(3.5);
+    }
+
+    // Valid positive target against a genuinely empty book still reports measured zero depth
+    const emptyBookRes = walkOrderBookForClose({
+      side: "long",
+      levels: [],
+      targetBaseSize: 100,
+      midPrice: null,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(emptyBookRes.coverage_pct).toBe(0);
+    expect(emptyBookRes.unfilled_share_pct).toBe(100);
+    expect(emptyBookRes.coverage_status).toBe("ZERO_DEPTH");
+    expect(emptyBookRes.coverage_trust_status).toBe(
+      "AUTHORITATIVE_VISIBLE_BOOK",
+    );
+    expect(emptyBookRes.measurement_reason).toBe("OK");
+    expect(emptyBookRes.cost_basis_scope).toBe("NO_FILL");
+    expect(emptyBookRes.sufficient_visible_depth).toBe(false);
+  });
+
+  it("Test 2 (M1A-1): handles notional_usd / markPrice overflow to Infinity, underflow to zero, and non-finite mark_price (NaN, Infinity, -Infinity) without emitting non-finite outputs or fabricating ZERO_DEPTH / THIN_BOOK", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [
+        [99.5, 1000],
+        [99.0, 1000],
+        [98.5, 1000],
+        [98.0, 1000],
+        [97.5, 1000],
+        [97.0, 1000],
+        [96.5, 1000],
+        [96.0, 1000],
+      ],
+      [[100.5, 1000]],
+      100,
+    );
+
+    // Case A: Finite positive mark_price where notional_usd / markPrice overflows to Infinity
+    const overflowTargetRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 500_000_000, leverage: 5 },
+      { ...cleanSnap, mark_price: 1e-305 },
+    );
+    expect(overflowTargetRes.schema_version).toBe(
+      PERPS_ASSESSMENT_SCHEMA_VERSION,
+    );
+    expect(overflowTargetRes.market_context.mark_price).toBe(1e-305);
+    expect(overflowTargetRes.market_context.mark_price_reason).toBe("OK");
+    expect(overflowTargetRes.position.base_size).toBeNull();
+    expect(overflowTargetRes.position.base_size_reason).toBe(
+      "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW",
+    );
+    expect(overflowTargetRes.exit_execution_estimate.coverage_pct).toBeNull();
+    expect(
+      overflowTargetRes.exit_execution_estimate.unfilled_share_pct,
+    ).toBeNull();
+    expect(overflowTargetRes.exit_execution_estimate.coverage_status).toBe(
+      "UNAVAILABLE_INVALID_TARGET",
+    );
+    expect(
+      overflowTargetRes.exit_execution_estimate.coverage_trust_status,
+    ).toBe("UNAVAILABLE");
+    expect(overflowTargetRes.exit_execution_estimate.measurement_reason).toBe(
+      "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW",
+    );
+    expect(overflowTargetRes.exit_execution_estimate.cost_basis_scope).toBe(
+      "UNAVAILABLE",
+    );
+    expect(overflowTargetRes.exit_execution_estimate.is_partial_fill).toBe(
+      false,
+    );
+    expect(
+      overflowTargetRes.exit_execution_estimate.sufficient_visible_depth,
+    ).toBe(false);
+    expect(
+      overflowTargetRes.resilience_assessment.overall_liquidity_verdict,
+    ).toBe("UNAVAILABLE_MEASUREMENT");
+    expect(overflowTargetRes.orderbook_concentration.classification).toBe(
+      "DISPERSED_BOOK",
+    );
+    expect(
+      overflowTargetRes.orderbook_concentration
+        .position_share_of_visible_book_pct,
+    ).toBeNull();
+    expect(
+      overflowTargetRes.depth_ladder.every(
+        (b) => b.covers_position_pct === null,
+      ),
+    ).toBe(true);
+    expect(
+      overflowTargetRes.depth_ladder[overflowTargetRes.depth_ladder.length - 1]!
+        .base_size,
+    ).toBe(8000);
+    expect(
+      overflowTargetRes.size_sensitivity_curve.every(
+        (p) =>
+          p.coverage_pct === null &&
+          p.coverage_status === "UNAVAILABLE_INVALID_TARGET" &&
+          p.is_book_exhausted === false,
+      ),
+    ).toBe(true);
+    expect(
+      overflowTargetRes.stress_scenarios.every(
+        (s) =>
+          s.stressed_coverage_pct === null &&
+          s.stressed_coverage_status === "UNAVAILABLE_INVALID_TARGET" &&
+          s.stressed_coverage_trust_status === "UNAVAILABLE" &&
+          s.stressed_measurement_reason ===
+            "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW",
+      ),
+    ).toBe(true);
+    expect(overflowTargetRes.market_context.spread_bps).toBe(100);
+    expect(overflowTargetRes.market_context.mid_price).toBe(100);
+    expect(JSON.stringify(overflowTargetRes)).not.toContain("Infinity");
+    expect(JSON.stringify(overflowTargetRes)).not.toContain("NaN");
+
+    // Case B (Gap 1): Direct evaluator calls with non-finite mark_price (NaN, Infinity, -Infinity)
+    // and non-positive mark_price (0, -50) must never emit non-finite mark_price or entry_price.
+    const invalidMarkPrices = [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      0,
+      -50,
+    ];
+    for (const badMark of invalidMarkPrices) {
+      const res = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 10, leverage: 5 },
+        { ...cleanSnap, mark_price: badMark },
+      );
+
+      expect(res.schema_version).toBe(PERPS_ASSESSMENT_SCHEMA_VERSION);
+      expect(res.market_context.mark_price).toBeNull();
+      expect(res.market_context.mark_price_reason).toBe("INVALID_MARK_PRICE");
+      expect(res.position.entry_price).toBeNull();
+      expect(res.position.base_size).toBeNull();
+      expect(res.position.base_size_reason).toBe("INVALID_MARK_PRICE");
+      expect(res.exit_execution_estimate.coverage_pct).toBeNull();
+      expect(res.exit_execution_estimate.unfilled_share_pct).toBeNull();
+      expect(res.exit_execution_estimate.coverage_status).toBe(
+        "UNAVAILABLE_INVALID_TARGET",
+      );
+      expect(res.exit_execution_estimate.coverage_trust_status).toBe(
+        "UNAVAILABLE",
+      );
+      expect(res.exit_execution_estimate.measurement_reason).toBe(
+        "INVALID_MARK_PRICE",
+      );
+      expect(res.exit_execution_estimate.cost_basis_scope).toBe("UNAVAILABLE");
+      expect(res.exit_execution_estimate.is_partial_fill).toBe(false);
+      expect(res.exit_execution_estimate.sufficient_visible_depth).toBe(false);
+      expect(res.resilience_assessment.overall_liquidity_verdict).toBe(
+        "UNAVAILABLE_MEASUREMENT",
+      );
+      expect(res.orderbook_concentration.classification).toBe("DISPERSED_BOOK");
+      expect(res.orderbook_concentration.classification).not.toBe("THIN_BOOK");
+      expect(
+        res.depth_ladder.every((b) => b.covers_position_pct === null),
+      ).toBe(true);
+      expect(
+        res.size_sensitivity_curve.every(
+          (p) =>
+            p.coverage_pct === null &&
+            p.coverage_status === "UNAVAILABLE_INVALID_TARGET" &&
+            p.measurement_reason === "INVALID_MARK_PRICE" &&
+            p.is_book_exhausted === false,
+        ),
+      ).toBe(true);
+      expect(
+        res.stress_scenarios.every(
+          (s) =>
+            s.stressed_coverage_pct === null &&
+            s.stressed_coverage_status === "UNAVAILABLE_INVALID_TARGET" &&
+            s.stressed_coverage_trust_status === "UNAVAILABLE" &&
+            s.stressed_measurement_reason === "INVALID_MARK_PRICE" &&
+            s.stressed_mark_price === null,
+        ),
+      ).toBe(true);
+      // Independent valid top-of-book metrics remain preserved
+      expect(res.market_context.spread_bps).toBe(100);
+      expect(res.market_context.mid_price).toBe(100);
+      // Strictly finite JS object & JSON serialization
+      const rawJson = JSON.stringify(res);
+      expect(rawJson).not.toContain("Infinity");
+      expect(rawJson).not.toContain("NaN");
+
+      // Explicit valid user entry_price is preserved even when snapshot mark_price is invalid
+      const withExplicitEntry = evaluatePerpsExitResilience(
+        {
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100,
+          entry_price: 95,
+          leverage: 5,
+        },
+        { ...cleanSnap, mark_price: badMark },
+      );
+      expect(withExplicitEntry.market_context.mark_price).toBeNull();
+      expect(withExplicitEntry.position.entry_price).toBe(95);
+      expect(withExplicitEntry.position.entry_price_assumed_mark).toBe(false);
+    }
+
+    // Direct target underflow to zero (1e-300 / 1e30 === 0) on a healthy book
+    const underflowDirect = walkOrderBookForClose({
+      side: "long",
+      levels: cleanSnap.bids,
+      targetBaseSize: 1e-300 / 1e30,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(underflowDirect.coverage_pct).toBeNull();
+    expect(underflowDirect.coverage_status).toBe("UNAVAILABLE_INVALID_TARGET");
+    expect(underflowDirect.measurement_reason).toBe("INVALID_TARGET_SIZE");
+  });
+
+  it("Test 3 (M1A-4): reports implied_leverage as null with IMPLIED_LEVERAGE_OVERFLOW when notional_usd / collateral_usd overflows to Infinity, and guards fee/margin overflows", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 10_000_000]],
+      [[100.5, 10_000_000]],
+      100,
+    );
+
+    const res = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 500_000_000,
+        collateral_usd: 1e-305,
+      },
+      cleanSnap,
+    );
+
+    expect(res.position.implied_leverage).toBeNull();
+    expect(res.position.implied_leverage_reason).toBe(
+      "IMPLIED_LEVERAGE_OVERFLOW",
+    );
+    expect(res.position.collateral_assumption_note).toContain(
+      "implied leverage unavailable due to arithmetic overflow",
+    );
+    expect(
+      res.resilience_assessment.main_risks.some((r) =>
+        r.includes("IMPLIED_LEVERAGE_OVERFLOW"),
+      ),
+    ).toBe(true);
+
+    // JSON serialization must be strictly finite (no NaN/Infinity strings or tokens)
+    const serialized = JSON.stringify(res);
+    expect(serialized).not.toContain("Infinity");
+    expect(serialized).not.toContain("NaN");
+
+    // Verify Phoenix client never converts fee/margin overflow to 0 while preserving genuine 0 fee
+    const zeroFeeItem = mapPhoenixMarketToListItem({
+      ...MOCK_MARKETS_PAYLOAD[0]!,
+      takerFee: 0,
+      makerFee: 0,
+    });
+    expect(zeroFeeItem.taker_fee_bps).toBe(0);
+    expect(zeroFeeItem.maker_fee_bps).toBe(0);
+
+    const overflowFeeItem = mapPhoenixMarketToListItem({
+      ...MOCK_MARKETS_PAYLOAD[0]!,
+      takerFee: 1e305,
+      makerFee: -1e305,
+    });
+    expect(overflowFeeItem.taker_fee_bps).toBeNull();
+    expect(overflowFeeItem.maker_fee_bps).toBeNull();
+
+    const overflowMarketClient = new PhoenixPerpsClient({
+      transport: async (url) => {
+        if (url.pathname === "/v1/view/exchange/markets") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify([
+              {
+                ...MOCK_MARKETS_PAYLOAD[0]!,
+                takerFee: 1e305,
+                leverageTiers: [{ maxLeverage: 1e-308, maxSizeBaseLots: 100 }],
+              },
+            ]),
+          };
+        }
+        if (url.pathname === "/v1/view/orderbook/SOL") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289900,
+              symbol: "SOL",
+              bids: [[99.5, 1000]],
+              asks: [[100.5, 1000]],
+            }),
+          };
+        }
+        if (url.pathname === "/v1/market/SOL/mark-price") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289901,
+              symbol: "SOL",
+              markPrice: { price: 100, slot: 478289901 },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          bodyText: JSON.stringify({ symbol: "SOL", rates: [] }),
+        };
+      },
+    });
+    const overflowMarketSnap = await overflowMarketClient.getMarketSnapshot("SOL");
+    expect(overflowMarketSnap.market.taker_fee_bps).toBeNull();
+    expect(overflowMarketSnap.risk_parameters.initial_margin_rate_pct).toBeNull();
+    expect(
+      overflowMarketSnap.risk_parameters.implied_single_position_mmr_pct,
+    ).toBeNull();
+    expect(overflowMarketSnap.risk_parameters.risk_parameters_reason).toBe(
+      "FEE_OR_MARGIN_ARITHMETIC_OVERFLOW",
+    );
+    expect(overflowMarketSnap.data_freshness.upstream_warning).toContain(
+      "fee or margin-parameter conversion overflowed",
+    );
+  });
+
+  it("Test 4 (M1A-2): detects cumulative mid-walk execution USD overflow as UNAVAILABLE_ARITHMETIC_OVERFLOW rather than ordinary partial fill", async () => {
+    // Finite per-level prices and sizes whose individual products are finite
+    // (1e200 * 1e108 = 1e308; 9e199 * 1e108 = 9e307), but cumulative sum overflows Infinity.
+    const overflowBids: [number, number][] = [
+      [1e200, 1e108],
+      [9e199, 1e108],
+    ];
+
+    const directWalk = walkOrderBookForClose({
+      side: "long",
+      levels: overflowBids,
+      targetBaseSize: 2e108,
+      midPrice: 1.005e200,
+      markPrice: 1.005e200,
+      takerFeeRate: 0.00035,
+    });
+
+    expect(directWalk.coverage_pct).toBeNull();
+    expect(directWalk.unfilled_share_pct).toBeNull();
+    expect(directWalk.filled_base_size).toBeNull();
+    expect(directWalk.unfilled_base_size).toBeNull();
+    expect(directWalk.coverage_status).toBe("UNAVAILABLE_ARITHMETIC_OVERFLOW");
+    expect(directWalk.coverage_trust_status).toBe("UNAVAILABLE");
+    expect(directWalk.measurement_reason).toBe("WALK_ARITHMETIC_OVERFLOW");
+    expect(directWalk.cost_basis_scope).toBe("UNAVAILABLE");
+    expect(directWalk.is_partial_fill).toBe(false);
+    expect(directWalk.sufficient_visible_depth).toBe(false);
+    expect(directWalk.vwap_close_price).toBeNull();
+    expect(directWalk.estimated_close_notional_usd).toBeNull();
+    // Independent metrics remain available
+    expect(directWalk.best_level_price).toBe(1e200);
+    expect(directWalk.book_integrity_status).toBe("NORMAL");
+    expect(directWalk.estimated_taker_fee_bps).toBe(3.5);
+
+    // Full evaluator path: cumulative USD overflows on level 2 while spread stays valid
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+    // Use notional_usd = 500_000_000, mark_price = 500_000_000 / 2e108 (2.5e-100)
+    // so targetBaseSize = 2e108 consumes level 1 (1e308) and overflows on level 2 (1e308 + 9e307 = Infinity)
+    const fullOverflowRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 500_000_000, leverage: 5 },
+      {
+        ...cleanSnap,
+        mark_price: 500_000_000 / 2e108,
+        bids: overflowBids,
+        asks: [[1.01e200, 100]],
+        best_bid: 1e200,
+        best_ask: 1.01e200,
+        mid_price: 1.005e200,
+        spread_bps: 99.5,
+      },
+    );
+    expect(fullOverflowRes.exit_execution_estimate.coverage_pct).toBeNull();
+    expect(fullOverflowRes.exit_execution_estimate.coverage_status).toBe(
+      "UNAVAILABLE_ARITHMETIC_OVERFLOW",
+    );
+    expect(fullOverflowRes.exit_execution_estimate.measurement_reason).toBe(
+      "WALK_ARITHMETIC_OVERFLOW",
+    );
+    expect(fullOverflowRes.exit_execution_estimate.is_partial_fill).toBe(false);
+    expect(fullOverflowRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNAVAILABLE_MEASUREMENT",
+    );
+    // Independent valid top-of-book spread remains preserved
+    expect(fullOverflowRes.market_context.spread_bps).toBe(99.5);
+    expect(fullOverflowRes.market_context.best_bid).toBe(1e200);
+    expect(fullOverflowRes.market_context.best_ask).toBe(1.01e200);
+    expect(JSON.stringify(fullOverflowRes)).not.toContain("Infinity");
+    expect(JSON.stringify(fullOverflowRes)).not.toContain("NaN");
+  });
+
+  it("Test 5 (M1A-3): preserves legacy aggregate-only discarded_invalid_levels_count without fabricating zero bid/ask counts", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+
+    const legacyAggregateSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      orderbook_sanitization: {
+        discarded_invalid_levels_count: 4,
+      } as unknown as NonNullable<PerpsMarketSnapshot["orderbook_sanitization"]>,
+    };
+
+    const res = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      legacyAggregateSnap,
+    );
+
+    const san = res.market_context.orderbook_sanitization;
+    expect(san.discarded_invalid_levels_count).toBe(4);
+    expect(san.discarded_bid_levels_count).toBeNull();
+    expect(san.discarded_ask_levels_count).toBeNull();
+    expect(san.discarded_levels_detected).toBe(true);
+    expect(san.discarded_count_status).toBe("AGGREGATE_ONLY_UNKNOWN_SIDES");
+    expect(res.market_context.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(res.market_context.closing_side_depth_integrity).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+    expect(res.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+    expect(res.exit_execution_estimate.coverage_trust_status).toBe(
+      "UNVERIFIED_SANITIZED_SUBSET",
+    );
+    expect(res.exit_execution_estimate.sufficient_visible_depth).toBe(false);
+    expect(res.exit_execution_estimate.discarded_invalid_levels_count).toBeNull();
+    expect(res.exit_execution_estimate.discarded_levels_detected).toBe(true);
+    expect(res.resilience_assessment.plain_language_summary).toContain(
+      "per-side bid/ask attribution unavailable",
+    );
+    expect(res.resilience_assessment.plain_language_summary).not.toContain(
+      "0 bid, 0 ask",
+    );
+  });
+
+  it("Test 6 (M1A-3): handles safe-integer overflow (Number.MAX_SAFE_INTEGER + 1) in discarded-level aggregation conservatively without dropping prior counts", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+
+    const overflowDiscardSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      bids: [
+        [99.5, 1000],
+        [99.0, -5],
+      ],
+      asks: [[100.5, 1000]],
+      orderbook_sanitization: {
+        discarded_invalid_levels_count: Number.MAX_SAFE_INTEGER,
+        discarded_bid_levels_count: Number.MAX_SAFE_INTEGER,
+        discarded_ask_levels_count: 0,
+        duplicate_overflow_detected: false,
+        bid_overflow_detected: false,
+        ask_overflow_detected: false,
+        overflow_prices_count: 0,
+        bid_overflow_prices_count: 0,
+        ask_overflow_prices_count: 0,
+      },
+    };
+
+    const res = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      overflowDiscardSnap,
+    );
+
+    const san = res.market_context.orderbook_sanitization;
+    expect(san.discarded_bid_levels_count).toBeNull();
+    expect(san.discarded_invalid_levels_count).toBeNull();
+    expect(san.discarded_ask_levels_count).toBe(0);
+    expect(san.discarded_levels_detected).toBe(true);
+    expect(san.discarded_count_status).toBe("OVERFLOW_OR_INVALID");
+    expect(res.market_context.book_integrity_status).toBe("DEGRADED_SANITIZED");
+    expect(res.resilience_assessment.overall_liquidity_verdict).toBe(
+      "UNVERIFIED_DEGRADED_BOOK",
+    );
+    expect(res.exit_execution_estimate.sufficient_visible_depth).toBe(false);
+    expect(res.exit_execution_estimate.discarded_invalid_levels_count).toBeNull();
+    expect(res.exit_execution_estimate.discarded_levels_detected).toBe(true);
+
+    // Direct helper unit tests for resolveOrderbookDiscardedLevels
+    const directOverflow = resolveOrderbookDiscardedLevels(
+      {
+        discarded_invalid_levels_count: Number.MAX_SAFE_INTEGER,
+        discarded_bid_levels_count: Number.MAX_SAFE_INTEGER,
+        discarded_ask_levels_count: 0,
+      },
+      1,
+      0,
+    );
+    expect(directOverflow.discarded_bid_levels_count).toBeNull();
+    expect(directOverflow.discarded_invalid_levels_count).toBeNull();
+    expect(directOverflow.discarded_levels_detected).toBe(true);
+    expect(directOverflow.bid_discards_detected).toBe(true);
+    expect(directOverflow.discarded_count_status).toBe("OVERFLOW_OR_INVALID");
+
+    // Reject negative, fractional, NaN, Infinity, and unsafe prior counts
+    for (const invalidCount of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 2,
+    ]) {
+      const r = resolveOrderbookDiscardedLevels(
+        { discarded_invalid_levels_count: invalidCount },
+        0,
+        0,
+      );
+      expect(r.discarded_invalid_levels_count).toBeNull();
+      expect(r.discarded_levels_detected).toBe(true);
+      expect(r.discarded_count_status).toBe("OVERFLOW_OR_INVALID");
+    }
+
+    // Reject contradictory prior aggregate vs per-side sum
+    const contradicted = resolveOrderbookDiscardedLevels(
+      {
+        discarded_invalid_levels_count: 10,
+        discarded_bid_levels_count: 2,
+        discarded_ask_levels_count: 1,
+      },
+      0,
+      0,
+    );
+    expect(contradicted.discarded_invalid_levels_count).toBeNull();
+    expect(contradicted.discarded_levels_detected).toBe(true);
+    expect(contradicted.discarded_count_status).toBe("OVERFLOW_OR_INVALID");
+
+    // Exact valid aggregation without double-counting
+    const exact = resolveOrderbookDiscardedLevels(
+      {
+        discarded_invalid_levels_count: 3,
+        discarded_bid_levels_count: 2,
+        discarded_ask_levels_count: 1,
+      },
+      1,
+      2,
+    );
+    expect(exact).toEqual({
+      discarded_invalid_levels_count: 6,
+      discarded_bid_levels_count: 3,
+      discarded_ask_levels_count: 3,
+      discarded_levels_detected: true,
+      bid_discards_detected: true,
+      ask_discards_detected: true,
+      discarded_count_status: "EXACT",
+    });
+  });
+
+  it("Test 7 (M1A-5): marks stress scenarios UNAVAILABLE_ARITHMETIC_OVERFLOW with STRESS_SCALING_OVERFLOW when Short price shock overflows near 1e308 while preserving valid baseline", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+
+    // Valid finite baseline book near 1.6e308:
+    // - Baseline Short walk into asks [1.61e308, 1] is finite and FULL_DEPTH (100%).
+    // - Mild Short stress (+5% -> 1.6905e308) remains finite and valid.
+    // - Sharp (+12% -> 1.8032e308 > MAX_VALUE) & Severe (+20% -> 1.932e308 > MAX_VALUE) overflow.
+    const highPriceSnap: PerpsMarketSnapshot = {
+      ...cleanSnap,
+      mark_price: 1.6e308,
+      best_bid: 1.59e308,
+      best_ask: 1.61e308,
+      mid_price: 1.6e308,
+      spread_bps: 125,
+      bids: [[1.59e308, 1]],
+      asks: [[1.61e308, 1]],
+    };
+
+    const res = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 50_000, leverage: 5 },
+      highPriceSnap,
+    );
+
+    // Baseline measurement remains completely valid and authoritative
+    expect(res.exit_execution_estimate.coverage_pct).toBe(100);
+    expect(res.exit_execution_estimate.coverage_status).toBe("FULL_DEPTH");
+    expect(res.exit_execution_estimate.coverage_trust_status).toBe(
+      "AUTHORITATIVE_VISIBLE_BOOK",
+    );
+    expect(res.exit_execution_estimate.sufficient_visible_depth).toBe(true);
+    expect(res.resilience_assessment.overall_liquidity_verdict).toBe(
+      "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+    );
+
+    // Mild (+5%) stays finite and valid
+    const mild = res.stress_scenarios.find(
+      (s) => s.scenario_id === "mild_adverse",
+    )!;
+    expect(mild.stressed_coverage_pct).toBe(100);
+    expect(mild.stressed_coverage_status).toBe("FULL_DEPTH");
+    expect(mild.stressed_measurement_reason).toBe("OK");
+
+    // Sharp (+12%) and Severe (+20%) overflow -> unavailable, NEVER ZERO_DEPTH or 0%
+    for (const id of ["sharp_volatility", "severe_liquidity_crunch"]) {
+      const sc = res.stress_scenarios.find((s) => s.scenario_id === id)!;
+      expect(sc.stressed_coverage_pct).toBeNull();
+      expect(sc.stressed_coverage_status).toBe(
+        "UNAVAILABLE_ARITHMETIC_OVERFLOW",
+      );
+      expect(sc.stressed_coverage_trust_status).toBe("UNAVAILABLE");
+      expect(sc.stressed_measurement_reason).toBe("STRESS_SCALING_OVERFLOW");
+      expect(sc.stressed_sufficient_visible_depth).toBe(false);
+      expect(sc.stressed_vwap_close_price).toBeNull();
+      expect(sc.stressed_close_cost_vs_mid_bps).toBeNull();
+      expect(sc.stressed_total_exit_friction_usd).toBeNull();
+    }
+
+    expect(
+      res.resilience_assessment.main_risks.some((r) =>
+        r.includes("Stress arithmetic overflow"),
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(res)).not.toContain("Infinity");
+    expect(JSON.stringify(res)).not.toContain("NaN");
+  });
+
+  it("SQLite v3 migration: preserves historical data and indexes across fresh, v1, v2, and already-migrated v3 databases while persisting null coverage_pct and null leverage", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-sqlite-v3-mig-"));
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 10_000_000]],
+      [[100.5, 10_000_000]],
+      100,
+    );
+    const validAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      cleanSnap,
+    );
+    const nullCovAndLevAssess = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 500_000_000,
+        collateral_usd: 1e-305,
+      },
+      { ...cleanSnap, mark_price: 1e-305 },
+    );
+    expect(nullCovAndLevAssess.exit_execution_estimate.coverage_pct).toBeNull();
+    expect(nullCovAndLevAssess.position.implied_leverage).toBeNull();
+
+    try {
+      // 1. Fresh DB initializes directly at v3 and accepts null coverage_pct & null leverage
+      const freshPath = join(tmpDir, "fresh.sqlite");
+      const freshRepo = new MvpAssessmentRepository(freshPath);
+      try {
+        expect(freshRepo.getSchemaVersion()).toBe(3);
+        expect(CURRENT_SQLITE_SCHEMA_VERSION).toBe(3);
+        const savedNull = freshRepo.savePerpsAssessment(nullCovAndLevAssess);
+        expect(savedNull.coverage_pct).toBeNull();
+        expect(savedNull.leverage).toBeNull();
+        const listed = freshRepo.listPerpsAssessments({ symbol: "SOL" });
+        expect(listed[0]?.coverage_pct).toBeNull();
+        expect(listed[0]?.leverage).toBeNull();
+      } finally {
+        freshRepo.close();
+      }
+
+      // 2. Existing v2 DB (`user_version = 2`, `top_3_share_pct` nullable, `coverage_pct NOT NULL`, `leverage NOT NULL`)
+      const v2Path = join(tmpDir, "v2.sqlite");
+      const seedV2 = new DatabaseSync(v2Path);
+      try {
+        seedV2.exec(`
+          CREATE TABLE assessments (
+            assessment_id TEXT PRIMARY KEY,
+            created_at_utc TEXT NOT NULL,
+            data_source_mode TEXT NOT NULL,
+            is_simulated INTEGER NOT NULL DEFAULT 1,
+            pair_id TEXT NOT NULL,
+            input_symbol TEXT NOT NULL,
+            output_symbol TEXT NOT NULL,
+            target_size_human TEXT NOT NULL,
+            target_size_base_units TEXT NOT NULL,
+            approx_target_notional_usdc TEXT NOT NULL,
+            scenario_profile TEXT NOT NULL,
+            evidence_level TEXT NOT NULL,
+            primary_display_stratum TEXT NOT NULL,
+            primary_display_median_bps TEXT,
+            target_brackets_strict_valid INTEGER NOT NULL,
+            target_brackets_diagnostic_switched INTEGER NOT NULL,
+            target_brackets_excluded_or_quarantined INTEGER NOT NULL,
+            full_payload_json TEXT NOT NULL
+          );
+          CREATE TABLE perps_assessments (
+            saved_id TEXT PRIMARY KEY,
+            saved_at_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            notional_usd REAL NOT NULL,
+            leverage REAL NOT NULL,
+            mark_price REAL NOT NULL,
+            orderbook_slot INTEGER NOT NULL,
+            freshness_status TEXT NOT NULL,
+            coverage_pct REAL NOT NULL,
+            total_friction_bps REAL,
+            total_friction_usd REAL,
+            spread_bps REAL,
+            top_3_share_pct REAL,
+            overall_verdict TEXT NOT NULL,
+            full_payload_json TEXT NOT NULL
+          );
+          CREATE INDEX idx_perps_assessments_saved_at ON perps_assessments (saved_at_utc DESC);
+          CREATE INDEX idx_perps_assessments_symbol ON perps_assessments (symbol, saved_at_utc DESC);
+          PRAGMA user_version = 2;
+        `);
+        seedV2
+          .prepare(
+            `INSERT INTO perps_assessments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "2026-12-05T00:00:00.000Z",
+            "SOL",
+            "long",
+            50_000,
+            5,
+            100,
+            478289900,
+            "live",
+            100,
+            53.5,
+            267.5,
+            100,
+            null,
+            "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+            JSON.stringify(validAssess),
+          );
+        // Prove v2 rejects NULL coverage_pct before migration
+        expect(() =>
+          seedV2
+            .prepare(
+              `INSERT INTO perps_assessments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+              "2026-12-06T00:00:00.000Z",
+              "SOL",
+              "long",
+              500_000_000,
+              null,
+              1e-305,
+              478289901,
+              "live",
+              null,
+              null,
+              null,
+              100,
+              100,
+              "UNAVAILABLE_MEASUREMENT",
+              JSON.stringify(nullCovAndLevAssess),
+            ),
+        ).toThrow();
+      } finally {
+        seedV2.close();
+      }
+
+      // Open with updated repository -> runs atomic v2 -> v3 migration
+      const migratedRepo = new MvpAssessmentRepository(v2Path);
+      let newNullId: string;
+      try {
+        expect(migratedRepo.getSchemaVersion()).toBe(3);
+        const saved = migratedRepo.savePerpsAssessment(nullCovAndLevAssess);
+        newNullId = saved.saved_id;
+        expect(saved.coverage_pct).toBeNull();
+        expect(saved.leverage).toBeNull();
+
+        const rows = migratedRepo.listPerpsAssessments({ symbol: "SOL" });
+        expect(rows.length).toBe(2);
+        const hist = rows.find(
+          (r) => r.saved_id === "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        );
+        const newlyNull = rows.find((r) => r.saved_id === newNullId);
+        expect(hist?.coverage_pct).toBe(100);
+        expect(hist?.leverage).toBe(5);
+        expect(hist?.top_3_share_pct).toBeNull();
+        expect(hist?.saved_at_utc).toBe("2026-12-05T00:00:00.000Z");
+        expect(newlyNull?.coverage_pct).toBeNull();
+        expect(newlyNull?.leverage).toBeNull();
+        expect(newlyNull?.overall_verdict).toBe("UNAVAILABLE_MEASUREMENT");
+      } finally {
+        migratedRepo.close();
+      }
+
+      // 3. Re-opening already-migrated v3 DB is idempotent and preserves indexes
+      const reopenedRepo = new MvpAssessmentRepository(v2Path);
+      try {
+        expect(reopenedRepo.getSchemaVersion()).toBe(3);
+        expect(reopenedRepo.listPerpsAssessments({ symbol: "SOL" }).length).toBe(
+          2,
+        );
+      } finally {
+        reopenedRepo.close();
+      }
+
+      const checkDb = new DatabaseSync(v2Path);
+      try {
+        const idxRows = checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'perps_assessments'`,
+          )
+          .all() as Array<{ name: string }>;
+        const idxNames = idxRows.map((r) => r.name);
+        expect(idxNames).toContain("idx_perps_assessments_saved_at");
+        expect(idxNames).toContain("idx_perps_assessments_symbol");
+      } finally {
+        checkDb.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Gap 2 (M1A-3): prevents DEGRADED_SANITIZED vs AUTHORITATIVE_VISIBLE_BOOK contradiction when aggregate discard count is explicitly null or OVERFLOW_OR_INVALID with 0/0 side counts", async () => {
+    const cleanSnap = await makeSolSnapshot(
+      [[99.5, 1000]],
+      [[100.5, 1000]],
+      100,
+    );
+
+    // 1. Aggregate explicitly null with 0/0 side counts
+    const nullAggResolver = resolveOrderbookDiscardedLevels(
+      {
+        discarded_invalid_levels_count: null,
+        discarded_bid_levels_count: 0,
+        discarded_ask_levels_count: 0,
+      },
+      0,
+      0,
+    );
+    expect(nullAggResolver).toEqual({
+      discarded_invalid_levels_count: null,
+      discarded_bid_levels_count: null,
+      discarded_ask_levels_count: null,
+      discarded_levels_detected: true,
+      bid_discards_detected: true,
+      ask_discards_detected: true,
+      discarded_count_status: "OVERFLOW_OR_INVALID",
+    });
+
+    // 2. Prior OVERFLOW_OR_INVALID status with 0/0 side counts
+    const overflowStatusResolver = resolveOrderbookDiscardedLevels(
+      {
+        discarded_invalid_levels_count: 0,
+        discarded_bid_levels_count: 0,
+        discarded_ask_levels_count: 0,
+        discarded_count_status: "OVERFLOW_OR_INVALID",
+      },
+      0,
+      0,
+    );
+    expect(overflowStatusResolver).toEqual({
+      discarded_invalid_levels_count: null,
+      discarded_bid_levels_count: null,
+      discarded_ask_levels_count: null,
+      discarded_levels_detected: true,
+      bid_discards_detected: true,
+      ask_discards_detected: true,
+      discarded_count_status: "OVERFLOW_OR_INVALID",
+    });
+
+    // Downstream evaluator checks for both contradictory priors:
+    // MUST NEVER simultaneously claim DEGRADED_SANITIZED and AUTHORITATIVE_VISIBLE_BOOK
+    for (const prior of [
+      {
+        discarded_invalid_levels_count: null,
+        discarded_bid_levels_count: 0,
+        discarded_ask_levels_count: 0,
+      },
+      {
+        discarded_invalid_levels_count: 0,
+        discarded_bid_levels_count: 0,
+        discarded_ask_levels_count: 0,
+        discarded_count_status: "OVERFLOW_OR_INVALID" as const,
+      },
+    ]) {
+      const res = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+        {
+          ...cleanSnap,
+          orderbook_sanitization: {
+            ...cleanSnap.orderbook_sanitization!,
+            ...prior,
+          },
+        },
+      );
+      expect(res.market_context.book_integrity_status).toBe(
+        "DEGRADED_SANITIZED",
+      );
+      expect(res.market_context.closing_side_depth_integrity).toBe(
+        "UNVERIFIED_SANITIZED_SUBSET",
+      );
+      expect(res.resilience_assessment.overall_liquidity_verdict).toBe(
+        "UNVERIFIED_DEGRADED_BOOK",
+      );
+      expect(res.exit_execution_estimate.coverage_trust_status).toBe(
+        "UNVERIFIED_SANITIZED_SUBSET",
+      );
+      expect(res.exit_execution_estimate.sufficient_visible_depth).toBe(false);
+      expect(
+        res.market_context.orderbook_sanitization.discarded_bid_levels_count,
+      ).toBeNull();
+      expect(
+        res.market_context.orderbook_sanitization.discarded_ask_levels_count,
+      ).toBeNull();
+      expect(
+        res.market_context.orderbook_sanitization.discarded_count_status,
+      ).toBe("OVERFLOW_OR_INVALID");
+    }
+
+    // 3. Exact 0/0/0 with EXACT status must remain genuinely clean
+    const exactCleanResolver = resolveOrderbookDiscardedLevels(
+      {
+        discarded_invalid_levels_count: 0,
+        discarded_bid_levels_count: 0,
+        discarded_ask_levels_count: 0,
+        discarded_count_status: "EXACT",
+      },
+      0,
+      0,
+    );
+    expect(exactCleanResolver).toEqual({
+      discarded_invalid_levels_count: 0,
+      discarded_bid_levels_count: 0,
+      discarded_ask_levels_count: 0,
+      discarded_levels_detected: false,
+      bid_discards_detected: false,
+      ask_discards_detected: false,
+      discarded_count_status: "EXACT",
+    });
+
+    const exactCleanRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      cleanSnap,
+    );
+    expect(exactCleanRes.market_context.book_integrity_status).toBe("NORMAL");
+    expect(exactCleanRes.exit_execution_estimate.coverage_trust_status).toBe(
+      "AUTHORITATIVE_VISIBLE_BOOK",
+    );
+    expect(exactCleanRes.exit_execution_estimate.sufficient_visible_depth).toBe(
+      true,
+    );
+    expect(exactCleanRes.resilience_assessment.overall_liquidity_verdict).toBe(
+      "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+    );
+
+    // 4. Existing aggregate-only and safe-integer overflow behavior remains intact
+    const aggOnly = resolveOrderbookDiscardedLevels(
+      { discarded_invalid_levels_count: 4 },
+      0,
+      0,
+    );
+    expect(aggOnly.discarded_invalid_levels_count).toBe(4);
+    expect(aggOnly.discarded_bid_levels_count).toBeNull();
+    expect(aggOnly.discarded_ask_levels_count).toBeNull();
+    expect(aggOnly.discarded_count_status).toBe("AGGREGATE_ONLY_UNKNOWN_SIDES");
+
+    const safeOverflow = resolveOrderbookDiscardedLevels(
+      {
+        discarded_invalid_levels_count: Number.MAX_SAFE_INTEGER,
+        discarded_bid_levels_count: Number.MAX_SAFE_INTEGER,
+        discarded_ask_levels_count: 0,
+      },
+      1,
+      0,
+    );
+    expect(safeOverflow.discarded_invalid_levels_count).toBeNull();
+    expect(safeOverflow.discarded_bid_levels_count).toBeNull();
+    expect(safeOverflow.discarded_ask_levels_count).toBe(0);
+    expect(safeOverflow.discarded_count_status).toBe("OVERFLOW_OR_INVALID");
+  });
+
+  it("Gap 3 (M1-A): advertises schema_version 1.1 consistently across all five Perps HTTP endpoints while preserving nullable coverage and leverage", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-schema-v11-"));
+    const dbPath = join(tmpDir, "schema-v11.sqlite");
+    const mockClient = new PhoenixPerpsClient({
+      transport: async (url) => {
+        if (url.pathname === "/v1/view/exchange/markets") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify(MOCK_MARKETS_PAYLOAD),
+          };
+        }
+        if (url.pathname === "/v1/view/orderbook/SOL") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289900,
+              symbol: "SOL",
+              bids: [[99.5, 10_000_000]],
+              asks: [[100.5, 10_000_000]],
+            }),
+          };
+        }
+        if (url.pathname === "/v1/market/SOL/mark-price") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289901,
+              symbol: "SOL",
+              markPrice: { price: 1e-305, slot: 478289901 },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          bodyText: JSON.stringify({ symbol: "SOL", rates: [] }),
+        };
+      },
+    });
+
+    const bundle = createMvpServer({ dbPath, phoenixClient: mockClient });
+    const statelessBundle = createMvpServer({
+      storageMode: "stateless",
+      phoenixClient: mockClient,
+    });
+
+    try {
+      await new Promise<void>((resolveListen) =>
+        bundle.server.listen(0, "127.0.0.1", resolveListen),
+      );
+      await new Promise<void>((resolveListen) =>
+        statelessBundle.server.listen(0, "127.0.0.1", resolveListen),
+      );
+      const port = (bundle.server.address() as AddressInfo).port;
+      const statelessPort = (statelessBundle.server.address() as AddressInfo)
+        .port;
+      const base = `http://127.0.0.1:${port}`;
+      const statelessBase = `http://127.0.0.1:${statelessPort}`;
+
+      // 1. GET /api/perps/markets
+      const marketsResp = await fetch(`${base}/api/perps/markets`);
+      expect(marketsResp.status).toBe(200);
+      const marketsJson = (await marketsResp.json()) as {
+        schema_version?: string;
+      };
+      expect(marketsJson.schema_version).toBe(PERPS_ASSESSMENT_SCHEMA_VERSION);
+
+      // 2. GET /api/perps/market/:symbol
+      const snapResp = await fetch(`${base}/api/perps/market/SOL`);
+      expect(snapResp.status).toBe(200);
+      const snapJson = (await snapResp.json()) as { schema_version?: string };
+      expect(snapJson.schema_version).toBe(PERPS_ASSESSMENT_SCHEMA_VERSION);
+
+      // 3. POST /api/perps/assessments?save=1 (produces null coverage_pct & null implied_leverage)
+      const createResp = await fetch(`${base}/api/perps/assessments?save=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 500_000_000,
+          collateral_usd: 1e-305,
+        }),
+      });
+      expect(createResp.status).toBe(200);
+      const createJson = (await createResp.json()) as {
+        schema_version?: string;
+        position: { implied_leverage: number | null };
+        exit_execution_estimate: { coverage_pct: number | null };
+        saved_snapshot?: { saved_id: string };
+      };
+      expect(createJson.schema_version).toBe(PERPS_ASSESSMENT_SCHEMA_VERSION);
+      expect(createJson.position.implied_leverage).toBeNull();
+      expect(createJson.exit_execution_estimate.coverage_pct).toBeNull();
+      const savedId = createJson.saved_snapshot?.saved_id;
+      expect(savedId).toBeTruthy();
+
+      // 4. GET /api/perps/assessments (SQLite + stateless modes)
+      const listResp = await fetch(`${base}/api/perps/assessments`);
+      expect(listResp.status).toBe(200);
+      const listJson = (await listResp.json()) as {
+        schema_version?: string;
+        assessments: Array<{
+          saved_id: string;
+          coverage_pct: number | null;
+          leverage: number | null;
+        }>;
+      };
+      expect(listJson.schema_version).toBe(PERPS_ASSESSMENT_SCHEMA_VERSION);
+      expect(listJson.assessments[0]?.saved_id).toBe(savedId);
+      expect(listJson.assessments[0]?.coverage_pct).toBeNull();
+      expect(listJson.assessments[0]?.leverage).toBeNull();
+
+      const statelessListResp = await fetch(
+        `${statelessBase}/api/perps/assessments`,
+      );
+      expect(statelessListResp.status).toBe(200);
+      const statelessListJson = (await statelessListResp.json()) as {
+        schema_version?: string;
+      };
+      expect(statelessListJson.schema_version).toBe(
+        PERPS_ASSESSMENT_SCHEMA_VERSION,
+      );
+
+      // 5. GET /api/perps/assessments/:id
+      const detailResp = await fetch(`${base}/api/perps/assessments/${savedId}`);
+      expect(detailResp.status).toBe(200);
+      const detailJson = (await detailResp.json()) as {
+        schema_version?: string;
+        assessment: {
+          schema_version?: string;
+          position: { implied_leverage: number | null };
+          exit_execution_estimate: { coverage_pct: number | null };
+        };
+      };
+      expect(detailJson.schema_version).toBe(PERPS_ASSESSMENT_SCHEMA_VERSION);
+      expect(detailJson.assessment.schema_version).toBe(
+        PERPS_ASSESSMENT_SCHEMA_VERSION,
+      );
+      expect(detailJson.assessment.position.implied_leverage).toBeNull();
+      expect(
+        detailJson.assessment.exit_execution_estimate.coverage_pct,
+      ).toBeNull();
+
+      // Error responses remain unchanged and do not advertise a success schema_version
+      const badIdResp = await fetch(`${base}/api/perps/assessments/not-a-uuid`);
+      expect(badIdResp.status).toBe(400);
+      const badIdJson = (await badIdResp.json()) as { schema_version?: string };
+      expect(badIdJson.schema_version).toBeUndefined();
+    } finally {
+      await bundle.close();
+      await statelessBundle.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

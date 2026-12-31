@@ -4,6 +4,7 @@ import { basename, dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { SecurityGuardrailError } from "../providers/jupiter.js";
 import type { PerpsExitAssessmentResult } from "../perps/exit-engine.js";
+import { PERPS_ASSESSMENT_SCHEMA_VERSION } from "../perps/phoenix.schema.js";
 import {
   MvpAssessmentResultSchema,
   type MvpAssessmentHistorySummary,
@@ -20,6 +21,7 @@ export const DEFAULT_MVP_DB_PATH = resolve(
 
 export const DEFAULT_MAX_STORED_ASSESSMENTS = 250;
 export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 3_000;
+export const CURRENT_SQLITE_SCHEMA_VERSION = 3;
 
 const PROTECTED_SPIKE_DATA_NAMES = new Set<string>([
   "quotes.json",
@@ -72,19 +74,20 @@ export interface SavedPerpsAssessmentSummary {
   symbol: string;
   side: "long" | "short";
   notional_usd: number;
-  leverage: number;
+  leverage: number | null;
   mark_price: number;
   orderbook_slot: number;
   freshness_status: string;
-  coverage_pct: number;
+  coverage_pct: number | null;
   total_friction_bps: number | null;
   total_friction_usd: number | null;
   spread_bps: number | null;
-  top_3_share_pct: number;
+  top_3_share_pct: number | null;
   overall_verdict: string;
 }
 
 export interface SavedPerpsAssessmentRecord {
+  schema_version: typeof PERPS_ASSESSMENT_SCHEMA_VERSION;
   saved_id: string;
   saved_at_utc: string;
   storage_mode: "LOCAL_SQLITE_SNAPSHOTS";
@@ -188,15 +191,15 @@ export class MvpAssessmentRepository {
         symbol TEXT NOT NULL,
         side TEXT NOT NULL,
         notional_usd REAL NOT NULL,
-        leverage REAL NOT NULL,
+        leverage REAL,
         mark_price REAL NOT NULL,
         orderbook_slot INTEGER NOT NULL,
         freshness_status TEXT NOT NULL,
-        coverage_pct REAL NOT NULL,
+        coverage_pct REAL,
         total_friction_bps REAL,
         total_friction_usd REAL,
         spread_bps REAL,
-        top_3_share_pct REAL NOT NULL,
+        top_3_share_pct REAL,
         overall_verdict TEXT NOT NULL,
         full_payload_json TEXT NOT NULL
       );
@@ -207,6 +210,131 @@ export class MvpAssessmentRepository {
       CREATE INDEX IF NOT EXISTS idx_perps_assessments_symbol
         ON perps_assessments (symbol, saved_at_utc DESC);
     `);
+    this.runMigrations();
+  }
+
+  /**
+   * Executes idempotent, atomic versioned SQLite migrations using `PRAGMA user_version`.
+   *
+   * - v1 -> v2: Removed legacy `NOT NULL` on `perps_assessments.top_3_share_pct`.
+   * - v2 -> v3: Removes legacy `NOT NULL` constraints on `perps_assessments.coverage_pct`
+   *   and `perps_assessments.leverage` (as well as `top_3_share_pct` when upgrading
+   *   directly from v1/v0) via a single transactional create-copy-drop-rename rebuild,
+   *   preserving all existing rows, IDs, timestamps, numeric values, and indexes.
+   */
+  private runMigrations(): void {
+    const version = this.getSchemaVersion();
+    const needsPerpsNullableRebuild = this.hasLegacyPerpsNotNullColumns();
+    if (
+      version >= CURRENT_SQLITE_SCHEMA_VERSION &&
+      !needsPerpsNullableRebuild
+    ) {
+      return;
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.hasLegacyPerpsNotNullColumns()) {
+        this.db.exec(`
+          CREATE TABLE perps_assessments__migrated_v3 (
+            saved_id TEXT PRIMARY KEY,
+            saved_at_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            notional_usd REAL NOT NULL,
+            leverage REAL,
+            mark_price REAL NOT NULL,
+            orderbook_slot INTEGER NOT NULL,
+            freshness_status TEXT NOT NULL,
+            coverage_pct REAL,
+            total_friction_bps REAL,
+            total_friction_usd REAL,
+            spread_bps REAL,
+            top_3_share_pct REAL,
+            overall_verdict TEXT NOT NULL,
+            full_payload_json TEXT NOT NULL
+          );
+
+          INSERT INTO perps_assessments__migrated_v3 (
+            saved_id,
+            saved_at_utc,
+            symbol,
+            side,
+            notional_usd,
+            leverage,
+            mark_price,
+            orderbook_slot,
+            freshness_status,
+            coverage_pct,
+            total_friction_bps,
+            total_friction_usd,
+            spread_bps,
+            top_3_share_pct,
+            overall_verdict,
+            full_payload_json
+          )
+          SELECT
+            saved_id,
+            saved_at_utc,
+            symbol,
+            side,
+            notional_usd,
+            leverage,
+            mark_price,
+            orderbook_slot,
+            freshness_status,
+            coverage_pct,
+            total_friction_bps,
+            total_friction_usd,
+            spread_bps,
+            top_3_share_pct,
+            overall_verdict,
+            full_payload_json
+          FROM perps_assessments;
+
+          DROP TABLE perps_assessments;
+
+          ALTER TABLE perps_assessments__migrated_v3
+            RENAME TO perps_assessments;
+
+          CREATE INDEX IF NOT EXISTS idx_perps_assessments_saved_at
+            ON perps_assessments (saved_at_utc DESC);
+
+          CREATE INDEX IF NOT EXISTS idx_perps_assessments_symbol
+            ON perps_assessments (symbol, saved_at_utc DESC);
+        `);
+      }
+
+      this.db.exec(`PRAGMA user_version = ${CURRENT_SQLITE_SCHEMA_VERSION};`);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  private hasLegacyPerpsNotNullColumns(): boolean {
+    const columns = this.db
+      .prepare("PRAGMA table_info(perps_assessments);")
+      .all() as Array<{ name?: string; notnull?: number }>;
+    const nullableTargets = new Set([
+      "top_3_share_pct",
+      "coverage_pct",
+      "leverage",
+    ]);
+    return columns.some(
+      (col) =>
+        col.name !== undefined &&
+        nullableTargets.has(col.name) &&
+        Number(col.notnull ?? 0) === 1,
+    );
+  }
+
+  public getSchemaVersion(): number {
+    const row = this.db.prepare("PRAGMA user_version;").get() as
+      | { user_version?: number }
+      | undefined;
+    return Number(row?.user_version ?? 0);
   }
 
   public saveAssessment(assessment: MvpAssessmentResult): void {
@@ -400,6 +528,16 @@ export class MvpAssessmentRepository {
   public savePerpsAssessment(
     assessment: PerpsExitAssessmentResult,
   ): SavedPerpsAssessmentSummary {
+    const rawMarkPrice = assessment.market_context.mark_price;
+    if (
+      rawMarkPrice === null ||
+      !Number.isFinite(rawMarkPrice) ||
+      rawMarkPrice <= 0
+    ) {
+      throw new RangeError(
+        "Cannot persist Perps assessment with unavailable or non-finite mark_price",
+      );
+    }
     const savedId = randomUUID();
     const savedAtUtc = new Date().toISOString();
     const stmt = this.db.prepare(`
@@ -432,7 +570,7 @@ export class MvpAssessmentRepository {
         assessment.position.side,
         assessment.position.notional_usd,
         assessment.position.implied_leverage,
-        assessment.market_context.mark_price,
+        rawMarkPrice,
         assessment.market_context.orderbook_slot,
         assessment.data_freshness.freshness_status,
         assessment.exit_execution_estimate.coverage_pct,
@@ -441,7 +579,9 @@ export class MvpAssessmentRepository {
         assessment.market_context.spread_bps,
         assessment.orderbook_concentration.top_3_levels_share_pct,
         assessment.resilience_assessment.overall_liquidity_verdict,
-        JSON.stringify(assessment),
+        JSON.stringify(assessment, (_key, value: unknown) =>
+          typeof value === "number" && !Number.isFinite(value) ? null : value,
+        ),
       );
       this.db
         .prepare(
@@ -468,7 +608,7 @@ export class MvpAssessmentRepository {
       side: assessment.position.side,
       notional_usd: assessment.position.notional_usd,
       leverage: assessment.position.implied_leverage,
-      mark_price: assessment.market_context.mark_price,
+      mark_price: rawMarkPrice,
       orderbook_slot: assessment.market_context.orderbook_slot,
       freshness_status: assessment.data_freshness.freshness_status,
       coverage_pct: assessment.exit_execution_estimate.coverage_pct,
@@ -543,11 +683,17 @@ export class MvpAssessmentRepository {
       symbol: String(row.symbol),
       side: row.side === "short" ? ("short" as const) : ("long" as const),
       notional_usd: Number(row.notional_usd),
-      leverage: Number(row.leverage),
+      leverage:
+        row.leverage !== null && row.leverage !== undefined
+          ? Number(row.leverage)
+          : null,
       mark_price: Number(row.mark_price),
       orderbook_slot: Number(row.orderbook_slot),
       freshness_status: String(row.freshness_status),
-      coverage_pct: Number(row.coverage_pct),
+      coverage_pct:
+        row.coverage_pct !== null && row.coverage_pct !== undefined
+          ? Number(row.coverage_pct)
+          : null,
       total_friction_bps:
         row.total_friction_bps !== null && row.total_friction_bps !== undefined
           ? Number(row.total_friction_bps)
@@ -560,7 +706,10 @@ export class MvpAssessmentRepository {
         row.spread_bps !== null && row.spread_bps !== undefined
           ? Number(row.spread_bps)
           : null,
-      top_3_share_pct: Number(row.top_3_share_pct),
+      top_3_share_pct:
+        row.top_3_share_pct !== null && row.top_3_share_pct !== undefined
+          ? Number(row.top_3_share_pct)
+          : null,
       overall_verdict: String(row.overall_verdict),
     }));
   }
@@ -582,6 +731,7 @@ export class MvpAssessmentRepository {
 
     const parsed = JSON.parse(row.full_payload_json) as PerpsExitAssessmentResult;
     return {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
       saved_id: String(row.saved_id),
       saved_at_utc: String(row.saved_at_utc),
       storage_mode: "LOCAL_SQLITE_SNAPSHOTS",

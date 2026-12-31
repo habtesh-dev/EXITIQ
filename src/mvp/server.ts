@@ -39,6 +39,7 @@ import {
   PhoenixUpstreamError,
 } from "../perps/phoenix-client.js";
 import {
+  PERPS_ASSESSMENT_SCHEMA_VERSION,
   PerpsExitAssessmentRequestSchema,
   PhoenixMarketSymbolSchema,
 } from "../perps/phoenix.schema.js";
@@ -126,6 +127,16 @@ function applyRateLimitHeaders(
   }
 }
 
+function safeSerializeJson(payload: unknown): string {
+  return JSON.stringify(payload, (_key, value: unknown) =>
+    typeof value === "number" && !Number.isFinite(value) ? null : value,
+  );
+}
+
+function createPreSerializedJsonBuffer(payload: unknown): Buffer {
+  return Buffer.from(safeSerializeJson(payload), "utf-8");
+}
+
 function sendJson(
   res: ServerResponse,
   statusCode: number,
@@ -136,7 +147,7 @@ function sendJson(
     return;
   }
   applySecurityHeaders(res);
-  const body = JSON.stringify(payload);
+  const body = safeSerializeJson(payload);
   res.statusCode = statusCode;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Content-Length", Buffer.byteLength(body));
@@ -513,7 +524,7 @@ export function createMvpServer(
     if (cachedArchivePayload === null || cachedArchiveBuffer === null) {
       const loaded = deepFreeze(archiveLoader());
       cachedArchivePayload = loaded;
-      cachedArchiveBuffer = Buffer.from(JSON.stringify(loaded), "utf-8");
+      cachedArchiveBuffer = createPreSerializedJsonBuffer(loaded);
     }
     return {
       payload: cachedArchivePayload,
@@ -923,6 +934,7 @@ export function createMvpServer(
             res,
             200,
             {
+              schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
               storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
               is_continuous_monitoring: false,
               server_persistence_enabled: false,
@@ -941,6 +953,7 @@ export function createMvpServer(
           res,
           200,
           {
+            schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
             storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
             is_continuous_monitoring: false,
             server_persistence_enabled: true,

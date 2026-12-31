@@ -1,37 +1,1108 @@
 import {
+  PERPS_ASSESSMENT_SCHEMA_VERSION,
   PERPS_EXECUTION_DISCLAIMER,
   PERPS_MARGIN_DISCLAIMER,
   PERPS_STRESS_DISCLAIMER,
   PerpsExitAssessmentRequestSchema,
+  computeTopOfBookMetrics,
+  normalizeOrderbookLevelsWithDiagnostics,
+  safeRoundFinite,
+  type OrderbookSanitizationSummary,
+  type PerpsBookIntegrityStatus,
+  type PerpsCostBasisScope,
+  type PerpsCoverageStatus,
+  type PerpsCoverageTrustStatus,
+  type PerpsDiscardedCountStatus,
   type PerpsExitAssessmentRequest,
   type PerpsMarketSnapshot,
+  type PerpsMeasurementReasonCode,
   type PhoenixOrderbookLevel,
 } from "./phoenix.schema.js";
 
-function roundTo(val: number, decimals: number): number {
-  const factor = 10 ** decimals;
-  return Math.round(val * factor) / factor;
+function roundTo(val: number, decimals: number): number | null {
+  return safeRoundFinite(val, decimals);
+}
+
+function fmtUsdOpt(val: number | null): string {
+  return val !== null && Number.isFinite(val)
+    ? `$${val.toLocaleString("en-US")}`
+    : "unavailable (numeric overflow)";
+}
+
+function fmtBaseOpt(val: number | null): string {
+  return val !== null && Number.isFinite(val)
+    ? String(val)
+    : "unavailable (numeric overflow)";
+}
+
+/**
+ * Purely relative floating-point tolerance (`1e-12 * targetBaseSize`), with
+ * underflow/overflow guards so an empty book or tiny position can never be
+ * swallowed by an oversized absolute floor.
+ */
+function baseCoverageEpsilon(targetBaseSize: number): number {
+  if (!Number.isFinite(targetBaseSize) || targetBaseSize <= 0) return 0;
+  const rel = targetBaseSize * 1e-12;
+  return Number.isFinite(rel) && rel > 0 ? rel : Number.MIN_VALUE;
+}
+
+/**
+ * Rounds base quantities to 6 decimals for normal sizes while preserving
+ * genuine non-zero precision for tiny positions (`< 1e-4` base units), and
+ * returning `null` for non-finite values without ever overflowing.
+ */
+function roundBaseMetric(val: number): number | null {
+  if (!Number.isFinite(val)) return null;
+  if (val === 0) return 0;
+  if (Math.abs(val) >= 1e-4) return roundTo(val, 6);
+  const p = Number(val.toPrecision(6));
+  return Number.isFinite(p) ? p : null;
+}
+
+function roundDepthBase(val: number): number | null {
+  if (!Number.isFinite(val)) return null;
+  if (val === 0) return 0;
+  if (Math.abs(val) >= 1e-4) return roundTo(val, 4);
+  const p = Number(val.toPrecision(6));
+  return Number.isFinite(p) ? p : null;
+}
+
+/**
+ * Computes genuine partial-fill coverage percentage in `(0, 99.99]`:
+ * - Never allows an unfilled partial fill to round up to `100%`.
+ * - Preserves genuine micro partial percentages (e.g., `0.001%`) without
+ *   truncating to `0` or fabricating a minimum floor.
+ */
+function computePartialCoveragePct(
+  filledBase: number,
+  targetBaseSize: number,
+): number {
+  if (
+    !Number.isFinite(filledBase) ||
+    !Number.isFinite(targetBaseSize) ||
+    filledBase <= 0 ||
+    targetBaseSize <= 0
+  ) {
+    return 0;
+  }
+  const rawPct = (filledBase / targetBaseSize) * 100;
+  if (!Number.isFinite(rawPct) || rawPct <= 0) return 0;
+  if (rawPct >= 99.995) return 99.99;
+  if (rawPct >= 0.01) return roundTo(rawPct, 2) ?? 99.99;
+  const rounded6 = roundTo(rawPct, 6);
+  if (rounded6 !== null && rounded6 > 0) return rounded6;
+  const p = Number(rawPct.toPrecision(3));
+  return Number.isFinite(p) && p > 0 ? p : 0;
+}
+
+function computePartialUnfilledSharePct(coveragePct: number): number {
+  const diff = Math.max(0, 100 - coveragePct);
+  if (coveragePct >= 0.01) return roundTo(diff, 2) ?? diff;
+  const rounded6 = roundTo(diff, 6);
+  return rounded6 !== null && rounded6 < 100 ? rounded6 : diff;
+}
+
+/**
+ * Private branded wrapper guaranteeing internal engine helpers only ever
+ * consume defensively normalized, deduplicated, finite, sorted book levels.
+ */
+const NORMALIZED_BOOK_BRAND = Symbol("NormalizedSideBook");
+
+interface NormalizedSideBook {
+  readonly [NORMALIZED_BOOK_BRAND]: true;
+  readonly side: "bids" | "asks";
+  readonly levels: readonly PhoenixOrderbookLevel[];
+  readonly discardedInvalidCount: number | null;
+  readonly discardsDetected: boolean;
+  readonly overflowDetected: boolean;
+  readonly overflowPricesCount: number | null;
+}
+
+interface ScaledSideBookResult {
+  readonly book: NormalizedSideBook;
+  readonly scalingInvalidInput: boolean;
+  readonly scalingOverflowDetected: boolean;
+  readonly scalingOverflowLevelsCount: number;
+}
+
+export interface ResolvedDiscardedLevelsResult {
+  discarded_invalid_levels_count: number | null;
+  discarded_bid_levels_count: number | null;
+  discarded_ask_levels_count: number | null;
+  discarded_levels_detected: boolean;
+  bid_discards_detected: boolean;
+  ask_discards_detected: boolean;
+  discarded_count_status: PerpsDiscardedCountStatus;
+}
+
+function parseSafeNonNegativeInt(val: unknown): number | null {
+  return typeof val === "number" && Number.isSafeInteger(val) && val >= 0
+    ? val
+    : null;
+}
+
+function safeAddNonNegativeInts(
+  ...values: Array<number | null>
+): number | null {
+  let sum = 0;
+  for (const v of values) {
+    if (v === null || !Number.isSafeInteger(v) || v < 0) return null;
+    const next = sum + v;
+    if (!Number.isSafeInteger(next)) return null;
+    sum = next;
+  }
+  return sum;
+}
+
+function fmtCountOpt(val: number | null): string {
+  return val !== null && Number.isSafeInteger(val) && val >= 0
+    ? String(val)
+    : "an unknown number of";
+}
+
+function fmtSideCountOpt(val: number | null): string {
+  return val !== null && Number.isSafeInteger(val) && val >= 0
+    ? String(val)
+    : "unknown";
+}
+
+/**
+ * Single conservative resolver for discarded order-book level counts across
+ * prior upstream diagnostics (full, legacy aggregate-only, partial, invalid,
+ * or safe-integer boundary) and current engine-discovered counts.
+ *
+ * Guarantees:
+ * - Never infers `0` for bid/ask sides when only an aggregate count exists.
+ * - Never silently drops prior counts when addition exceeds `Number.MAX_SAFE_INTEGER`.
+ * - Rejects negative, fractional, non-finite, and unsafe integer counts.
+ * - Preserves exact valid counts without double-counting.
+ */
+export function resolveOrderbookDiscardedLevels(
+  prior: Partial<OrderbookSanitizationSummary> | undefined,
+  engineBidDiscardsRaw: number,
+  engineAskDiscardsRaw: number,
+): ResolvedDiscardedLevelsResult {
+  const eBid = parseSafeNonNegativeInt(engineBidDiscardsRaw);
+  const eAsk = parseSafeNonNegativeInt(engineAskDiscardsRaw);
+  if (eBid === null || eAsk === null) {
+    return {
+      discarded_invalid_levels_count: null,
+      discarded_bid_levels_count: eBid,
+      discarded_ask_levels_count: eAsk,
+      discarded_levels_detected: true,
+      bid_discards_detected: eBid === null || eBid > 0,
+      ask_discards_detected: eAsk === null || eAsk > 0,
+      discarded_count_status: "OVERFLOW_OR_INVALID",
+    };
+  }
+
+  if (!prior) {
+    const total = safeAddNonNegativeInts(eBid, eAsk);
+    return {
+      discarded_invalid_levels_count: total,
+      discarded_bid_levels_count: eBid,
+      discarded_ask_levels_count: eAsk,
+      discarded_levels_detected: total === null || eBid > 0 || eAsk > 0,
+      bid_discards_detected: eBid > 0,
+      ask_discards_detected: eAsk > 0,
+      discarded_count_status: total === null ? "OVERFLOW_OR_INVALID" : "EXACT",
+    };
+  }
+
+  const hasTotalKey = prior.discarded_invalid_levels_count !== undefined;
+  const hasBidKey = prior.discarded_bid_levels_count !== undefined;
+  const hasAskKey = prior.discarded_ask_levels_count !== undefined;
+  const priorFlagDetected = prior.discarded_levels_detected === true;
+  const priorStatus = prior.discarded_count_status;
+
+  // Partial prior containing only overflow metadata and zero discard fields
+  if (
+    !hasTotalKey &&
+    !hasBidKey &&
+    !hasAskKey &&
+    !priorFlagDetected &&
+    priorStatus === undefined
+  ) {
+    const total = safeAddNonNegativeInts(eBid, eAsk);
+    return {
+      discarded_invalid_levels_count: total,
+      discarded_bid_levels_count: eBid,
+      discarded_ask_levels_count: eAsk,
+      discarded_levels_detected: total === null || eBid > 0 || eAsk > 0,
+      bid_discards_detected: eBid > 0,
+      ask_discards_detected: eAsk > 0,
+      discarded_count_status: total === null ? "OVERFLOW_OR_INVALID" : "EXACT",
+    };
+  }
+
+  const priorTotal = parseSafeNonNegativeInt(prior.discarded_invalid_levels_count);
+  const priorBid = parseSafeNonNegativeInt(prior.discarded_bid_levels_count);
+  const priorAsk = parseSafeNonNegativeInt(prior.discarded_ask_levels_count);
+
+  const totalProvidedInvalid =
+    hasTotalKey &&
+    prior.discarded_invalid_levels_count !== null &&
+    priorTotal === null;
+  const bidProvidedInvalid =
+    hasBidKey &&
+    prior.discarded_bid_levels_count !== null &&
+    priorBid === null;
+  const askProvidedInvalid =
+    hasAskKey &&
+    prior.discarded_ask_levels_count !== null &&
+    priorAsk === null;
+
+  const totalExplicitNull = prior.discarded_invalid_levels_count === null;
+  const bidExplicitNull = prior.discarded_bid_levels_count === null;
+  const askExplicitNull = prior.discarded_ask_levels_count === null;
+
+  // Case 1: Both per-side prior counts are valid safe non-negative integers
+  if (priorBid !== null && priorAsk !== null) {
+    const priorSum = safeAddNonNegativeInts(priorBid, priorAsk);
+    const combinedBid = safeAddNonNegativeInts(priorBid, eBid);
+    const combinedAsk = safeAddNonNegativeInts(priorAsk, eAsk);
+    const combinedTotal =
+      combinedBid !== null && combinedAsk !== null
+        ? safeAddNonNegativeInts(combinedBid, combinedAsk)
+        : null;
+
+    const totalContradiction =
+      totalProvidedInvalid ||
+      totalExplicitNull ||
+      priorSum === null ||
+      (priorTotal !== null && priorTotal !== priorSum) ||
+      priorStatus === "OVERFLOW_OR_INVALID" ||
+      priorStatus === "AGGREGATE_ONLY_UNKNOWN_SIDES";
+
+    if (totalContradiction) {
+      // Explicit aggregate unknown, overflow, invalid, or contradictory evidence
+      // must never be overridden by 0/0 side counts; treat both sides conservatively.
+      return {
+        discarded_invalid_levels_count: null,
+        discarded_bid_levels_count: null,
+        discarded_ask_levels_count: null,
+        discarded_levels_detected: true,
+        bid_discards_detected: true,
+        ask_discards_detected: true,
+        discarded_count_status: "OVERFLOW_OR_INVALID",
+      };
+    }
+
+    if (combinedTotal === null) {
+      // Safe-integer overflow during prior + engine addition: preserve exactness
+      // only for an un-overflowed side while marking overflowed side & total null.
+      const bidDet = combinedBid === null || combinedBid > 0;
+      const askDet = combinedAsk === null || combinedAsk > 0;
+      return {
+        discarded_invalid_levels_count: null,
+        discarded_bid_levels_count: combinedBid,
+        discarded_ask_levels_count: combinedAsk,
+        discarded_levels_detected: true,
+        bid_discards_detected: bidDet,
+        ask_discards_detected: askDet,
+        discarded_count_status: "OVERFLOW_OR_INVALID",
+      };
+    }
+
+    if (priorFlagDetected && combinedTotal === 0) {
+      // Contradiction: caller explicitly asserted discards occurred yet supplied 0/0/0.
+      return {
+        discarded_invalid_levels_count: null,
+        discarded_bid_levels_count: null,
+        discarded_ask_levels_count: null,
+        discarded_levels_detected: true,
+        bid_discards_detected: true,
+        ask_discards_detected: true,
+        discarded_count_status: "OVERFLOW_OR_INVALID",
+      };
+    }
+
+    const bidDet = combinedBid !== null && combinedBid > 0;
+    const askDet = combinedAsk !== null && combinedAsk > 0;
+    const anyDet = bidDet || askDet || priorFlagDetected;
+    return {
+      discarded_invalid_levels_count: combinedTotal,
+      discarded_bid_levels_count: combinedBid,
+      discarded_ask_levels_count: combinedAsk,
+      discarded_levels_detected: anyDet,
+      bid_discards_detected: bidDet,
+      ask_discards_detected: askDet,
+      discarded_count_status: "EXACT",
+    };
+  }
+
+  // Case 2: Legacy aggregate-only prior (neither per-side count is a valid safe int)
+  if (priorTotal !== null && priorBid === null && priorAsk === null) {
+    if (
+      priorTotal === 0 &&
+      !bidProvidedInvalid &&
+      !askProvidedInvalid &&
+      !bidExplicitNull &&
+      !askExplicitNull &&
+      !priorFlagDetected &&
+      priorStatus !== "OVERFLOW_OR_INVALID" &&
+      priorStatus !== "AGGREGATE_ONLY_UNKNOWN_SIDES"
+    ) {
+      const total = safeAddNonNegativeInts(eBid, eAsk);
+      return {
+        discarded_invalid_levels_count: total,
+        discarded_bid_levels_count: eBid,
+        discarded_ask_levels_count: eAsk,
+        discarded_levels_detected: total === null || eBid > 0 || eAsk > 0,
+        bid_discards_detected: eBid > 0,
+        ask_discards_detected: eAsk > 0,
+        discarded_count_status:
+          total === null ? "OVERFLOW_OR_INVALID" : "EXACT",
+      };
+    }
+
+    const combinedTotal = safeAddNonNegativeInts(priorTotal, eBid, eAsk);
+    const hasInvalidSide =
+      bidProvidedInvalid ||
+      askProvidedInvalid ||
+      priorStatus === "OVERFLOW_OR_INVALID";
+    return {
+      discarded_invalid_levels_count: hasInvalidSide ? null : combinedTotal,
+      discarded_bid_levels_count: null,
+      discarded_ask_levels_count: null,
+      discarded_levels_detected: true,
+      bid_discards_detected: true,
+      ask_discards_detected: true,
+      discarded_count_status:
+        hasInvalidSide || combinedTotal === null
+          ? "OVERFLOW_OR_INVALID"
+          : "AGGREGATE_ONLY_UNKNOWN_SIDES",
+    };
+  }
+
+  // Case 3: Exactly one per-side count is valid AND aggregate is valid
+  if (priorTotal !== null && (priorBid !== null || priorAsk !== null)) {
+    if (
+      priorStatus === "OVERFLOW_OR_INVALID" ||
+      priorStatus === "AGGREGATE_ONLY_UNKNOWN_SIDES"
+    ) {
+      return {
+        discarded_invalid_levels_count: null,
+        discarded_bid_levels_count: null,
+        discarded_ask_levels_count: null,
+        discarded_levels_detected: true,
+        bid_discards_detected: true,
+        ask_discards_detected: true,
+        discarded_count_status: "OVERFLOW_OR_INVALID",
+      };
+    }
+    if (priorBid !== null) {
+      if (!askProvidedInvalid && !askExplicitNull && priorTotal >= priorBid) {
+        const inferredPriorAsk = priorTotal - priorBid;
+        const combinedBid = safeAddNonNegativeInts(priorBid, eBid);
+        const combinedAsk = safeAddNonNegativeInts(inferredPriorAsk, eAsk);
+        const combinedTotal =
+          combinedBid !== null && combinedAsk !== null
+            ? safeAddNonNegativeInts(combinedBid, combinedAsk)
+            : null;
+        if (combinedBid === null || combinedAsk === null || combinedTotal === null) {
+          return {
+            discarded_invalid_levels_count: null,
+            discarded_bid_levels_count: combinedBid,
+            discarded_ask_levels_count: combinedAsk,
+            discarded_levels_detected: true,
+            bid_discards_detected: combinedBid === null || combinedBid > 0,
+            ask_discards_detected: combinedAsk === null || combinedAsk > 0,
+            discarded_count_status: "OVERFLOW_OR_INVALID",
+          };
+        }
+        return {
+          discarded_invalid_levels_count: combinedTotal,
+          discarded_bid_levels_count: combinedBid,
+          discarded_ask_levels_count: combinedAsk,
+          discarded_levels_detected:
+            combinedTotal > 0 || priorFlagDetected,
+          bid_discards_detected: combinedBid > 0,
+          ask_discards_detected: combinedAsk > 0,
+          discarded_count_status: "EXACT",
+        };
+      }
+      // Contradiction (priorTotal < priorBid) or invalid ask count
+      return {
+        discarded_invalid_levels_count: null,
+        discarded_bid_levels_count: safeAddNonNegativeInts(priorBid, eBid),
+        discarded_ask_levels_count: null,
+        discarded_levels_detected: true,
+        bid_discards_detected: true,
+        ask_discards_detected: true,
+        discarded_count_status: "OVERFLOW_OR_INVALID",
+      };
+    }
+
+    // priorAsk !== null
+    if (!bidProvidedInvalid && !bidExplicitNull && priorTotal >= priorAsk!) {
+      const inferredPriorBid = priorTotal - priorAsk!;
+      const combinedBid = safeAddNonNegativeInts(inferredPriorBid, eBid);
+      const combinedAsk = safeAddNonNegativeInts(priorAsk!, eAsk);
+      const combinedTotal =
+        combinedBid !== null && combinedAsk !== null
+          ? safeAddNonNegativeInts(combinedBid, combinedAsk)
+          : null;
+      if (combinedBid === null || combinedAsk === null || combinedTotal === null) {
+        return {
+          discarded_invalid_levels_count: null,
+          discarded_bid_levels_count: combinedBid,
+          discarded_ask_levels_count: combinedAsk,
+          discarded_levels_detected: true,
+          bid_discards_detected: combinedBid === null || combinedBid > 0,
+          ask_discards_detected: combinedAsk === null || combinedAsk > 0,
+          discarded_count_status: "OVERFLOW_OR_INVALID",
+        };
+      }
+      return {
+        discarded_invalid_levels_count: combinedTotal,
+        discarded_bid_levels_count: combinedBid,
+        discarded_ask_levels_count: combinedAsk,
+        discarded_levels_detected: combinedTotal > 0 || priorFlagDetected,
+        bid_discards_detected: combinedBid > 0,
+        ask_discards_detected: combinedAsk > 0,
+        discarded_count_status: "EXACT",
+      };
+    }
+    return {
+      discarded_invalid_levels_count: null,
+      discarded_bid_levels_count: null,
+      discarded_ask_levels_count: safeAddNonNegativeInts(priorAsk!, eAsk),
+      discarded_levels_detected: true,
+      bid_discards_detected: true,
+      ask_discards_detected: true,
+      discarded_count_status: "OVERFLOW_OR_INVALID",
+    };
+  }
+
+  // Case 4: Aggregate missing/invalid/null, one per-side count known
+  if (priorBid !== null) {
+    const combinedBid = safeAddNonNegativeInts(priorBid, eBid);
+    const hasInvalid =
+      totalProvidedInvalid ||
+      askProvidedInvalid ||
+      combinedBid === null ||
+      priorStatus === "OVERFLOW_OR_INVALID";
+    return {
+      discarded_invalid_levels_count: null,
+      discarded_bid_levels_count: combinedBid,
+      discarded_ask_levels_count: null,
+      discarded_levels_detected: true,
+      bid_discards_detected: combinedBid === null || combinedBid > 0,
+      ask_discards_detected: true,
+      discarded_count_status: hasInvalid
+        ? "OVERFLOW_OR_INVALID"
+        : "AGGREGATE_ONLY_UNKNOWN_SIDES",
+    };
+  }
+  if (priorAsk !== null) {
+    const combinedAsk = safeAddNonNegativeInts(priorAsk, eAsk);
+    const hasInvalid =
+      totalProvidedInvalid ||
+      bidProvidedInvalid ||
+      combinedAsk === null ||
+      priorStatus === "OVERFLOW_OR_INVALID";
+    return {
+      discarded_invalid_levels_count: null,
+      discarded_bid_levels_count: null,
+      discarded_ask_levels_count: combinedAsk,
+      discarded_levels_detected: true,
+      bid_discards_detected: true,
+      ask_discards_detected: combinedAsk === null || combinedAsk > 0,
+      discarded_count_status: hasInvalid
+        ? "OVERFLOW_OR_INVALID"
+        : "AGGREGATE_ONLY_UNKNOWN_SIDES",
+    };
+  }
+
+  // Case 5: All provided discard counts invalid / explicit null / overflowed
+  return {
+    discarded_invalid_levels_count: null,
+    discarded_bid_levels_count: null,
+    discarded_ask_levels_count: null,
+    discarded_levels_detected: true,
+    bid_discards_detected: true,
+    ask_discards_detected: true,
+    discarded_count_status: "OVERFLOW_OR_INVALID",
+  };
+}
+
+function createNormalizedSideBook(
+  levels: readonly PhoenixOrderbookLevel[],
+  side: "bids" | "asks",
+  priorSideDiagnostics?: {
+    discardedInvalidCount: number | null;
+    discardsDetected?: boolean;
+    overflowDetected: boolean;
+    overflowPricesCount: number | null;
+  },
+): NormalizedSideBook {
+  const norm = normalizeOrderbookLevelsWithDiagnostics(levels, side);
+  const priorDiscards = priorSideDiagnostics?.discardedInvalidCount;
+  const combinedDiscards =
+    priorDiscards === null
+      ? null
+      : safeAddNonNegativeInts(
+          priorDiscards ?? 0,
+          norm.discarded_invalid_levels_count,
+        );
+  const priorOverflowPrices = priorSideDiagnostics?.overflowPricesCount;
+  const combinedOverflowPricesCount =
+    priorOverflowPrices === null
+      ? null
+      : safeAddNonNegativeInts(
+          priorOverflowPrices ?? 0,
+          norm.overflow_prices_count,
+        );
+  return {
+    [NORMALIZED_BOOK_BRAND]: true,
+    side,
+    levels: norm.levels,
+    discardedInvalidCount: combinedDiscards,
+    discardsDetected:
+      Boolean(priorSideDiagnostics?.discardsDetected) ||
+      combinedDiscards === null ||
+      combinedDiscards > 0,
+    overflowDetected:
+      Boolean(priorSideDiagnostics?.overflowDetected) || norm.overflow_detected,
+    overflowPricesCount: combinedOverflowPricesCount,
+  };
+}
+
+/**
+ * Scales an already-normalized strictly monotonic side book in O(N) without
+ * re-sorting. Tracks invalid stress factors and level scaling overflow/underflow
+ * explicitly rather than silently dropping levels and reporting reduced/zero depth.
+ */
+function scaleNormalizedSideBook(
+  book: NormalizedSideBook,
+  priceFactor: number,
+  depthFactor: number,
+): ScaledSideBookResult {
+  if (
+    !Number.isFinite(priceFactor) ||
+    !Number.isFinite(depthFactor) ||
+    priceFactor <= 0 ||
+    depthFactor <= 0
+  ) {
+    return {
+      book: {
+        [NORMALIZED_BOOK_BRAND]: true,
+        side: book.side,
+        levels: [],
+        discardedInvalidCount: book.discardedInvalidCount,
+        discardsDetected: book.discardsDetected,
+        overflowDetected: book.overflowDetected,
+        overflowPricesCount: book.overflowPricesCount,
+      },
+      scalingInvalidInput: true,
+      scalingOverflowDetected: false,
+      scalingOverflowLevelsCount: 0,
+    };
+  }
+  const scaled: PhoenixOrderbookLevel[] = [];
+  let scalingOverflowDetected = false;
+  let scalingOverflowLevelsCount = 0;
+  for (const [price, size] of book.levels) {
+    const sp = price * priceFactor;
+    const ss = size * depthFactor;
+    if (
+      !Number.isFinite(sp) ||
+      !Number.isFinite(ss) ||
+      !Number.isFinite(sp * ss) ||
+      sp <= 0 ||
+      ss <= 0
+    ) {
+      scalingOverflowDetected = true;
+      scalingOverflowLevelsCount += 1;
+      continue;
+    }
+    scaled.push([sp, ss]);
+  }
+  return {
+    book: {
+      [NORMALIZED_BOOK_BRAND]: true,
+      side: book.side,
+      levels: scaled,
+      discardedInvalidCount: book.discardedInvalidCount,
+      discardsDetected: book.discardsDetected,
+      overflowDetected: book.overflowDetected,
+      overflowPricesCount: book.overflowPricesCount,
+    },
+    scalingInvalidInput: false,
+    scalingOverflowDetected,
+    scalingOverflowLevelsCount,
+  };
+}
+
+/**
+ * Combines caller-supplied integrity status with independently discovered
+ * closing-book integrity without ever letting a healthier caller status
+ * (such as `"NORMAL"`) override worse discovered evidence, and without
+ * producing contradictory states such as `EMPTY` when valid resting closing
+ * levels exist (`hasUsableClosingLevels === true`).
+ */
+function mergeWalkIntegrityStatus(
+  callerStatus: PerpsBookIntegrityStatus | undefined,
+  discoveredStatus: PerpsBookIntegrityStatus,
+  closingSideCorrupted: boolean,
+  hasUsableClosingLevels: boolean,
+): PerpsBookIntegrityStatus {
+  if (callerStatus === undefined) return discoveredStatus;
+  if (
+    discoveredStatus === "CROSSED_OR_LOCKED" ||
+    callerStatus === "CROSSED_OR_LOCKED"
+  ) {
+    return "CROSSED_OR_LOCKED";
+  }
+  if (
+    closingSideCorrupted ||
+    discoveredStatus === "DEGRADED_SANITIZED" ||
+    callerStatus === "DEGRADED_SANITIZED"
+  ) {
+    return "DEGRADED_SANITIZED";
+  }
+  if (callerStatus === "ONE_SIDED" || discoveredStatus === "ONE_SIDED") {
+    return "ONE_SIDED";
+  }
+  if (callerStatus === "EMPTY") {
+    // Contradictory caller metadata: caller claimed EMPTY, yet valid normalized
+    // closing-side levels exist. Never emit contradictory EMPTY + FULL/PARTIAL_DEPTH,
+    // and never weaken conservative handling by promoting to NORMAL — resolve to
+    // ONE_SIDED so mid-relative metrics remain strictly suppressed.
+    return hasUsableClosingLevels ? "ONE_SIDED" : "EMPTY";
+  }
+  if (discoveredStatus === "EMPTY") {
+    return "EMPTY";
+  }
+  return "NORMAL";
+}
+
+/**
+ * Resolves prior upstream sanitization diagnostics (including partial or legacy
+ * summaries) while strictly distinguishing explicit `true`, explicit `false`,
+ * and omitted (`undefined`) side flags, validating all counts as non-negative
+ * safe integers (`Number.isSafeInteger(v) && v >= 0`), and refusing to turn
+ * contradictory or uncertain evidence into fabricated exact counts (`null`).
+ */
+function resolvePriorPerSideOverflow(
+  prior: Partial<OrderbookSanitizationSummary> | undefined,
+): {
+  priorBidOverflowDetected: boolean;
+  priorAskOverflowDetected: boolean;
+  priorBidOverflowPrices: number | null;
+  priorAskOverflowPrices: number | null;
+  priorAggregateOverflowPrices: number | null;
+} {
+  if (!prior) {
+    return {
+      priorBidOverflowDetected: false,
+      priorAskOverflowDetected: false,
+      priorBidOverflowPrices: 0,
+      priorAskOverflowPrices: 0,
+      priorAggregateOverflowPrices: 0,
+    };
+  }
+
+  const hasProvidedAgg =
+    prior.overflow_prices_count !== undefined &&
+    prior.overflow_prices_count !== null;
+  const hasProvidedBid =
+    prior.bid_overflow_prices_count !== undefined &&
+    prior.bid_overflow_prices_count !== null;
+  const hasProvidedAsk =
+    prior.ask_overflow_prices_count !== undefined &&
+    prior.ask_overflow_prices_count !== null;
+
+  const rawAggCount = parseSafeNonNegativeInt(prior.overflow_prices_count);
+  const knownBidCount = parseSafeNonNegativeInt(prior.bid_overflow_prices_count);
+  const knownAskCount = parseSafeNonNegativeInt(prior.ask_overflow_prices_count);
+
+  const aggCountInvalid = hasProvidedAgg && rawAggCount === null;
+  const bidCountInvalid = hasProvidedBid && knownBidCount === null;
+  const askCountInvalid = hasProvidedAsk && knownAskCount === null;
+
+  const explicitBidFlag =
+    typeof prior.bid_overflow_detected === "boolean"
+      ? prior.bid_overflow_detected
+      : undefined;
+  const explicitAskFlag =
+    typeof prior.ask_overflow_detected === "boolean"
+      ? prior.ask_overflow_detected
+      : undefined;
+
+  const rawPositiveSignal = (v: unknown): boolean =>
+    typeof v === "number" && (v > 0 || Number.isNaN(v));
+
+  const anyOverflow =
+    Boolean(prior.duplicate_overflow_detected) ||
+    explicitBidFlag === true ||
+    explicitAskFlag === true ||
+    (rawAggCount !== null && rawAggCount > 0) ||
+    (knownBidCount !== null && knownBidCount > 0) ||
+    (knownAskCount !== null && knownAskCount > 0) ||
+    rawPositiveSignal(prior.overflow_prices_count) ||
+    rawPositiveSignal(prior.bid_overflow_prices_count) ||
+    rawPositiveSignal(prior.ask_overflow_prices_count);
+
+  if (!anyOverflow) {
+    // Reject invalid negative/fractional/unsafe counts even when no positive overflow was flagged
+    return {
+      priorBidOverflowDetected: false,
+      priorAskOverflowDetected: false,
+      priorBidOverflowPrices: bidCountInvalid ? null : 0,
+      priorAskOverflowPrices: askCountInvalid ? null : 0,
+      priorAggregateOverflowPrices:
+        aggCountInvalid || bidCountInvalid || askCountInvalid ? null : 0,
+    };
+  }
+
+  const hasExplicitBidDiscards =
+    parseSafeNonNegativeInt(prior.discarded_bid_levels_count) !== null;
+  const hasExplicitAskDiscards =
+    parseSafeNonNegativeInt(prior.discarded_ask_levels_count) !== null;
+  const priorBidDiscards =
+    parseSafeNonNegativeInt(prior.discarded_bid_levels_count) ?? 0;
+  const priorAskDiscards =
+    parseSafeNonNegativeInt(prior.discarded_ask_levels_count) ?? 0;
+
+  // Detect direct contradictions between explicit flags and counts
+  const bothExplicitFalseContradiction =
+    explicitBidFlag === false && explicitAskFlag === false;
+  const bidFlagCountContradiction =
+    (explicitBidFlag === true && knownBidCount === 0) ||
+    (explicitBidFlag === false &&
+      ((knownBidCount !== null && knownBidCount > 0) ||
+        rawPositiveSignal(prior.bid_overflow_prices_count)));
+  const askFlagCountContradiction =
+    (explicitAskFlag === true && knownAskCount === 0) ||
+    (explicitAskFlag === false &&
+      ((knownAskCount !== null && knownAskCount > 0) ||
+        rawPositiveSignal(prior.ask_overflow_prices_count)));
+
+  // Determine side-level overflow flags WITHOUT treating omitted (`undefined`) as explicit `false`
+  let priorBidOverflowDetected: boolean;
+  let priorAskOverflowDetected: boolean;
+  let certainBidOverflow =
+    explicitBidFlag === true ||
+    (knownBidCount !== null && knownBidCount > 0) ||
+    rawPositiveSignal(prior.bid_overflow_prices_count);
+  let certainAskOverflow =
+    explicitAskFlag === true ||
+    (knownAskCount !== null && knownAskCount > 0) ||
+    rawPositiveSignal(prior.ask_overflow_prices_count);
+
+  if (bothExplicitFalseContradiction) {
+    // Contradictory: both side flags explicitly false despite positive overflow evidence.
+    // Conservatively treat both sides as potentially affected and return null counts.
+    return {
+      priorBidOverflowDetected: true,
+      priorAskOverflowDetected: true,
+      priorBidOverflowPrices: null,
+      priorAskOverflowPrices: null,
+      priorAggregateOverflowPrices: null,
+    };
+  }
+
+  if (explicitBidFlag !== undefined && explicitAskFlag !== undefined) {
+    priorBidOverflowDetected = explicitBidFlag || certainBidOverflow;
+    priorAskOverflowDetected = explicitAskFlag || certainAskOverflow;
+  } else if (explicitBidFlag === false && explicitAskFlag === undefined) {
+    priorBidOverflowDetected = certainBidOverflow;
+    priorAskOverflowDetected = true;
+    certainAskOverflow = !certainBidOverflow || certainAskOverflow;
+  } else if (explicitAskFlag === false && explicitBidFlag === undefined) {
+    priorBidOverflowDetected = true;
+    priorAskOverflowDetected = certainAskOverflow;
+    certainBidOverflow = !certainAskOverflow || certainBidOverflow;
+  } else if (explicitBidFlag === true && explicitAskFlag === undefined) {
+    priorBidOverflowDetected = true;
+    const askExcessFromAgg =
+      knownBidCount !== null &&
+      rawAggCount !== null &&
+      rawAggCount > knownBidCount;
+    const askProvenClean =
+      !certainAskOverflow &&
+      !askCountInvalid &&
+      !askExcessFromAgg &&
+      (knownAskCount === 0 ||
+        (hasExplicitAskDiscards &&
+          priorAskDiscards === 0 &&
+          priorBidDiscards > 0));
+    priorAskOverflowDetected = !askProvenClean;
+    if (askExcessFromAgg) certainAskOverflow = true;
+  } else if (explicitAskFlag === true && explicitBidFlag === undefined) {
+    priorAskOverflowDetected = true;
+    const bidExcessFromAgg =
+      knownAskCount !== null &&
+      rawAggCount !== null &&
+      rawAggCount > knownAskCount;
+    const bidProvenClean =
+      !certainBidOverflow &&
+      !bidCountInvalid &&
+      !bidExcessFromAgg &&
+      (knownBidCount === 0 ||
+        (hasExplicitBidDiscards &&
+          priorBidDiscards === 0 &&
+          priorAskDiscards > 0));
+    priorBidOverflowDetected = !bidProvenClean;
+    if (bidExcessFromAgg) certainBidOverflow = true;
+  } else if (certainBidOverflow || certainAskOverflow) {
+    // Both side flags omitted, at least one side has positive count evidence
+    const askExcessFromAgg =
+      knownBidCount !== null &&
+      rawAggCount !== null &&
+      rawAggCount > knownBidCount;
+    const bidExcessFromAgg =
+      knownAskCount !== null &&
+      rawAggCount !== null &&
+      rawAggCount > knownAskCount;
+    if (askExcessFromAgg) certainAskOverflow = true;
+    if (bidExcessFromAgg) certainBidOverflow = true;
+
+    const askProvenClean =
+      !certainAskOverflow &&
+      !askCountInvalid &&
+      (knownAskCount === 0 ||
+        (hasExplicitAskDiscards && priorAskDiscards === 0) ||
+        (knownBidCount !== null &&
+          rawAggCount !== null &&
+          rawAggCount === knownBidCount));
+    const bidProvenClean =
+      !certainBidOverflow &&
+      !bidCountInvalid &&
+      (knownBidCount === 0 ||
+        (hasExplicitBidDiscards && priorBidDiscards === 0) ||
+        (knownAskCount !== null &&
+          rawAggCount !== null &&
+          rawAggCount === knownAskCount));
+
+    priorBidOverflowDetected = certainBidOverflow || !bidProvenClean;
+    priorAskOverflowDetected = certainAskOverflow || !askProvenClean;
+  } else if (
+    hasExplicitBidDiscards &&
+    hasExplicitAskDiscards &&
+    priorBidDiscards > 0 &&
+    priorAskDiscards === 0
+  ) {
+    priorBidOverflowDetected = true;
+    priorAskOverflowDetected = false;
+    certainBidOverflow = true;
+  } else if (
+    hasExplicitBidDiscards &&
+    hasExplicitAskDiscards &&
+    priorAskDiscards > 0 &&
+    priorBidDiscards === 0
+  ) {
+    priorBidOverflowDetected = false;
+    priorAskOverflowDetected = true;
+    certainAskOverflow = true;
+  } else {
+    // Ambiguous aggregate-only legacy summary -> conservatively mark both sides affected
+    priorBidOverflowDetected = true;
+    priorAskOverflowDetected = true;
+  }
+
+  // If either side has a direct flag-vs-count contradiction or invalid count,
+  // refuse to fabricate reconciled precision on the contradicted side or aggregate.
+  if (bidFlagCountContradiction || askFlagCountContradiction) {
+    return {
+      priorBidOverflowDetected,
+      priorAskOverflowDetected,
+      priorBidOverflowPrices:
+        bidFlagCountContradiction || bidCountInvalid
+          ? null
+          : priorBidOverflowDetected
+            ? knownBidCount
+            : 0,
+      priorAskOverflowPrices:
+        askFlagCountContradiction || askCountInvalid
+          ? null
+          : priorAskOverflowDetected
+            ? knownAskCount
+            : 0,
+      priorAggregateOverflowPrices: null,
+    };
+  }
+
+  const validBidCount = bidCountInvalid ? null : knownBidCount;
+  const validAskCount = askCountInvalid ? null : knownAskCount;
+
+  // Minimum mathematically valid aggregate implied by CERTAIN overflow sides
+  const bidCertainMin = certainBidOverflow
+    ? Math.max(1, validBidCount ?? 0)
+    : 0;
+  const askCertainMin = certainAskOverflow
+    ? Math.max(1, validAskCount ?? 0)
+    : 0;
+  const minImpliedTotal = safeAddNonNegativeInts(bidCertainMin, askCertainMin);
+  const effectiveMinTotal =
+    minImpliedTotal !== null ? Math.max(1, minImpliedTotal) : null;
+
+  let priorBidOverflowPrices: number | null;
+  let priorAskOverflowPrices: number | null;
+  let priorAggregateOverflowPrices: number | null;
+
+  if (validBidCount !== null && validAskCount !== null) {
+    priorBidOverflowPrices = validBidCount;
+    priorAskOverflowPrices = validAskCount;
+    const exactSum = safeAddNonNegativeInts(validBidCount, validAskCount);
+    if (aggCountInvalid || exactSum === null) {
+      priorAggregateOverflowPrices = null;
+    } else if (rawAggCount === null || rawAggCount === exactSum) {
+      priorAggregateOverflowPrices = exactSum;
+    } else {
+      // Explicit aggregate disagrees with per-side sum -> aggregate unknown
+      priorAggregateOverflowPrices = null;
+    }
+  } else if (validBidCount !== null && validAskCount === null) {
+    priorBidOverflowPrices = validBidCount;
+    if (!priorAskOverflowDetected) {
+      priorAskOverflowPrices = 0;
+      priorAggregateOverflowPrices = aggCountInvalid
+        ? null
+        : rawAggCount === null || rawAggCount === validBidCount
+          ? validBidCount
+          : null;
+    } else if (
+      !aggCountInvalid &&
+      !askCountInvalid &&
+      rawAggCount !== null &&
+      effectiveMinTotal !== null &&
+      rawAggCount >= effectiveMinTotal &&
+      rawAggCount >= validBidCount
+    ) {
+      const rem = rawAggCount - validBidCount;
+      // Only assign exact subtraction if ask is guaranteed to be the remainder
+      // (either ask is certain with rem >= 1, or rem === 0 would mean ask had 0)
+      if (certainAskOverflow && rem === 0) {
+        priorAskOverflowPrices = null;
+        priorAggregateOverflowPrices = null;
+      } else {
+        priorAskOverflowPrices = rem;
+        priorAggregateOverflowPrices = rawAggCount;
+      }
+    } else {
+      priorAskOverflowPrices = null;
+      priorAggregateOverflowPrices = null;
+    }
+  } else if (validBidCount === null && validAskCount !== null) {
+    priorAskOverflowPrices = validAskCount;
+    if (!priorBidOverflowDetected) {
+      priorBidOverflowPrices = 0;
+      priorAggregateOverflowPrices = aggCountInvalid
+        ? null
+        : rawAggCount === null || rawAggCount === validAskCount
+          ? validAskCount
+          : null;
+    } else if (
+      !aggCountInvalid &&
+      !bidCountInvalid &&
+      rawAggCount !== null &&
+      effectiveMinTotal !== null &&
+      rawAggCount >= effectiveMinTotal &&
+      rawAggCount >= validAskCount
+    ) {
+      const rem = rawAggCount - validAskCount;
+      if (certainBidOverflow && rem === 0) {
+        priorBidOverflowPrices = null;
+        priorAggregateOverflowPrices = null;
+      } else {
+        priorBidOverflowPrices = rem;
+        priorAggregateOverflowPrices = rawAggCount;
+      }
+    } else {
+      priorBidOverflowPrices = null;
+      priorAggregateOverflowPrices = null;
+    }
+  } else if (priorBidOverflowDetected && !priorAskOverflowDetected) {
+    priorAskOverflowPrices = 0;
+    if (
+      !aggCountInvalid &&
+      !bidCountInvalid &&
+      rawAggCount !== null &&
+      effectiveMinTotal !== null &&
+      rawAggCount >= effectiveMinTotal
+    ) {
+      priorBidOverflowPrices = rawAggCount;
+      priorAggregateOverflowPrices = rawAggCount;
+    } else {
+      priorBidOverflowPrices = null;
+      priorAggregateOverflowPrices = null;
+    }
+  } else if (!priorBidOverflowDetected && priorAskOverflowDetected) {
+    priorBidOverflowPrices = 0;
+    if (
+      !aggCountInvalid &&
+      !askCountInvalid &&
+      rawAggCount !== null &&
+      effectiveMinTotal !== null &&
+      rawAggCount >= effectiveMinTotal
+    ) {
+      priorAskOverflowPrices = rawAggCount;
+      priorAggregateOverflowPrices = rawAggCount;
+    } else {
+      priorAskOverflowPrices = null;
+      priorAggregateOverflowPrices = null;
+    }
+  } else {
+    // Both sides potentially affected and per-side counts absent -> per-side
+    // attribution is unknown (`null`); exact aggregate is known ONLY when a
+    // valid consistent explicit aggregate (`>= effectiveMinTotal`) was supplied.
+    priorBidOverflowPrices = null;
+    priorAskOverflowPrices = null;
+    priorAggregateOverflowPrices =
+      !aggCountInvalid &&
+      !bidCountInvalid &&
+      !askCountInvalid &&
+      rawAggCount !== null &&
+      effectiveMinTotal !== null &&
+      rawAggCount >= effectiveMinTotal
+        ? rawAggCount
+        : null;
+  }
+
+  return {
+    priorBidOverflowDetected,
+    priorAskOverflowDetected,
+    priorBidOverflowPrices,
+    priorAskOverflowPrices,
+    priorAggregateOverflowPrices,
+  };
 }
 
 export interface BookWalkResult {
-  target_base_size: number;
-  filled_base_size: number;
-  unfilled_base_size: number;
-  coverage_pct: number;
+  target_base_size: number | null;
+  filled_base_size: number | null;
+  unfilled_base_size: number | null;
+  /** Visible closing-book coverage %, or `null` when target size is invalid/overflowed or mid-walk arithmetic overflows. */
+  coverage_pct: number | null;
+  /** Unfilled share %, or `null` when coverage is unavailable. */
+  unfilled_share_pct: number | null;
+  coverage_status: PerpsCoverageStatus;
+  coverage_trust_status: PerpsCoverageTrustStatus;
+  measurement_reason: PerpsMeasurementReasonCode;
+  sanitized_subset_covers_position: boolean;
+  is_partial_fill: boolean;
+  cost_basis_scope: PerpsCostBasisScope;
+  book_integrity_status: PerpsBookIntegrityStatus;
+  discarded_invalid_levels_count: number | null;
+  discarded_levels_detected: boolean;
+  duplicate_overflow_detected: boolean;
   sufficient_visible_depth: boolean;
   vwap_close_price: number | null;
   best_level_price: number | null;
   worst_filled_price: number | null;
   levels_consumed: number;
-  estimated_close_notional_usd: number;
-  unfilled_notional_usd_at_mark: number;
+  estimated_close_notional_usd: number | null;
+  unfilled_notional_usd_at_mark: number | null;
   price_impact_vs_best_bps: number | null;
   close_cost_vs_mid_bps: number | null;
   close_cost_vs_mid_usd: number | null;
   close_cost_vs_mark_bps: number | null;
   close_cost_vs_mark_usd: number | null;
-  estimated_taker_fee_bps: number;
-  estimated_taker_fee_usd: number;
+  estimated_taker_fee_bps: number | null;
+  estimated_taker_fee_usd: number | null;
   total_estimated_exit_friction_bps: number | null;
   total_estimated_exit_friction_usd: number | null;
 }
@@ -39,37 +1110,49 @@ export interface BookWalkResult {
 export interface DepthBandMetric {
   band_label: string;
   max_bps_from_mid: number | null;
-  base_size: number;
-  notional_usd: number;
+  base_size: number | null;
+  notional_usd: number | null;
   levels_count: number;
-  covers_position_pct: number;
+  /** Percentage of requested base position covered by this band, or `null` when target size is invalid/overflowed or base accumulation overflowed finite arithmetic. */
+  covers_position_pct: number | null;
+  is_sanitized_subset: boolean;
 }
 
 export interface OrderbookConcentrationMetrics {
   closing_side: "bids" | "asks";
   visible_levels_count: number;
-  total_visible_closing_depth_usd: number;
-  top_1_level_usd: number;
-  top_1_level_share_pct: number;
-  top_3_levels_usd: number;
-  top_3_levels_share_pct: number;
-  top_5_levels_usd: number;
-  top_5_levels_share_pct: number;
+  total_visible_closing_base: number | null;
+  total_visible_closing_depth_usd: number | null;
+  top_1_level_usd: number | null;
+  top_1_level_share_pct: number | null;
+  top_3_levels_usd: number | null;
+  top_3_levels_share_pct: number | null;
+  top_5_levels_usd: number | null;
+  top_5_levels_share_pct: number | null;
   position_share_of_visible_book_pct: number | null;
+  is_sanitized_subset: boolean;
   classification:
     | "THIN_BOOK"
     | "HIGH_TOP_LEVEL_CONCENTRATION"
     | "MODERATE_CONCENTRATION"
-    | "DISPERSED_BOOK";
+    | "DISPERSED_BOOK"
+    | "UNAVAILABLE_NUMERIC_OVERFLOW";
   rationale: string;
 }
 
 export interface SizeSensitivityPoint {
   multiplier_label: string;
   multiplier: number;
-  notional_usd: number;
-  base_size: number;
-  coverage_pct: number;
+  notional_usd: number | null;
+  base_size: number | null;
+  coverage_pct: number | null;
+  unfilled_share_pct: number | null;
+  coverage_status: PerpsCoverageStatus;
+  coverage_trust_status: PerpsCoverageTrustStatus;
+  measurement_reason: PerpsMeasurementReasonCode;
+  sanitized_subset_covers_position: boolean;
+  is_book_exhausted: boolean;
+  cost_basis_scope: PerpsCostBasisScope;
   sufficient_visible_depth: boolean;
   vwap_close_price: number | null;
   close_cost_vs_mid_bps: number | null;
@@ -87,15 +1170,18 @@ export interface StressScenarioResult {
     adverse_price_move_pct: number;
     book_depth_haircut_pct: number;
   };
-  stressed_mark_price: number;
-  stressed_position_notional_usd: number;
-  stressed_unrealized_pnl_usd: number;
-  stressed_coverage_pct: number;
+  stressed_mark_price: number | null;
+  stressed_position_notional_usd: number | null;
+  stressed_unrealized_pnl_usd: number | null;
+  stressed_coverage_pct: number | null;
+  stressed_coverage_status: PerpsCoverageStatus;
+  stressed_coverage_trust_status: PerpsCoverageTrustStatus;
+  stressed_measurement_reason: PerpsMeasurementReasonCode;
   stressed_sufficient_visible_depth: boolean;
   stressed_vwap_close_price: number | null;
   stressed_close_cost_vs_mid_bps: number | null;
   stressed_total_exit_friction_usd: number | null;
-  stressed_estimated_equity_usd: number;
+  stressed_estimated_equity_usd: number | null;
   /**
    * Illustrative single-position maintenance margin estimate computed ONLY from
    * Phoenix's verified market `maxLeverage` and `riskFactors.maintenanceBps`.
@@ -103,10 +1189,14 @@ export interface StressScenarioResult {
    */
   illustrative_maintenance_margin: {
     single_position_illustrative_only: true;
-    estimated_maintenance_margin_usd: number;
-    estimated_buffer_above_maintenance_usd: number;
-    estimated_buffer_pct_of_notional: number;
-    status: "ABOVE_ILLUSTRATIVE_MM" | "NEAR_ILLUSTRATIVE_MM" | "BELOW_ILLUSTRATIVE_MM";
+    estimated_maintenance_margin_usd: number | null;
+    estimated_buffer_above_maintenance_usd: number | null;
+    estimated_buffer_pct_of_notional: number | null;
+    status:
+      | "ABOVE_ILLUSTRATIVE_MM"
+      | "NEAR_ILLUSTRATIVE_MM"
+      | "BELOW_ILLUSTRATIVE_MM"
+      | "UNAVAILABLE";
   };
 }
 
@@ -119,6 +1209,7 @@ export interface ExitResilienceDimension {
 }
 
 export interface PerpsExitAssessmentResult {
+  schema_version: typeof PERPS_ASSESSMENT_SCHEMA_VERSION;
   assessment_kind: "PERPS_EXIT_INTELLIGENCE";
   source: "PHOENIX_PERPS_PUBLIC_REST_API";
   read_only: true;
@@ -126,13 +1217,21 @@ export interface PerpsExitAssessmentResult {
   market: PerpsMarketSnapshot["market"];
   market_context: {
     symbol: string;
-    mark_price: number;
+    /** Snapshot mark price, or `null` when a direct caller supplied a non-finite or non-positive mark price. */
+    mark_price: number | null;
+    mark_price_reason: "OK" | "INVALID_MARK_PRICE";
     mark_price_slot: number;
     orderbook_slot: number;
     best_bid: number | null;
     best_ask: number | null;
     mid_price: number | null;
     spread_bps: number | null;
+    book_integrity_status: PerpsBookIntegrityStatus;
+    closing_side_depth_integrity:
+      | "COMPLETE_VISIBLE_BOOK"
+      | "UNVERIFIED_SANITIZED_SUBSET";
+    opposite_side_corrupted: boolean;
+    orderbook_sanitization: OrderbookSanitizationSummary;
     funding: PerpsMarketSnapshot["funding"];
     risk_parameters: PerpsMarketSnapshot["risk_parameters"];
   };
@@ -141,13 +1240,20 @@ export interface PerpsExitAssessmentResult {
     side: "long" | "short";
     closing_action: "SELL_INTO_BIDS" | "BUY_FROM_ASKS";
     notional_usd: number;
-    base_size: number;
-    entry_price: number;
+    base_size: number | null;
+    base_size_reason:
+      | "OK"
+      | "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+      | "INVALID_MARK_PRICE";
+    /** User-provided entry price, or snapshot mark price when assumed — `null` if mark price was invalid/non-finite and no entry price was supplied. */
+    entry_price: number | null;
     entry_price_assumed_mark: boolean;
     collateral_usd: number;
-    implied_leverage: number;
+    /** Implied leverage (`notional_usd / collateral_usd`), or `null` when division overflows finite bounds (never substituted with `0`). */
+    implied_leverage: number | null;
+    implied_leverage_reason: "OK" | "IMPLIED_LEVERAGE_OVERFLOW";
     collateral_assumption_note: string;
-    current_unrealized_pnl_usd: number;
+    current_unrealized_pnl_usd: number | null;
   };
   exit_execution_estimate: BookWalkResult;
   depth_ladder: DepthBandMetric[];
@@ -159,7 +1265,9 @@ export interface PerpsExitAssessmentResult {
     overall_liquidity_verdict:
       | "SUFFICIENT_VISIBLE_BOOK_DEPTH"
       | "PARTIAL_VISIBLE_BOOK_DEPTH"
-      | "NO_CLOSING_BOOK_DEPTH";
+      | "NO_CLOSING_BOOK_DEPTH"
+      | "UNVERIFIED_DEGRADED_BOOK"
+      | "UNAVAILABLE_MEASUREMENT";
     plain_language_summary: string;
     dimensions: ExitResilienceDimension[];
     main_risks: string[];
@@ -175,6 +1283,17 @@ export interface PerpsExitAssessmentResult {
  * Walks an ordered price-level ladder (`bids` desc for closing a Long; `asks`
  * asc for closing a Short) to estimate VWAP closing price, price impact, and
  * visible book coverage for a hypothetical perpetual position.
+ *
+ * Direct-call book integrity behavior:
+ * - Always normalizes and deduplicates `levels` at this public boundary.
+ * - If `bookIntegrityStatus === "CROSSED_OR_LOCKED"`, or if `bookIntegrityStatus`
+ *   is omitted and the best closing level crosses/locks `midPrice` (`bestBid >= mid`
+ *   for Long, `bestAsk <= mid` for Short), mid-relative metrics (`close_cost_vs_mid_*`,
+ *   `total_estimated_exit_friction_*`) are suppressed (`null`) so callers cannot
+ *   obtain misleading negative mid-relative costs.
+ * - `close_cost_vs_mark_bps` / `close_cost_vs_mark_usd` remain separately computed
+ *   against the independent `markPrice` feed; they are NOT mid-relative costs and
+ *   must not be conflated with suppressed mid-relative friction on crossed/one-sided books.
  */
 export function walkOrderBookForClose(params: {
   side: "long" | "short";
@@ -183,59 +1302,265 @@ export function walkOrderBookForClose(params: {
   midPrice: number | null;
   markPrice: number;
   takerFeeRate: number;
+  bookIntegrityStatus?: PerpsBookIntegrityStatus;
 }): BookWalkResult {
-  const { side, levels, targetBaseSize, midPrice, markPrice, takerFeeRate } =
-    params;
-  const sorted = [...levels]
-    .filter(([p, s]) => p > 0 && s > 0)
-    .sort((a, b) => (side === "long" ? b[0] - a[0] : a[0] - b[0]));
+  const closingSide = params.side === "long" ? "bids" : "asks";
+  const normalizedBook = createNormalizedSideBook(params.levels, closingSide);
+  return walkNormalizedOrderBook({
+    side: params.side,
+    book: normalizedBook,
+    targetBaseSize: params.targetBaseSize,
+    midPrice: params.midPrice,
+    markPrice: params.markPrice,
+    takerFeeRate: params.takerFeeRate,
+    bookIntegrityStatus: params.bookIntegrityStatus,
+  });
+}
 
-  let remaining = targetBaseSize;
+function walkNormalizedOrderBook(params: {
+  side: "long" | "short";
+  book: NormalizedSideBook;
+  targetBaseSize: number;
+  midPrice: number | null;
+  markPrice: number | null;
+  takerFeeRate: number;
+  bookIntegrityStatus?: PerpsBookIntegrityStatus;
+  targetInvalidReason?:
+    | "INVALID_TARGET_SIZE"
+    | "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+    | "INVALID_MARK_PRICE";
+}): BookWalkResult {
+  const { side, book, targetBaseSize, midPrice, markPrice, takerFeeRate } =
+    params;
+  const sorted = book.levels;
+  const bestPrice = sorted[0]?.[0] ?? null;
+  const validMidInput =
+    midPrice !== null && Number.isFinite(midPrice) && midPrice > 0
+      ? midPrice
+      : null;
+  const validMarkInput =
+    markPrice !== null && Number.isFinite(markPrice) && markPrice > 0
+      ? markPrice
+      : null;
+
+  const closingSideCorrupted = book.discardsDetected || book.overflowDetected;
+
+  let discoveredIntegrity: PerpsBookIntegrityStatus;
+  if (
+    validMidInput !== null &&
+    bestPrice !== null &&
+    ((side === "long" && bestPrice >= validMidInput) ||
+      (side === "short" && bestPrice <= validMidInput))
+  ) {
+    discoveredIntegrity = "CROSSED_OR_LOCKED";
+  } else if (closingSideCorrupted) {
+    discoveredIntegrity = "DEGRADED_SANITIZED";
+  } else if (sorted.length === 0) {
+    discoveredIntegrity = "EMPTY";
+  } else if (validMidInput === null) {
+    discoveredIntegrity = "ONE_SIDED";
+  } else {
+    discoveredIntegrity = "NORMAL";
+  }
+
+  const resolvedIntegrity = mergeWalkIntegrityStatus(
+    params.bookIntegrityStatus,
+    discoveredIntegrity,
+    closingSideCorrupted,
+    sorted.length > 0,
+  );
+
+  // Mid-relative metrics are valid ONLY when whole-book integrity is NORMAL
+  const effectiveMid = resolvedIntegrity === "NORMAL" ? validMidInput : null;
+  const validTakerFeeRate =
+    Number.isFinite(takerFeeRate) && takerFeeRate >= 0 ? takerFeeRate : null;
+  const takerFeeBps =
+    validTakerFeeRate !== null ? roundTo(validTakerFeeRate * 10_000, 2) : null;
+  const roundedBestLevel = bestPrice !== null ? roundBaseMetric(bestPrice) : null;
+
+  // M1A-1: Require a finite, strictly positive target base size before walking.
+  // Invalid or overflowed/underflowed targets must never become ZERO_DEPTH or 0%.
+  const hasValidTarget =
+    Number.isFinite(targetBaseSize) && targetBaseSize > 0;
+  if (!hasValidTarget) {
+    return {
+      target_base_size: null,
+      filled_base_size: null,
+      unfilled_base_size: null,
+      coverage_pct: null,
+      unfilled_share_pct: null,
+      coverage_status: "UNAVAILABLE_INVALID_TARGET",
+      coverage_trust_status: "UNAVAILABLE",
+      measurement_reason: params.targetInvalidReason ?? "INVALID_TARGET_SIZE",
+      sanitized_subset_covers_position: false,
+      is_partial_fill: false,
+      cost_basis_scope: "UNAVAILABLE",
+      book_integrity_status: resolvedIntegrity,
+      discarded_invalid_levels_count: book.discardedInvalidCount,
+      discarded_levels_detected: book.discardsDetected,
+      duplicate_overflow_detected: book.overflowDetected,
+      sufficient_visible_depth: false,
+      vwap_close_price: null,
+      best_level_price: roundedBestLevel,
+      worst_filled_price: null,
+      levels_consumed: 0,
+      estimated_close_notional_usd: null,
+      unfilled_notional_usd_at_mark: null,
+      price_impact_vs_best_bps: null,
+      close_cost_vs_mid_bps: null,
+      close_cost_vs_mid_usd: null,
+      close_cost_vs_mark_bps: null,
+      close_cost_vs_mark_usd: null,
+      estimated_taker_fee_bps: takerFeeBps,
+      estimated_taker_fee_usd: null,
+      total_estimated_exit_friction_bps: null,
+      total_estimated_exit_friction_usd: null,
+    };
+  }
+
+  const validTarget = targetBaseSize;
+  const eps = baseCoverageEpsilon(validTarget);
+  let remaining = validTarget;
   let filledBase = 0;
   let filledUsd = 0;
   let worstPrice: number | null = null;
   let levelsConsumed = 0;
+  let walkOverflowed = false;
 
   for (const [price, size] of sorted) {
-    if (remaining <= 1e-12) break;
+    if (remaining <= eps) break;
     const take = Math.min(remaining, size);
-    filledBase += take;
-    filledUsd += take * price;
-    remaining -= take;
+    const levelNotional = take * price;
+    const nextFilledBase = filledBase + take;
+    const nextFilledUsd = filledUsd + levelNotional;
+    if (
+      !Number.isFinite(levelNotional) ||
+      !Number.isFinite(nextFilledBase) ||
+      !Number.isFinite(nextFilledUsd)
+    ) {
+      walkOverflowed = true;
+      break;
+    }
+    filledBase = nextFilledBase;
+    filledUsd = nextFilledUsd;
+    remaining = Math.max(0, validTarget - filledBase);
     worstPrice = price;
     levelsConsumed += 1;
   }
 
-  const unfilledBase = Math.max(0, targetBaseSize - filledBase);
+  // M1A-2: Mid-walk arithmetic overflow must never be represented as an ordinary
+  // partial fill or zero-depth result.
+  if (walkOverflowed) {
+    return {
+      target_base_size: roundBaseMetric(validTarget),
+      filled_base_size: null,
+      unfilled_base_size: null,
+      coverage_pct: null,
+      unfilled_share_pct: null,
+      coverage_status: "UNAVAILABLE_ARITHMETIC_OVERFLOW",
+      coverage_trust_status: "UNAVAILABLE",
+      measurement_reason: "WALK_ARITHMETIC_OVERFLOW",
+      sanitized_subset_covers_position: false,
+      is_partial_fill: false,
+      cost_basis_scope: "UNAVAILABLE",
+      book_integrity_status: resolvedIntegrity,
+      discarded_invalid_levels_count: book.discardedInvalidCount,
+      discarded_levels_detected: book.discardsDetected,
+      duplicate_overflow_detected: book.overflowDetected,
+      sufficient_visible_depth: false,
+      vwap_close_price: null,
+      best_level_price: roundedBestLevel,
+      worst_filled_price: null,
+      levels_consumed: 0,
+      estimated_close_notional_usd: null,
+      unfilled_notional_usd_at_mark: null,
+      price_impact_vs_best_bps: null,
+      close_cost_vs_mid_bps: null,
+      close_cost_vs_mid_usd: null,
+      close_cost_vs_mark_bps: null,
+      close_cost_vs_mark_usd: null,
+      estimated_taker_fee_bps: takerFeeBps,
+      estimated_taker_fee_usd: null,
+      total_estimated_exit_friction_bps: null,
+      total_estimated_exit_friction_usd: null,
+    };
+  }
+
+  const rawUnfilledBase = Math.max(0, validTarget - filledBase);
+  const sanitizedSubsetSufficient =
+    validTarget > 0 && filledBase > 0 && rawUnfilledBase <= eps;
+  // Never report authoritative sufficient_visible_depth when closing-side liquidity was discarded/overflowed
+  const authoritativeSufficient =
+    sanitizedSubsetSufficient && !closingSideCorrupted;
+  const unfilledBase = sanitizedSubsetSufficient ? 0 : rawUnfilledBase;
+  const reportedFilledBase = sanitizedSubsetSufficient ? validTarget : filledBase;
   const coveragePct =
-    targetBaseSize > 0
-      ? roundTo(Math.min(100, (filledBase / targetBaseSize) * 100), 2)
-      : 0;
-  const sufficient = unfilledBase <= Math.max(1e-9, targetBaseSize * 1e-7);
-  const bestPrice = sorted[0]?.[0] ?? null;
-  const vwap = filledBase > 0 ? filledUsd / filledBase : null;
+    filledBase <= 0
+      ? 0
+      : sanitizedSubsetSufficient
+        ? 100
+        : computePartialCoveragePct(filledBase, validTarget);
+  const unfilledSharePct = sanitizedSubsetSufficient
+    ? 0
+    : filledBase <= 0
+      ? 100
+      : computePartialUnfilledSharePct(coveragePct);
+  const coverageTrustStatus: PerpsCoverageTrustStatus = closingSideCorrupted
+    ? "UNVERIFIED_SANITIZED_SUBSET"
+    : "AUTHORITATIVE_VISIBLE_BOOK";
+  const coverageStatus: PerpsCoverageStatus =
+    filledBase <= 0
+      ? "ZERO_DEPTH"
+      : closingSideCorrupted
+        ? "UNVERIFIED_SANITIZED_DEPTH"
+        : sanitizedSubsetSufficient
+          ? "FULL_DEPTH"
+          : "PARTIAL_DEPTH";
+  const measurementReason: PerpsMeasurementReasonCode = closingSideCorrupted
+    ? "SANITIZED_SUBSET_ONLY"
+    : "OK";
+  const isPartialFill = filledBase > 0 && !sanitizedSubsetSufficient;
+  const costBasisScope: PerpsCostBasisScope =
+    filledBase <= 0
+      ? "NO_FILL"
+      : closingSideCorrupted
+        ? "SANITIZED_SUBSET_ONLY"
+        : sanitizedSubsetSufficient
+          ? "FULL_POSITION"
+          : "FILLED_SLICE_ONLY";
+  const rawVwap = filledBase > 0 ? filledUsd / filledBase : null;
+  const vwap = rawVwap !== null && Number.isFinite(rawVwap) ? rawVwap : null;
 
   // Positive bps here always represents ADVERSE closing cost relative to benchmark.
   const adverseBps = (
     execPrice: number | null,
     refPrice: number | null,
   ): number | null => {
-    if (execPrice === null || refPrice === null || refPrice <= 0) return null;
-    const raw =
-      side === "long"
-        ? ((refPrice - execPrice) / refPrice) * 10_000
-        : ((execPrice - refPrice) / refPrice) * 10_000;
-    return roundTo(raw, 2);
+    if (
+      execPrice === null ||
+      refPrice === null ||
+      !Number.isFinite(execPrice) ||
+      !Number.isFinite(refPrice) ||
+      refPrice <= 0
+    ) {
+      return null;
+    }
+    const diff =
+      side === "long" ? refPrice - execPrice : execPrice - refPrice;
+    if (!Number.isFinite(diff)) return null;
+    const ratio = diff / refPrice;
+    if (!Number.isFinite(ratio)) return null;
+    return roundTo(ratio * 10_000, 2);
   };
 
   const impactVsBestBps = adverseBps(vwap, bestPrice);
-  const costVsMidBps = adverseBps(vwap, midPrice);
-  const costVsMarkBps = adverseBps(vwap, markPrice);
+  const costVsMidBps = adverseBps(vwap, effectiveMid);
+  const costVsMarkBps = adverseBps(vwap, validMarkInput);
 
   const refMidNotional =
-    midPrice !== null && filledBase > 0 ? filledBase * midPrice : null;
+    effectiveMid !== null && filledBase > 0 ? filledBase * effectiveMid : null;
   const costVsMidUsd =
-    refMidNotional !== null
+    refMidNotional !== null && Number.isFinite(refMidNotional)
       ? roundTo(
           side === "long"
             ? refMidNotional - filledUsd
@@ -244,9 +1569,12 @@ export function walkOrderBookForClose(params: {
         )
       : null;
 
-  const refMarkNotional = filledBase > 0 ? filledBase * markPrice : null;
+  const refMarkNotional =
+    validMarkInput !== null && filledBase > 0
+      ? filledBase * validMarkInput
+      : null;
   const costVsMarkUsd =
-    refMarkNotional !== null
+    refMarkNotional !== null && Number.isFinite(refMarkNotional)
       ? roundTo(
           side === "long"
             ? refMarkNotional - filledUsd
@@ -255,25 +1583,47 @@ export function walkOrderBookForClose(params: {
         )
       : null;
 
-  const takerFeeBps = roundTo(takerFeeRate * 10_000, 2);
-  const takerFeeUsd = roundTo(filledUsd * takerFeeRate, 2);
+  const takerFeeUsd =
+    validTakerFeeRate !== null ? roundTo(filledUsd * validTakerFeeRate, 2) : null;
   const totalFrictionBps =
-    costVsMidBps !== null ? roundTo(costVsMidBps + takerFeeBps, 2) : null;
+    costVsMidBps !== null && takerFeeBps !== null
+      ? roundTo(costVsMidBps + takerFeeBps, 2)
+      : null;
   const totalFrictionUsd =
-    costVsMidUsd !== null ? roundTo(costVsMidUsd + takerFeeUsd, 2) : null;
+    costVsMidUsd !== null && takerFeeUsd !== null
+      ? roundTo(costVsMidUsd + takerFeeUsd, 2)
+      : null;
+
+  const unfilledNotionalAtMark =
+    unfilledBase === 0
+      ? 0
+      : validMarkInput !== null
+        ? roundTo(unfilledBase * validMarkInput, 2)
+        : null;
 
   return {
-    target_base_size: roundTo(targetBaseSize, 6),
-    filled_base_size: roundTo(filledBase, 6),
-    unfilled_base_size: roundTo(unfilledBase, 6),
+    target_base_size: roundBaseMetric(validTarget),
+    filled_base_size: roundBaseMetric(reportedFilledBase),
+    unfilled_base_size: roundBaseMetric(unfilledBase),
     coverage_pct: coveragePct,
-    sufficient_visible_depth: sufficient,
-    vwap_close_price: vwap !== null ? roundTo(vwap, 6) : null,
-    best_level_price: bestPrice !== null ? roundTo(bestPrice, 6) : null,
-    worst_filled_price: worstPrice !== null ? roundTo(worstPrice, 6) : null,
+    unfilled_share_pct: unfilledSharePct,
+    coverage_status: coverageStatus,
+    coverage_trust_status: coverageTrustStatus,
+    measurement_reason: measurementReason,
+    sanitized_subset_covers_position: sanitizedSubsetSufficient,
+    is_partial_fill: isPartialFill,
+    cost_basis_scope: costBasisScope,
+    book_integrity_status: resolvedIntegrity,
+    discarded_invalid_levels_count: book.discardedInvalidCount,
+    discarded_levels_detected: book.discardsDetected,
+    duplicate_overflow_detected: book.overflowDetected,
+    sufficient_visible_depth: authoritativeSufficient,
+    vwap_close_price: vwap !== null ? roundBaseMetric(vwap) : null,
+    best_level_price: roundedBestLevel,
+    worst_filled_price: worstPrice !== null ? roundBaseMetric(worstPrice) : null,
     levels_consumed: levelsConsumed,
     estimated_close_notional_usd: roundTo(filledUsd, 2),
-    unfilled_notional_usd_at_mark: roundTo(unfilledBase * markPrice, 2),
+    unfilled_notional_usd_at_mark: unfilledNotionalAtMark,
     price_impact_vs_best_bps: impactVsBestBps,
     close_cost_vs_mid_bps: costVsMidBps,
     close_cost_vs_mid_usd: costVsMidUsd,
@@ -286,14 +1636,24 @@ export function walkOrderBookForClose(params: {
   };
 }
 
-function computeDepthLadder(params: {
+function computeDepthLadderFromNormalized(params: {
   side: "long" | "short";
-  levels: readonly PhoenixOrderbookLevel[];
-  midPrice: number;
-  targetNotionalUsd: number;
+  book: NormalizedSideBook;
+  midPrice: number | null;
+  targetBaseSize: number;
 }): DepthBandMetric[] {
-  const { side, levels, midPrice, targetNotionalUsd } = params;
-  const bands: Array<{ label: string; maxBps: number | null }> = [
+  const { side, book, midPrice, targetBaseSize } = params;
+  const normalized = book.levels;
+  const hasValidTarget =
+    Number.isFinite(targetBaseSize) && targetBaseSize > 0;
+  const validTarget = hasValidTarget ? targetBaseSize : 0;
+  const eps = baseCoverageEpsilon(validTarget);
+  const validMid =
+    midPrice !== null && Number.isFinite(midPrice) && midPrice > 0
+      ? midPrice
+      : null;
+
+  const allBands: Array<{ label: string; maxBps: number | null }> = [
     { label: "Within 10 bps of mid", maxBps: 10 },
     { label: "Within 25 bps of mid", maxBps: 25 },
     { label: "Within 50 bps of mid", maxBps: 50 },
@@ -301,88 +1661,216 @@ function computeDepthLadder(params: {
     { label: "Within 250 bps of mid", maxBps: 250 },
     { label: "Full Visible Closing Book", maxBps: null },
   ];
+  const bands =
+    validMid !== null ? allBands : allBands.filter((b) => b.maxBps === null);
 
   return bands.map(({ label, maxBps }) => {
     let base = 0;
     let usd = 0;
+    let baseOverflowed = false;
+    let usdOverflowed = false;
     let count = 0;
-    for (const [price, size] of levels) {
-      if (price <= 0 || size <= 0) continue;
-      const distBps =
-        side === "long"
-          ? ((midPrice - price) / midPrice) * 10_000
-          : ((price - midPrice) / midPrice) * 10_000;
-      if (maxBps === null || distBps <= maxBps) {
-        base += size;
-        usd += price * size;
-        count += 1;
+    for (const [price, size] of normalized) {
+      let include = false;
+      if (maxBps === null) {
+        include = true;
+      } else if (validMid !== null) {
+        const diff = side === "long" ? validMid - price : price - validMid;
+        const distBps = Number.isFinite(diff)
+          ? (diff / validMid) * 10_000
+          : Number.POSITIVE_INFINITY;
+        if (Number.isFinite(distBps) && distBps <= maxBps) {
+          include = true;
+        }
       }
+      if (!include) continue;
+
+      if (!baseOverflowed) {
+        const nextBase = base + size;
+        if (!Number.isFinite(nextBase)) {
+          baseOverflowed = true;
+        } else {
+          base = nextBase;
+        }
+      }
+      if (!usdOverflowed) {
+        const levelUsd = price * size;
+        const nextUsd = usd + levelUsd;
+        if (!Number.isFinite(levelUsd) || !Number.isFinite(nextUsd)) {
+          usdOverflowed = true;
+        } else {
+          usd = nextUsd;
+        }
+      }
+      count += 1;
     }
+    // Invalid/overflowed target or base accumulation overflow -> unavailable (`null`),
+    // never measured zero or 100%.
+    const coversPct: number | null =
+      !hasValidTarget || baseOverflowed
+        ? null
+        : base <= 0
+          ? 0
+          : base >= validTarget - eps
+            ? 100
+            : computePartialCoveragePct(base, validTarget);
     return {
       band_label: label,
       max_bps_from_mid: maxBps,
-      base_size: roundTo(base, 4),
-      notional_usd: roundTo(usd, 2),
+      base_size: baseOverflowed ? null : roundDepthBase(base),
+      notional_usd: usdOverflowed ? null : roundTo(usd, 2),
       levels_count: count,
-      covers_position_pct:
-        targetNotionalUsd > 0
-          ? roundTo(Math.min(9999, (usd / targetNotionalUsd) * 100), 1)
-          : 0,
+      covers_position_pct: coversPct,
+      is_sanitized_subset: book.discardsDetected || book.overflowDetected,
     };
   });
 }
 
-function computeOrderbookConcentration(params: {
+function computeConcentrationFromNormalized(params: {
   side: "long" | "short";
-  levels: readonly PhoenixOrderbookLevel[];
-  targetNotionalUsd: number;
+  book: NormalizedSideBook;
+  targetBaseSize: number;
 }): OrderbookConcentrationMetrics {
-  const { side, levels, targetNotionalUsd } = params;
+  const { side, book, targetBaseSize } = params;
   const closingSide = side === "long" ? "bids" : "asks";
-  const levelUsd = levels
-    .filter(([p, s]) => p > 0 && s > 0)
-    .map(([p, s]) => p * s);
-  const totalUsd = levelUsd.reduce((a, b) => a + b, 0);
-  const sortedByUsd = [...levelUsd].sort((a, b) => b - a);
+  const normalized = book.levels;
+  const hasValidTarget =
+    Number.isFinite(targetBaseSize) && targetBaseSize > 0;
+  const validTarget = hasValidTarget ? targetBaseSize : 0;
 
-  const top1 = sortedByUsd[0] ?? 0;
-  const top3 = sortedByUsd.slice(0, 3).reduce((a, b) => a + b, 0);
-  const top5 = sortedByUsd.slice(0, 5).reduce((a, b) => a + b, 0);
+  let totalBaseAccum = 0;
+  let totalBaseOverflowed = false;
+  const levelUsd: number[] = [];
+  let levelUsdOverflowed = false;
+  let totalUsdAccum = 0;
+  let totalUsdOverflowed = false;
 
-  const top1Pct = totalUsd > 0 ? roundTo((top1 / totalUsd) * 100, 1) : 0;
-  const top3Pct = totalUsd > 0 ? roundTo((top3 / totalUsd) * 100, 1) : 0;
-  const top5Pct = totalUsd > 0 ? roundTo((top5 / totalUsd) * 100, 1) : 0;
+  for (const [price, size] of normalized) {
+    if (!totalBaseOverflowed) {
+      const nextBase = totalBaseAccum + size;
+      if (!Number.isFinite(nextBase)) {
+        totalBaseOverflowed = true;
+      } else {
+        totalBaseAccum = nextBase;
+      }
+    }
+    const prodUsd = price * size;
+    if (!Number.isFinite(prodUsd)) {
+      levelUsdOverflowed = true;
+      totalUsdOverflowed = true;
+    } else {
+      levelUsd.push(prodUsd);
+      if (!totalUsdOverflowed) {
+        const nextUsd = totalUsdAccum + prodUsd;
+        if (!Number.isFinite(nextUsd)) {
+          totalUsdOverflowed = true;
+        } else {
+          totalUsdAccum = nextUsd;
+        }
+      }
+    }
+  }
+
+  const totalBase: number | null = totalBaseOverflowed
+    ? null
+    : roundBaseMetric(totalBaseAccum);
+  const totalUsd: number | null =
+    levelUsdOverflowed || totalUsdOverflowed ? null : roundTo(totalUsdAccum, 2);
+
+  const sortedByUsd = levelUsdOverflowed
+    ? []
+    : [...levelUsd].sort((a, b) => b - a);
+
+  const sumTopK = (k: number): number | null => {
+    if (levelUsdOverflowed) return null;
+    if (sortedByUsd.length === 0) return 0;
+    let sum = 0;
+    const limit = Math.min(k, sortedByUsd.length);
+    for (let i = 0; i < limit; i += 1) {
+      const next = sum + sortedByUsd[i]!;
+      if (!Number.isFinite(next)) return null;
+      sum = next;
+    }
+    return roundTo(sum, 2);
+  };
+
+  const top1 = sumTopK(1);
+  const top3 = sumTopK(3);
+  const top5 = sumTopK(5);
+
+  const computeSharePct = (topVal: number | null): number | null => {
+    if (normalized.length === 0) return 0;
+    if (totalUsd === null || totalUsd <= 0 || topVal === null) return null;
+    const rawPct = (topVal / totalUsd) * 100;
+    return Number.isFinite(rawPct) ? roundTo(rawPct, 1) : null;
+  };
+
+  const top1Pct = computeSharePct(top1);
+  const top3Pct = computeSharePct(top3);
+  const top5Pct = computeSharePct(top5);
+
+  const eps = baseCoverageEpsilon(validTarget);
+  // Only evaluate target-based insufficiency when targetBaseSize is valid; an
+  // invalid/overflowed target must never misclassify a healthy book as THIN_BOOK.
+  const insufficientDepth =
+    hasValidTarget &&
+    !totalBaseOverflowed &&
+    (totalBaseAccum <= 0 || totalBaseAccum < validTarget - eps);
+
   const posShare =
-    totalUsd > 0 ? roundTo((targetNotionalUsd / totalUsd) * 100, 2) : null;
+    hasValidTarget && !totalBaseOverflowed && totalBaseAccum > 0
+      ? roundTo((validTarget / totalBaseAccum) * 100, 2)
+      : null;
+
+  const closingSideCorrupted = book.discardsDetected || book.overflowDetected;
+  const sanitizedSuffix = closingSideCorrupted
+    ? ` (Computed over sanitized subset only — ${fmtCountOpt(book.discardedInvalidCount)} corrupted/invalid ${closingSide} level(s) were discarded.)`
+    : "";
+  const targetUnavailableSuffix = !hasValidTarget
+    ? " (Position coverage comparison unavailable: requested target base size is invalid or overflowed.)"
+    : "";
 
   let classification: OrderbookConcentrationMetrics["classification"];
   let rationale: string;
 
-  if (levels.length < 5 || totalUsd < targetNotionalUsd) {
+  if (normalized.length === 0 || insufficientDepth) {
     classification = "THIN_BOOK";
-    rationale = `Visible ${closingSide} book contains ${levels.length} active levels ($${roundTo(totalUsd, 2).toLocaleString("en-US")}), which is thin relative to the requested position size.`;
+    rationale =
+      normalized.length === 0
+        ? `Visible ${closingSide} book contains 0 aggregated level(s) (0 base units / $0).${sanitizedSuffix}${targetUnavailableSuffix}`
+        : `Visible ${closingSide} book contains ${normalized.length} aggregated level(s) (${fmtBaseOpt(totalBase)} base units / ${fmtUsdOpt(totalUsd)}), which is insufficient to cover the requested ${fmtBaseOpt(roundBaseMetric(validTarget))} base-unit position.${sanitizedSuffix}`;
+  } else if (
+    top1Pct === null ||
+    top3Pct === null ||
+    totalUsd === null ||
+    totalBase === null
+  ) {
+    classification = "UNAVAILABLE_NUMERIC_OVERFLOW";
+    rationale = `Concentration measurement unavailable: visible ${closingSide} book spans ${normalized.length} level(s), but cumulative base/USD depth or top-level share arithmetic overflowed finite numeric bounds (not a measured high-concentration breach).${sanitizedSuffix}${targetUnavailableSuffix}`;
   } else if (top1Pct >= 35 || top3Pct >= 65) {
     classification = "HIGH_TOP_LEVEL_CONCENTRATION";
-    rationale = `Top 3 price levels account for ${top3Pct}% of total visible ${closingSide} depth (largest single level: ${top1Pct}%). If a single resting liquidity provider cancels, available exit depth could shrink sharply.`;
+    rationale = `Top 3 price levels account for ${top3Pct}% of total visible ${closingSide} depth (largest single level: ${top1Pct}%). If a single resting liquidity provider cancels, available exit depth could shrink sharply.${sanitizedSuffix}${targetUnavailableSuffix}`;
   } else if (top3Pct >= 40) {
     classification = "MODERATE_CONCENTRATION";
-    rationale = `Top 3 price levels represent ${top3Pct}% of visible ${closingSide} depth across ${levels.length} levels — moderate concentration among key resting price tiers.`;
+    rationale = `Top 3 price levels represent ${top3Pct}% of visible ${closingSide} depth across ${normalized.length} levels — moderate concentration among key resting price tiers.${sanitizedSuffix}${targetUnavailableSuffix}`;
   } else {
     classification = "DISPERSED_BOOK";
-    rationale = `Visible ${closingSide} liquidity is distributed across ${levels.length} price levels (top 3 levels hold ${top3Pct}% of visible depth).`;
+    rationale = `Visible ${closingSide} liquidity is distributed across ${normalized.length} price levels (top 3 levels hold ${top3Pct}% of visible depth).${sanitizedSuffix}${targetUnavailableSuffix}`;
   }
 
   return {
     closing_side: closingSide,
-    visible_levels_count: levels.length,
-    total_visible_closing_depth_usd: roundTo(totalUsd, 2),
-    top_1_level_usd: roundTo(top1, 2),
+    visible_levels_count: normalized.length,
+    total_visible_closing_base: totalBase,
+    total_visible_closing_depth_usd: totalUsd,
+    top_1_level_usd: top1,
     top_1_level_share_pct: top1Pct,
-    top_3_levels_usd: roundTo(top3, 2),
+    top_3_levels_usd: top3,
     top_3_levels_share_pct: top3Pct,
-    top_5_levels_usd: roundTo(top5, 2),
+    top_5_levels_usd: top5,
     top_5_levels_share_pct: top5Pct,
     position_share_of_visible_book_pct: posShare,
+    is_sanitized_subset: closingSideCorrupted,
     classification,
     rationale,
   };
@@ -398,61 +1886,220 @@ export function evaluatePerpsExitResilience(
   snapshot: PerpsMarketSnapshot,
 ): PerpsExitAssessmentResult {
   const req = PerpsExitAssessmentRequestSchema.parse(rawReq);
-  const markPrice = snapshot.mark_price;
-  const entryPrice = req.entry_price ?? markPrice;
+  const rawMarkPrice = snapshot.mark_price;
+  const markPriceValid = Number.isFinite(rawMarkPrice) && rawMarkPrice > 0;
+  const validMarkPrice = markPriceValid ? rawMarkPrice : null;
+  const markPriceReason: "OK" | "INVALID_MARK_PRICE" = markPriceValid
+    ? "OK"
+    : "INVALID_MARK_PRICE";
   const entryAssumedMark = req.entry_price === undefined;
-  const baseSize = req.notional_usd / markPrice;
+  const validEntryPrice =
+    req.entry_price !== undefined ? req.entry_price : validMarkPrice;
+  const roundedEntryPrice =
+    validEntryPrice !== null ? roundTo(validEntryPrice, 6) : null;
+  const rawBaseSize =
+    validMarkPrice !== null ? req.notional_usd / validMarkPrice : Number.NaN;
+  const baseSizeOverflowed =
+    !markPriceValid || !Number.isFinite(rawBaseSize) || rawBaseSize <= 0;
+  const baseSize = baseSizeOverflowed ? Number.NaN : rawBaseSize;
+  const baseSizeReason:
+    | "OK"
+    | "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+    | "INVALID_MARK_PRICE" = !markPriceValid
+    ? "INVALID_MARK_PRICE"
+    : baseSizeOverflowed
+      ? "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+      : "OK";
 
   // Resolve collateral & leverage cleanly with explicit assumption disclosure
   let collateralUsd: number;
-  let impliedLeverage: number;
+  let impliedLeverage: number | null;
+  let impliedLeverageReason: "OK" | "IMPLIED_LEVERAGE_OVERFLOW" = "OK";
   let collateralNote: string;
 
   if (req.collateral_usd !== undefined) {
     collateralUsd = req.collateral_usd;
-    impliedLeverage = roundTo(req.notional_usd / collateralUsd, 2);
-    collateralNote = `User-specified collateral ($${roundTo(collateralUsd, 2).toLocaleString("en-US")} USDC; implied ${impliedLeverage}x leverage).`;
+    const rawImpliedLev = req.notional_usd / collateralUsd;
+    const roundedLev =
+      Number.isFinite(rawImpliedLev) && rawImpliedLev > 0
+        ? roundTo(rawImpliedLev, 2)
+        : null;
+    if (roundedLev === null || roundedLev <= 0) {
+      impliedLeverage = null;
+      impliedLeverageReason = "IMPLIED_LEVERAGE_OVERFLOW";
+      collateralNote = `User-specified collateral (${fmtUsdOpt(roundTo(collateralUsd, 2))} USDC; implied leverage unavailable due to arithmetic overflow).`;
+    } else {
+      impliedLeverage = roundedLev;
+      collateralNote = `User-specified collateral (${fmtUsdOpt(roundTo(collateralUsd, 2))} USDC; implied ${impliedLeverage}x leverage).`;
+    }
   } else if (req.leverage !== undefined) {
-    impliedLeverage = roundTo(req.leverage, 2);
-    collateralUsd = roundTo(req.notional_usd / req.leverage, 2);
+    impliedLeverage = roundTo(req.leverage, 2) ?? req.leverage;
+    collateralUsd = roundTo(req.notional_usd / req.leverage, 2) ?? req.notional_usd;
     collateralNote = `Derived from user-specified ${impliedLeverage}x leverage ($${collateralUsd.toLocaleString("en-US")} illustrative USDC collateral).`;
   } else {
     impliedLeverage = 1;
-    collateralUsd = roundTo(req.notional_usd, 2);
+    collateralUsd = roundTo(req.notional_usd, 2) ?? req.notional_usd;
     collateralNote =
       "No collateral or leverage supplied; defaulted to 1.0x fully collateralized hypothetical baseline.";
   }
 
-  const currentUnrealizedPnl = roundTo(
-    req.side === "long"
-      ? (markPrice - entryPrice) * baseSize
-      : (entryPrice - markPrice) * baseSize,
-    2,
+  const rawPriceDiff =
+    validMarkPrice !== null && validEntryPrice !== null
+      ? req.side === "long"
+        ? validMarkPrice - validEntryPrice
+        : validEntryPrice - validMarkPrice
+      : Number.NaN;
+  const currentUnrealizedPnl =
+    !baseSizeOverflowed && Number.isFinite(rawPriceDiff)
+      ? roundTo(rawPriceDiff * baseSize, 2)
+      : null;
+
+  // Defensive public-boundary normalization (performed ONCE per side),
+  // propagating client-side sanitization diagnostics conservatively without
+  // double-counting, without fabricating zero side counts for aggregate-only
+  // legacy diagnostics, and without dropping prior counts on safe-int overflow.
+  const priorSanitization = snapshot.orderbook_sanitization;
+  const resolvedPrior = resolvePriorPerSideOverflow(priorSanitization);
+
+  const engineBidNorm = normalizeOrderbookLevelsWithDiagnostics(
+    snapshot.bids,
+    "bids",
+  );
+  const engineAskNorm = normalizeOrderbookLevelsWithDiagnostics(
+    snapshot.asks,
+    "asks",
   );
 
-  const closingLevels = req.side === "long" ? snapshot.bids : snapshot.asks;
-  const effectiveMid = snapshot.mid_price ?? markPrice;
+  const resolvedDiscards = resolveOrderbookDiscardedLevels(
+    priorSanitization,
+    engineBidNorm.discarded_invalid_levels_count,
+    engineAskNorm.discarded_invalid_levels_count,
+  );
 
-  const baseWalk = walkOrderBookForClose({
+  const bidsBook: NormalizedSideBook = {
+    [NORMALIZED_BOOK_BRAND]: true,
+    side: "bids",
+    levels: engineBidNorm.levels,
+    discardedInvalidCount: resolvedDiscards.discarded_bid_levels_count,
+    discardsDetected: resolvedDiscards.bid_discards_detected,
+    overflowDetected:
+      resolvedPrior.priorBidOverflowDetected || engineBidNorm.overflow_detected,
+    overflowPricesCount:
+      resolvedPrior.priorBidOverflowPrices === null
+        ? null
+        : safeAddNonNegativeInts(
+            resolvedPrior.priorBidOverflowPrices,
+            engineBidNorm.overflow_prices_count,
+          ),
+  };
+  const asksBook: NormalizedSideBook = {
+    [NORMALIZED_BOOK_BRAND]: true,
+    side: "asks",
+    levels: engineAskNorm.levels,
+    discardedInvalidCount: resolvedDiscards.discarded_ask_levels_count,
+    discardsDetected: resolvedDiscards.ask_discards_detected,
+    overflowDetected:
+      resolvedPrior.priorAskOverflowDetected || engineAskNorm.overflow_detected,
+    overflowPricesCount:
+      resolvedPrior.priorAskOverflowPrices === null
+        ? null
+        : safeAddNonNegativeInts(
+            resolvedPrior.priorAskOverflowPrices,
+            engineAskNorm.overflow_prices_count,
+          ),
+  };
+
+  const totalOverflowPricesCount =
+    resolvedPrior.priorAggregateOverflowPrices === null
+      ? null
+      : safeAddNonNegativeInts(
+          resolvedPrior.priorAggregateOverflowPrices,
+          engineBidNorm.overflow_prices_count,
+          engineAskNorm.overflow_prices_count,
+        );
+
+  const orderbookSanitization: OrderbookSanitizationSummary = {
+    discarded_bid_levels_count: resolvedDiscards.discarded_bid_levels_count,
+    discarded_ask_levels_count: resolvedDiscards.discarded_ask_levels_count,
+    discarded_invalid_levels_count:
+      resolvedDiscards.discarded_invalid_levels_count,
+    discarded_levels_detected: resolvedDiscards.discarded_levels_detected,
+    discarded_count_status: resolvedDiscards.discarded_count_status,
+    duplicate_overflow_detected:
+      Boolean(priorSanitization?.duplicate_overflow_detected) ||
+      bidsBook.overflowDetected ||
+      asksBook.overflowDetected,
+    bid_overflow_detected: bidsBook.overflowDetected,
+    ask_overflow_detected: asksBook.overflowDetected,
+    overflow_prices_count: totalOverflowPricesCount,
+    bid_overflow_prices_count: bidsBook.overflowPricesCount,
+    ask_overflow_prices_count: asksBook.overflowPricesCount,
+  };
+  const hasSanitizationIssues =
+    orderbookSanitization.discarded_levels_detected === true ||
+    orderbookSanitization.discarded_invalid_levels_count === null ||
+    orderbookSanitization.discarded_invalid_levels_count > 0 ||
+    orderbookSanitization.duplicate_overflow_detected;
+
+  const topOfBook = computeTopOfBookMetrics(
+    bidsBook.levels,
+    asksBook.levels,
+    orderbookSanitization,
+  );
+  const bestBid = topOfBook.best_bid;
+  const bestAsk = topOfBook.best_ask;
+  const bookIntegrityStatus = topOfBook.book_integrity_status;
+  const isCrossedOrLocked = bookIntegrityStatus === "CROSSED_OR_LOCKED";
+  const isDegradedSanitized = bookIntegrityStatus === "DEGRADED_SANITIZED";
+  const rawMidPrice = topOfBook.raw_mid_price;
+  const guardedMidPrice = topOfBook.display_mid_price;
+  const guardedSpreadBps = topOfBook.spread_bps;
+
+  const closingBook = req.side === "long" ? bidsBook : asksBook;
+  const oppositeBook = req.side === "long" ? asksBook : bidsBook;
+  const closingLevels = closingBook.levels;
+  const closingSideCorrupted =
+    closingBook.discardsDetected || closingBook.overflowDetected;
+  const oppositeSideCorrupted =
+    oppositeBook.discardsDetected || oppositeBook.overflowDetected;
+  const closingSideDepthIntegrity: PerpsExitAssessmentResult["market_context"]["closing_side_depth_integrity"] =
+    closingSideCorrupted
+      ? "UNVERIFIED_SANITIZED_SUBSET"
+      : "COMPLETE_VISIBLE_BOOK";
+
+  const targetInvalidReasonForEval:
+    | "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+    | "INVALID_MARK_PRICE"
+    | undefined = !markPriceValid
+    ? "INVALID_MARK_PRICE"
+    : baseSizeOverflowed
+      ? "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+      : undefined;
+
+  // Keep mid-relative calculations strictly null whenever no valid two-sided mid exists
+  // (CROSSED_OR_LOCKED, ONE_SIDED, or EMPTY) — never silently substitute markPrice as mid.
+  const baseWalk = walkNormalizedOrderBook({
     side: req.side,
-    levels: closingLevels,
+    book: closingBook,
     targetBaseSize: baseSize,
-    midPrice: snapshot.mid_price,
-    markPrice,
+    midPrice: rawMidPrice,
+    markPrice: validMarkPrice,
     takerFeeRate: snapshot.risk_parameters.taker_fee_rate,
+    bookIntegrityStatus,
+    targetInvalidReason: targetInvalidReasonForEval,
   });
 
-  const depthLadder = computeDepthLadder({
+  const depthLadder = computeDepthLadderFromNormalized({
     side: req.side,
-    levels: closingLevels,
-    midPrice: effectiveMid,
-    targetNotionalUsd: req.notional_usd,
+    book: closingBook,
+    midPrice: rawMidPrice,
+    targetBaseSize: baseSize,
   });
 
-  const concentration = computeOrderbookConcentration({
+  const concentration = computeConcentrationFromNormalized({
     side: req.side,
-    levels: closingLevels,
-    targetNotionalUsd: req.notional_usd,
+    book: closingBook,
+    targetBaseSize: baseSize,
   });
 
   // Position-size sensitivity curve across 0.25x .. 4x hypothetical sizes
@@ -466,21 +2113,38 @@ export function evaluatePerpsExitResilience(
   const sizeCurve: SizeSensitivityPoint[] = multipliers.map(
     ({ label, mult }) => {
       const scaledNotional = roundTo(req.notional_usd * mult, 2);
-      const scaledBase = baseSize * mult;
-      const w = walkOrderBookForClose({
+      const rawScaledBase = !baseSizeOverflowed ? baseSize * mult : Number.NaN;
+      const scaledBaseInvalid =
+        baseSizeOverflowed || !Number.isFinite(rawScaledBase) || rawScaledBase <= 0;
+      const w = walkNormalizedOrderBook({
         side: req.side,
-        levels: closingLevels,
-        targetBaseSize: scaledBase,
-        midPrice: snapshot.mid_price,
-        markPrice,
+        book: closingBook,
+        targetBaseSize: scaledBaseInvalid ? Number.NaN : rawScaledBase,
+        midPrice: rawMidPrice,
+        markPrice: validMarkPrice,
         takerFeeRate: snapshot.risk_parameters.taker_fee_rate,
+        bookIntegrityStatus,
+        targetInvalidReason: scaledBaseInvalid
+          ? (targetInvalidReasonForEval ?? "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW")
+          : undefined,
       });
+      const isMeasurementUnavailable =
+        w.coverage_status === "UNAVAILABLE_INVALID_TARGET" ||
+        w.coverage_status === "UNAVAILABLE_ARITHMETIC_OVERFLOW";
       return {
         multiplier_label: label,
         multiplier: mult,
         notional_usd: scaledNotional,
-        base_size: roundTo(scaledBase, 4),
+        base_size: !scaledBaseInvalid ? roundDepthBase(rawScaledBase) : null,
         coverage_pct: w.coverage_pct,
+        unfilled_share_pct: w.unfilled_share_pct,
+        coverage_status: w.coverage_status,
+        coverage_trust_status: w.coverage_trust_status,
+        measurement_reason: w.measurement_reason,
+        sanitized_subset_covers_position: w.sanitized_subset_covers_position,
+        is_book_exhausted:
+          !isMeasurementUnavailable && !w.sanitized_subset_covers_position,
+        cost_basis_scope: w.cost_basis_scope,
         sufficient_visible_depth: w.sufficient_visible_depth,
         vwap_close_price: w.vwap_close_price,
         close_cost_vs_mid_bps: w.close_cost_vs_mid_bps,
@@ -519,8 +2183,9 @@ export function evaluatePerpsExitResilience(
     },
   ];
 
+  const rawMmrPct = snapshot.risk_parameters.implied_single_position_mmr_pct;
   const mmrFraction =
-    snapshot.risk_parameters.implied_single_position_mmr_pct / 100;
+    rawMmrPct !== null && Number.isFinite(rawMmrPct) ? rawMmrPct / 100 : null;
 
   const stressScenarios: StressScenarioResult[] = stressSpecs.map((spec) => {
     const priceFactor =
@@ -529,42 +2194,130 @@ export function evaluatePerpsExitResilience(
         : 1 + spec.priceShockPct / 100;
     const depthFactor = 1 - spec.depthHaircutPct / 100;
 
-    const stressedMark = roundTo(markPrice * priceFactor, 6);
-    const stressedMid = roundTo(effectiveMid * priceFactor, 6);
-    const stressedLevels: PhoenixOrderbookLevel[] = closingLevels.map(
-      ([p, s]) => [p * priceFactor, s * depthFactor],
+    const rawStressedMark =
+      validMarkPrice !== null ? validMarkPrice * priceFactor : Number.NaN;
+    const stressedMarkValid =
+      Number.isFinite(rawStressedMark) && rawStressedMark > 0;
+    const stressedMark = stressedMarkValid
+      ? roundTo(rawStressedMark, 6)
+      : null;
+    const rawStressedMid =
+      rawMidPrice !== null ? rawMidPrice * priceFactor : null;
+    const stressedMid =
+      rawStressedMid !== null &&
+      Number.isFinite(rawStressedMid) &&
+      rawStressedMid > 0
+        ? rawStressedMid
+        : null;
+    const scaledResult = scaleNormalizedSideBook(
+      closingBook,
+      priceFactor,
+      depthFactor,
     );
 
-    const walk = walkOrderBookForClose({
-      side: req.side,
-      levels: stressedLevels,
-      targetBaseSize: baseSize,
-      midPrice: stressedMid,
-      markPrice: stressedMark,
-      takerFeeRate: snapshot.risk_parameters.taker_fee_rate,
-    });
+    let stressedCoveragePct: number | null;
+    let stressedCoverageStatus: PerpsCoverageStatus;
+    let stressedCoverageTrustStatus: PerpsCoverageTrustStatus;
+    let stressedMeasurementReason: PerpsMeasurementReasonCode;
+    let stressedSufficient: boolean;
+    let stressedVwap: number | null;
+    let stressedCloseCostVsMidBps: number | null;
+    let stressedTotalFrictionUsd: number | null;
 
-    const stressedNotional = roundTo(baseSize * stressedMark, 2);
-    const stressedPnl = roundTo(
-      req.side === "long"
-        ? (stressedMark - entryPrice) * baseSize
-        : (entryPrice - stressedMark) * baseSize,
-      2,
-    );
-    const stressedEquity = roundTo(collateralUsd + stressedPnl, 2);
-    const estMmUsd = roundTo(stressedNotional * mmrFraction, 2);
-    const bufferUsd = roundTo(stressedEquity - estMmUsd, 2);
+    if (!markPriceValid || baseSizeOverflowed) {
+      stressedCoveragePct = null;
+      stressedCoverageStatus = "UNAVAILABLE_INVALID_TARGET";
+      stressedCoverageTrustStatus = "UNAVAILABLE";
+      stressedMeasurementReason = !markPriceValid
+        ? "INVALID_MARK_PRICE"
+        : "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW";
+      stressedSufficient = false;
+      stressedVwap = null;
+      stressedCloseCostVsMidBps = null;
+      stressedTotalFrictionUsd = null;
+    } else if (scaledResult.scalingInvalidInput) {
+      stressedCoveragePct = null;
+      stressedCoverageStatus = "UNAVAILABLE_ARITHMETIC_OVERFLOW";
+      stressedCoverageTrustStatus = "UNAVAILABLE";
+      stressedMeasurementReason = "STRESS_SCALING_INVALID_INPUT";
+      stressedSufficient = false;
+      stressedVwap = null;
+      stressedCloseCostVsMidBps = null;
+      stressedTotalFrictionUsd = null;
+    } else if (
+      scaledResult.scalingOverflowDetected ||
+      !stressedMarkValid ||
+      stressedMark === null
+    ) {
+      // M1A-5: Stress price/size scaling overflow invalidates an authoritative
+      // stressed walk — never drop overflowed levels and report genuine zero depth.
+      stressedCoveragePct = null;
+      stressedCoverageStatus = "UNAVAILABLE_ARITHMETIC_OVERFLOW";
+      stressedCoverageTrustStatus = "UNAVAILABLE";
+      stressedMeasurementReason = "STRESS_SCALING_OVERFLOW";
+      stressedSufficient = false;
+      stressedVwap = null;
+      stressedCloseCostVsMidBps = null;
+      stressedTotalFrictionUsd = null;
+    } else {
+      const walk = walkNormalizedOrderBook({
+        side: req.side,
+        book: scaledResult.book,
+        targetBaseSize: baseSize,
+        midPrice: stressedMid,
+        markPrice: stressedMark,
+        takerFeeRate: snapshot.risk_parameters.taker_fee_rate,
+        bookIntegrityStatus,
+      });
+      stressedCoveragePct = walk.coverage_pct;
+      stressedCoverageStatus = walk.coverage_status;
+      stressedCoverageTrustStatus = walk.coverage_trust_status;
+      stressedMeasurementReason = walk.measurement_reason;
+      stressedSufficient = walk.sufficient_visible_depth;
+      stressedVwap = walk.vwap_close_price;
+      stressedCloseCostVsMidBps = walk.close_cost_vs_mid_bps;
+      stressedTotalFrictionUsd = walk.total_estimated_exit_friction_usd;
+    }
+
+    const stressedNotional =
+      !baseSizeOverflowed && stressedMark !== null
+        ? roundTo(baseSize * stressedMark, 2)
+        : null;
+    const rawStressedDiff =
+      stressedMark !== null && validEntryPrice !== null
+        ? req.side === "long"
+          ? stressedMark - validEntryPrice
+          : validEntryPrice - stressedMark
+        : null;
+    const stressedPnl =
+      !baseSizeOverflowed &&
+      rawStressedDiff !== null &&
+      Number.isFinite(rawStressedDiff)
+        ? roundTo(rawStressedDiff * baseSize, 2)
+        : null;
+    const stressedEquity =
+      stressedPnl !== null ? roundTo(collateralUsd + stressedPnl, 2) : null;
+    const estMmUsd =
+      stressedNotional !== null && mmrFraction !== null
+        ? roundTo(stressedNotional * mmrFraction, 2)
+        : null;
+    const bufferUsd =
+      stressedEquity !== null && estMmUsd !== null
+        ? roundTo(stressedEquity - estMmUsd, 2)
+        : null;
     const bufferPctNotional =
-      stressedNotional > 0
-        ? roundTo((bufferUsd / stressedNotional) * 100, 2)
-        : 0;
+      bufferUsd === null || stressedNotional === null || stressedNotional <= 0
+        ? null
+        : roundTo((bufferUsd / stressedNotional) * 100, 2);
 
     const mmStatus: StressScenarioResult["illustrative_maintenance_margin"]["status"] =
-      bufferUsd <= 0
-        ? "BELOW_ILLUSTRATIVE_MM"
-        : bufferPctNotional < 3
-          ? "NEAR_ILLUSTRATIVE_MM"
-          : "ABOVE_ILLUSTRATIVE_MM";
+      bufferUsd === null || bufferPctNotional === null
+        ? "UNAVAILABLE"
+        : bufferUsd <= 0
+          ? "BELOW_ILLUSTRATIVE_MM"
+          : bufferPctNotional < 3
+            ? "NEAR_ILLUSTRATIVE_MM"
+            : "ABOVE_ILLUSTRATIVE_MM";
 
     return {
       scenario_id: spec.id,
@@ -578,11 +2331,14 @@ export function evaluatePerpsExitResilience(
       stressed_mark_price: stressedMark,
       stressed_position_notional_usd: stressedNotional,
       stressed_unrealized_pnl_usd: stressedPnl,
-      stressed_coverage_pct: walk.coverage_pct,
-      stressed_sufficient_visible_depth: walk.sufficient_visible_depth,
-      stressed_vwap_close_price: walk.vwap_close_price,
-      stressed_close_cost_vs_mid_bps: walk.close_cost_vs_mid_bps,
-      stressed_total_exit_friction_usd: walk.total_estimated_exit_friction_usd,
+      stressed_coverage_pct: stressedCoveragePct,
+      stressed_coverage_status: stressedCoverageStatus,
+      stressed_coverage_trust_status: stressedCoverageTrustStatus,
+      stressed_measurement_reason: stressedMeasurementReason,
+      stressed_sufficient_visible_depth: stressedSufficient,
+      stressed_vwap_close_price: stressedVwap,
+      stressed_close_cost_vs_mid_bps: stressedCloseCostVsMidBps,
+      stressed_total_exit_friction_usd: stressedTotalFrictionUsd,
       stressed_estimated_equity_usd: stressedEquity,
       illustrative_maintenance_margin: {
         single_position_illustrative_only: true,
@@ -594,110 +2350,272 @@ export function evaluatePerpsExitResilience(
     };
   });
 
+  const baseWalkUnavailable =
+    baseWalk.coverage_status === "UNAVAILABLE_INVALID_TARGET" ||
+    baseWalk.coverage_status === "UNAVAILABLE_ARITHMETIC_OVERFLOW";
+
   // Traceable qualitative resilience dimensions (ZERO synthetic 0-100 risk score)
   const overallVerdict: PerpsExitAssessmentResult["resilience_assessment"]["overall_liquidity_verdict"] =
-    closingLevels.length === 0
-      ? "NO_CLOSING_BOOK_DEPTH"
-      : baseWalk.sufficient_visible_depth
-        ? "SUFFICIENT_VISIBLE_BOOK_DEPTH"
-        : "PARTIAL_VISIBLE_BOOK_DEPTH";
+    baseWalkUnavailable
+      ? "UNAVAILABLE_MEASUREMENT"
+      : hasSanitizationIssues || isDegradedSanitized
+        ? "UNVERIFIED_DEGRADED_BOOK"
+        : closingLevels.length === 0
+          ? "NO_CLOSING_BOOK_DEPTH"
+          : baseWalk.sufficient_visible_depth
+            ? "SUFFICIENT_VISIBLE_BOOK_DEPTH"
+            : "PARTIAL_VISIBLE_BOOK_DEPTH";
 
   const costBps = baseWalk.total_estimated_exit_friction_bps;
   const costStatus: ExitResilienceDimension["status"] =
-    !baseWalk.sufficient_visible_depth
+    isCrossedOrLocked || orderbookSanitization.duplicate_overflow_detected
       ? "CRITICAL_RISK"
-      : costBps === null
+      : baseWalkUnavailable
         ? "INFO"
-        : costBps <= 15
-          ? "FAVORABLE"
-          : costBps <= 50
-            ? "MODERATE"
-            : "ELEVATED_RISK";
+        : !baseWalk.sanitized_subset_covers_position
+          ? "CRITICAL_RISK"
+          : isDegradedSanitized || hasSanitizationIssues
+            ? "ELEVATED_RISK"
+            : costBps === null
+              ? "INFO"
+              : costBps <= 15
+                ? "FAVORABLE"
+                : costBps <= 50
+                  ? "MODERATE"
+                  : "ELEVATED_RISK";
 
+  const concOverflowed =
+    concentration.classification === "UNAVAILABLE_NUMERIC_OVERFLOW" ||
+    concentration.total_visible_closing_depth_usd === null ||
+    concentration.total_visible_closing_base === null ||
+    concentration.top_3_levels_share_pct === null;
   const concStatus: ExitResilienceDimension["status"] =
     concentration.classification === "THIN_BOOK"
       ? "CRITICAL_RISK"
-      : concentration.classification === "HIGH_TOP_LEVEL_CONCENTRATION"
+      : concentration.classification === "HIGH_TOP_LEVEL_CONCENTRATION" ||
+          closingSideCorrupted
         ? "ELEVATED_RISK"
-        : concentration.classification === "MODERATE_CONCENTRATION"
-          ? "MODERATE"
-          : "FAVORABLE";
+        : concOverflowed
+          ? "INFO"
+          : concentration.classification === "MODERATE_CONCENTRATION"
+            ? "MODERATE"
+            : "FAVORABLE";
 
   const size2x = sizeCurve.find((s) => s.multiplier === 2.0);
   const sharpStress = stressScenarios[1]!;
+  const sharpStressCostBps = sharpStress.stressed_close_cost_vs_mid_bps;
+  const sharpStressMmStatus = sharpStress.illustrative_maintenance_margin.status;
+  const sharpStressCostAvailable =
+    sharpStressCostBps !== null && Number.isFinite(sharpStressCostBps);
+  const sharpStressMeasurementUnavailable =
+    sharpStress.stressed_coverage_status === "UNAVAILABLE_INVALID_TARGET" ||
+    sharpStress.stressed_coverage_status === "UNAVAILABLE_ARITHMETIC_OVERFLOW";
   const stressStatus: ExitResilienceDimension["status"] =
-    !sharpStress.stressed_sufficient_visible_depth ||
-    sharpStress.illustrative_maintenance_margin.status ===
-      "BELOW_ILLUSTRATIVE_MM"
+    sharpStressMmStatus === "BELOW_ILLUSTRATIVE_MM" ||
+    (!sharpStressMeasurementUnavailable &&
+      !sharpStress.stressed_sufficient_visible_depth)
       ? "CRITICAL_RISK"
-      : sharpStress.illustrative_maintenance_margin.status ===
-            "NEAR_ILLUSTRATIVE_MM" ||
-          (sharpStress.stressed_close_cost_vs_mid_bps ?? 0) > 50
+      : sharpStressMmStatus === "NEAR_ILLUSTRATIVE_MM" ||
+          sharpStressMmStatus === "UNAVAILABLE" ||
+          (sharpStressCostAvailable && sharpStressCostBps > 50)
         ? "ELEVATED_RISK"
-        : "MODERATE";
+        : sharpStressMeasurementUnavailable || !sharpStressCostAvailable
+          ? "INFO"
+          : "MODERATE";
+
+  const bookCoverageStatus: ExitResilienceDimension["status"] =
+    baseWalkUnavailable
+      ? "INFO"
+      : closingSideCorrupted
+        ? closingBook.overflowDetected ||
+          !baseWalk.sanitized_subset_covers_position
+          ? "CRITICAL_RISK"
+          : "ELEVATED_RISK"
+        : !baseWalk.sanitized_subset_covers_position
+          ? "CRITICAL_RISK"
+          : oppositeSideCorrupted
+            ? "MODERATE"
+            : "FAVORABLE";
+
+  const overflowCountPhrase =
+    orderbookSanitization.overflow_prices_count !== null
+      ? `${orderbookSanitization.overflow_prices_count} price level(s)`
+      : "an unknown number of price level(s) (exact aggregate unavailable from upstream diagnostics)";
+
+  const discardedCountPhrase =
+    orderbookSanitization.discarded_invalid_levels_count !== null
+      ? `${orderbookSanitization.discarded_invalid_levels_count}`
+      : "an unknown number of";
+
+  const discardedSideBreakdownPhrase =
+    orderbookSanitization.discarded_bid_levels_count !== null &&
+    orderbookSanitization.discarded_ask_levels_count !== null
+      ? ` (${orderbookSanitization.discarded_bid_levels_count} bid, ${orderbookSanitization.discarded_ask_levels_count} ask)`
+      : " (per-side bid/ask attribution unavailable)";
+
+  const walkUnavailableReasonPhrase =
+    baseWalk.measurement_reason === "INVALID_MARK_PRICE"
+      ? "snapshot mark price is invalid or non-finite"
+      : baseWalk.measurement_reason === "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
+        ? "requested base position size overflowed or underflowed finite numeric bounds"
+        : baseWalk.measurement_reason === "INVALID_TARGET_SIZE"
+          ? "requested target base size is invalid"
+          : "cumulative book-walk arithmetic overflowed finite numeric bounds";
+
+  const size2xHeadline =
+    size2x?.total_estimated_exit_friction_bps !== null &&
+    size2x?.total_estimated_exit_friction_bps !== undefined
+      ? `2× size: ${size2x.total_estimated_exit_friction_bps} bps`
+      : size2x?.coverage_pct !== null && size2x?.coverage_pct !== undefined
+        ? `2× cov: ${size2x.coverage_pct}%`
+        : "2× cov: Unavailable";
+
+  const sharpStressCoveragePhrase =
+    sharpStress.stressed_coverage_pct === null
+      ? `stressed coverage is unavailable (${sharpStress.stressed_measurement_reason})`
+      : sharpStress.stressed_coverage_trust_status ===
+          "UNVERIFIED_SANITIZED_SUBSET"
+        ? `sanitized-subset coverage is ${sharpStress.stressed_coverage_pct}% (unverified)`
+        : `visible coverage is ${sharpStress.stressed_coverage_pct}%`;
 
   const dimensions: ExitResilienceDimension[] = [
     {
       key: "book_coverage",
       label: "Visible Closing Book Coverage",
-      status: baseWalk.sufficient_visible_depth ? "FAVORABLE" : "CRITICAL_RISK",
-      headline_value: `${baseWalk.coverage_pct}% ($${baseWalk.estimated_close_notional_usd.toLocaleString("en-US")})`,
-      explanation: baseWalk.sufficient_visible_depth
-        ? `Current visible ${concentration.closing_side} book covers 100% of the hypothetical $${req.notional_usd.toLocaleString("en-US")} close across ${baseWalk.levels_consumed} price level(s).`
-        : `Visible ${concentration.closing_side} book only covers ${baseWalk.coverage_pct}% of the hypothetical position ($${baseWalk.unfilled_notional_usd_at_mark.toLocaleString("en-US")} unfilled across all ${closingLevels.length} visible levels).`,
+      status: bookCoverageStatus,
+      headline_value: baseWalkUnavailable
+        ? baseWalk.coverage_status === "UNAVAILABLE_INVALID_TARGET"
+          ? "Unavailable (Invalid/Overflowed Target)"
+          : "Unavailable (Walk Arithmetic Overflow)"
+        : closingSideCorrupted
+          ? `${baseWalk.coverage_pct}% (Sanitized Subset · Unverified)`
+          : oppositeSideCorrupted
+            ? `${baseWalk.coverage_pct}% (Closing Side Clean · Whole Book Degraded)`
+            : `${baseWalk.coverage_pct}% (${fmtUsdOpt(baseWalk.estimated_close_notional_usd)})`,
+      explanation: baseWalkUnavailable
+        ? `Coverage measurement unavailable (${baseWalk.measurement_reason}): ${walkUnavailableReasonPhrase}. Visible ${concentration.closing_side} book contains ${closingLevels.length} aggregated level(s), so this is not a measured zero-depth or partial-fill result.`
+        : closingSideCorrupted
+          ? `Unverified sanitized subset: ${fmtCountOpt(closingBook.discardedInvalidCount)} invalid/overflow ${concentration.closing_side} level(s) were discarded. Remaining sanitized levels cover ${baseWalk.coverage_pct}% (${fmtBaseOpt(baseWalk.filled_base_size)} of ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}), which cannot be treated as authoritative complete-book coverage.`
+          : !baseWalk.sanitized_subset_covers_position
+            ? baseWalk.coverage_status === "ZERO_DEPTH"
+              ? `Visible ${concentration.closing_side} book has zero resting liquidity; 100% (${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} / ~${fmtUsdOpt(baseWalk.unfilled_notional_usd_at_mark)}) remains unfilled.`
+              : `Partial depth only: visible ${concentration.closing_side} book covers ${baseWalk.coverage_pct}% (${fmtBaseOpt(baseWalk.filled_base_size)} of ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}), leaving ${baseWalk.unfilled_share_pct}% (${fmtBaseOpt(baseWalk.unfilled_base_size)} ${snapshot.symbol} / ~${fmtUsdOpt(baseWalk.unfilled_notional_usd_at_mark)} at mark) unfilled across all ${closingLevels.length} visible level(s).`
+            : oppositeSideCorrupted
+              ? `Closing-side ${concentration.closing_side} book is uncorrupted and covers 100% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} close across ${baseWalk.levels_consumed} level(s), but opposite-side ${oppositeBook.side} had ${fmtCountOpt(oppositeBook.discardedInvalidCount)} discarded/overflow level(s) — whole-book integrity is ${bookIntegrityStatus} and midpoint/spread metrics are suppressed.`
+              : `Current visible ${concentration.closing_side} book covers 100% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} close ($${req.notional_usd.toLocaleString("en-US")} at mark) across ${baseWalk.levels_consumed} aggregated price level(s).`,
     },
     {
       key: "estimated_close_cost",
       label: "Estimated Close Cost (Spread + Book Walk + Taker Fee)",
       status: costStatus,
-      headline_value:
-        costBps !== null
-          ? `${costBps} bps ($${(baseWalk.total_estimated_exit_friction_usd ?? 0).toLocaleString("en-US")})`
-          : "N/A",
-      explanation: `Includes ${baseWalk.close_cost_vs_mid_bps ?? "N/A"} bps estimated book-walk & half-spread vs. mid plus Phoenix's verified ${baseWalk.estimated_taker_fee_bps} bps taker fee.`,
+      headline_value: isCrossedOrLocked
+        ? "SUPPRESSED (Crossed/Locked Book)"
+        : isDegradedSanitized
+          ? "SUPPRESSED (Degraded/Sanitized Book)"
+          : baseWalkUnavailable
+            ? `UNAVAILABLE (${baseWalk.measurement_reason})`
+            : costBps !== null
+              ? `${costBps} bps (${fmtUsdOpt(baseWalk.total_estimated_exit_friction_usd)})${baseWalk.is_partial_fill ? " · Filled Slice Only" : ""}`
+              : "N/A",
+      explanation: isCrossedOrLocked
+        ? `Order-book integrity warning: snapshot is crossed or locked (best bid $${bestBid} >= best ask $${bestAsk}); mid-relative spread and exit-friction metrics are suppressed.`
+        : isDegradedSanitized
+          ? `Order-book integrity degraded (${discardedCountPhrase} discarded level(s)${orderbookSanitization.duplicate_overflow_detected ? ", overflow detected" : ""}): midpoint and spread-dependent close-cost metrics are suppressed because discarded levels could affect top-of-book. Unaffected closing-side VWAP ($${baseWalk.vwap_close_price ?? "N/A"}) and mark-relative deviation remain separately reported.`
+          : baseWalkUnavailable
+            ? `Estimated close cost unavailable (${baseWalk.measurement_reason}): ${walkUnavailableReasonPhrase}.`
+            : baseWalk.is_partial_fill
+              ? `Filled-slice estimate only (${baseWalk.coverage_pct}% filled; ${baseWalk.unfilled_share_pct}% unfilled tail excluded): includes ${baseWalk.close_cost_vs_mid_bps ?? "N/A"} bps book-walk & half-spread vs. mid plus Phoenix's verified ${baseWalk.estimated_taker_fee_bps ?? "N/A"} bps taker fee.`
+              : `Includes ${baseWalk.close_cost_vs_mid_bps ?? "N/A"} bps estimated book-walk & half-spread vs. mid plus Phoenix's verified ${baseWalk.estimated_taker_fee_bps ?? "N/A"} bps taker fee.`,
     },
     {
       key: "book_concentration",
       label: "Order-Book Level Concentration",
       status: concStatus,
-      headline_value: `Top 3 levels: ${concentration.top_3_levels_share_pct}%`,
+      headline_value:
+        concentration.classification === "UNAVAILABLE_NUMERIC_OVERFLOW" ||
+        concentration.top_3_levels_share_pct === null
+          ? "Unavailable (numeric overflow)"
+          : `Top 3 levels: ${concentration.top_3_levels_share_pct}%`,
       explanation: concentration.rationale,
     },
     {
       key: "size_and_stress",
       label: "Size Sensitivity & Stress Fragility",
       status: stressStatus,
-      headline_value:
-        size2x?.total_estimated_exit_friction_bps !== null &&
-        size2x?.total_estimated_exit_friction_bps !== undefined
-          ? `2× size: ${size2x.total_estimated_exit_friction_bps} bps`
-          : `2× cov: ${size2x?.coverage_pct ?? 0}%`,
-      explanation: `Under a hypothetical ${req.side === "long" ? "-12%" : "+12%"} adverse shock with 50% thinner depth, visible coverage is ${sharpStress.stressed_coverage_pct}% and illustrative single-position equity is $${sharpStress.stressed_estimated_equity_usd.toLocaleString("en-US")}.`,
+      headline_value: size2xHeadline,
+      explanation: `Under a hypothetical ${req.side === "long" ? "-12%" : "+12%"} adverse shock with 50% thinner depth, ${sharpStressCoveragePhrase}${!sharpStressCostAvailable ? ", mid-relative stressed close cost is unavailable" : ` (est. close cost vs. mid: ${sharpStressCostBps} bps)`}, and illustrative single-position equity is ${fmtUsdOpt(sharpStress.stressed_estimated_equity_usd)}.`,
     },
     {
       key: "data_freshness",
       label: "Data Freshness & Provenance",
       status:
-        snapshot.data_freshness.freshness_status === "live"
-          ? "FAVORABLE"
-          : "ELEVATED_RISK",
-      headline_value: `${snapshot.data_freshness.freshness_status.toUpperCase()} · Slot ${snapshot.orderbook_slot}`,
-      explanation: `Read-only Phoenix snapshot fetched ${snapshot.data_freshness.fetched_at_utc} (${snapshot.data_freshness.age_seconds}s ago).${snapshot.data_freshness.upstream_warning ? ` ${snapshot.data_freshness.upstream_warning}` : ""}`,
+        orderbookSanitization.duplicate_overflow_detected ||
+        orderbookSanitization.discarded_count_status === "OVERFLOW_OR_INVALID"
+          ? "CRITICAL_RISK"
+          : snapshot.data_freshness.freshness_status === "live" &&
+              !hasSanitizationIssues
+            ? "FAVORABLE"
+            : "ELEVATED_RISK",
+      headline_value: `${snapshot.data_freshness.freshness_status.toUpperCase()} · Slot ${snapshot.orderbook_slot}${hasSanitizationIssues ? ` · ${orderbookSanitization.discarded_invalid_levels_count !== null ? `${orderbookSanitization.discarded_invalid_levels_count} Discarded` : "Discards Overflow/Unknown"}` : ""}`,
+      explanation: `Read-only Phoenix snapshot fetched ${snapshot.data_freshness.fetched_at_utc} (${snapshot.data_freshness.age_seconds}s ago).${snapshot.data_freshness.upstream_warning ? ` ${snapshot.data_freshness.upstream_warning}` : ""}${orderbookSanitization.duplicate_overflow_detected ? ` Duplicate-price aggregation overflow detected across ${overflowCountPhrase}; discarded ${discardedCountPhrase} corrupted/invalid level(s).` : hasSanitizationIssues && !snapshot.data_freshness.upstream_warning?.includes("sanitization") ? ` Discarded ${discardedCountPhrase} invalid/zero-size order-book level(s)${discardedSideBreakdownPhrase}.` : ""}`,
     },
   ];
 
   const mainRisks: string[] = [];
-  if (!baseWalk.sufficient_visible_depth) {
+  if (!markPriceValid) {
     mainRisks.push(
-      `Insufficient visible order-book depth: current Phoenix ${concentration.closing_side} book leaves ~$${baseWalk.unfilled_notional_usd_at_mark.toLocaleString("en-US")} (${roundTo(100 - baseWalk.coverage_pct, 2)}%) unfilled.`,
+      "Invalid mark price (INVALID_MARK_PRICE): snapshot mark_price is non-finite or non-positive and is reported as null; target base size, coverage, and mark-dependent estimates are unavailable.",
     );
   }
-  if (
+  if (baseWalkUnavailable) {
+    mainRisks.push(
+      `Exit measurement unavailable (${baseWalk.measurement_reason}): ${walkUnavailableReasonPhrase}. Coverage and execution-cost estimates are reported as null rather than fabricated zero or partial depth.`,
+    );
+  }
+  if (impliedLeverageReason === "IMPLIED_LEVERAGE_OVERFLOW") {
+    mainRisks.push(
+      "Implied leverage unavailable (IMPLIED_LEVERAGE_OVERFLOW): notional_usd / collateral_usd overflowed finite bounds and is reported as null rather than 0x.",
+    );
+  }
+  if (isCrossedOrLocked) {
+    mainRisks.push(
+      `Order-book integrity warning: snapshot is crossed or locked (best bid $${bestBid} >= best ask $${bestAsk}); mid-relative spread and exit-friction bps/USD are suppressed (mark-relative deviation reflects the independent mark feed only).`,
+    );
+  }
+  if (orderbookSanitization.duplicate_overflow_detected) {
+    mainRisks.push(
+      `Order-book data corruption warning: duplicate-price aggregation overflow detected at ${overflowCountPhrase}; ${discardedCountPhrase} invalid/overflow level(s) were discarded before walking the book.`,
+    );
+  } else if (hasSanitizationIssues) {
+    mainRisks.push(
+      `Order-book sanitization notice: ${discardedCountPhrase} invalid or zero-size level(s)${discardedSideBreakdownPhrase} were discarded; displayed book depth excludes those entries.`,
+    );
+  }
+  if (!baseWalkUnavailable && !baseWalk.sanitized_subset_covers_position) {
+    mainRisks.push(
+      baseWalk.coverage_status === "ZERO_DEPTH"
+        ? `No closing book depth: current Phoenix ${concentration.closing_side} book has 0 visible resting liquidity (${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} / ~${fmtUsdOpt(baseWalk.unfilled_notional_usd_at_mark)} unfilled).`
+        : `Insufficient visible order-book depth (partial fill only): current Phoenix ${concentration.closing_side} book covers ${baseWalk.coverage_pct}% (${fmtBaseOpt(baseWalk.filled_base_size)} ${snapshot.symbol}) and leaves ${baseWalk.unfilled_share_pct}% (${fmtBaseOpt(baseWalk.unfilled_base_size)} ${snapshot.symbol} / ~${fmtUsdOpt(baseWalk.unfilled_notional_usd_at_mark)} at mark) unfilled. Reported VWAP and friction apply only to the filled slice.`,
+    );
+  } else if (!baseWalkUnavailable && closingSideCorrupted) {
+    mainRisks.push(
+      `Unverified closing-side coverage: remaining sanitized ${concentration.closing_side} levels cover ${baseWalk.coverage_pct}%, but ${fmtCountOpt(closingBook.discardedInvalidCount)} invalid/overflow level(s) were discarded so complete-book coverage and midpoint/spread cannot be verified.`,
+    );
+  } else if (!baseWalkUnavailable && oppositeSideCorrupted) {
+    mainRisks.push(
+      `Opposite-side order-book corruption: ${fmtCountOpt(oppositeBook.discardedInvalidCount)} invalid/overflow ${oppositeBook.side} level(s) were discarded; closing-side ${concentration.closing_side} depth remains intact, but whole-book integrity is ${bookIntegrityStatus} and midpoint/spread metrics are suppressed.`,
+    );
+  }
+  if (concOverflowed) {
+    mainRisks.push(
+      `Order-book aggregate numeric overflow: total visible ${concentration.closing_side} USD depth or concentration percentages exceeded finite numeric bounds and are reported as unavailable (null).`,
+    );
+  } else if (
     concentration.classification === "HIGH_TOP_LEVEL_CONCENTRATION" ||
     concentration.classification === "THIN_BOOK"
   ) {
     mainRisks.push(
-      `Order-book concentration risk: top 3 ${concentration.closing_side} levels hold ${concentration.top_3_levels_share_pct}% of visible liquidity ($${concentration.top_3_levels_usd.toLocaleString("en-US")}).`,
+      `Order-book concentration risk: top 3 ${concentration.closing_side} levels hold ${concentration.top_3_levels_share_pct}% of visible liquidity (${fmtUsdOpt(concentration.top_3_levels_usd)}).`,
     );
   }
   if (
@@ -708,12 +2626,20 @@ export function evaluatePerpsExitResilience(
       `Large footprint: this position equals ${concentration.position_share_of_visible_book_pct}% of the entire visible Phoenix ${concentration.closing_side} book.`,
     );
   }
+  const stressScalingOverflowScenario = stressScenarios.find(
+    (s) => s.stressed_measurement_reason === "STRESS_SCALING_OVERFLOW",
+  );
+  if (stressScalingOverflowScenario) {
+    mainRisks.push(
+      `Stress arithmetic overflow (${stressScalingOverflowScenario.label}): stressed price or depth scaling exceeded finite numeric bounds; stressed coverage and execution cost are reported as unavailable (null) rather than zero depth.`,
+    );
+  }
   const breachedStress = stressScenarios.find(
     (s) => s.illustrative_maintenance_margin.status === "BELOW_ILLUSTRATIVE_MM",
   );
   if (breachedStress) {
     mainRisks.push(
-      `Margin fragility under stress: under the hypothetical ${breachedStress.label} (${breachedStress.assumptions.adverse_price_move_pct}% adverse move), illustrative single-position equity ($${breachedStress.stressed_estimated_equity_usd.toLocaleString("en-US")}) falls below the illustrative maintenance margin ($${breachedStress.illustrative_maintenance_margin.estimated_maintenance_margin_usd.toLocaleString("en-US")}).`,
+      `Margin fragility under stress: under the hypothetical ${breachedStress.label} (${breachedStress.assumptions.adverse_price_move_pct}% adverse move), illustrative single-position equity (${fmtUsdOpt(breachedStress.stressed_estimated_equity_usd)}) falls below the illustrative maintenance margin (${fmtUsdOpt(breachedStress.illustrative_maintenance_margin.estimated_maintenance_margin_usd)}).`,
     );
   }
   if (snapshot.data_freshness.freshness_status !== "live") {
@@ -725,11 +2651,32 @@ export function evaluatePerpsExitResilience(
     "Displayed book depth is not a guaranteed fill: resting Phoenix limit orders can cancel or reprice before execution.",
   );
 
-  const summary = baseWalk.sufficient_visible_depth
-    ? `At live Phoenix slot ${snapshot.orderbook_slot}, visible ${concentration.closing_side} depth ($${concentration.total_visible_closing_depth_usd.toLocaleString("en-US")}) covers 100% of a hypothetical $${req.notional_usd.toLocaleString("en-US")} ${req.side.toUpperCase()} ${snapshot.symbol} close across ${baseWalk.levels_consumed} level(s), with an estimated VWAP close of $${baseWalk.vwap_close_price} and total estimated exit friction of ${baseWalk.total_estimated_exit_friction_bps ?? "N/A"} bps ($${(baseWalk.total_estimated_exit_friction_usd ?? 0).toLocaleString("en-US")}, including ${baseWalk.estimated_taker_fee_bps} bps taker fee). Displayed order-book depth does not guarantee realized fills.`
-    : `At live Phoenix slot ${snapshot.orderbook_slot}, visible ${concentration.closing_side} depth ($${concentration.total_visible_closing_depth_usd.toLocaleString("en-US")}) covers only ${baseWalk.coverage_pct}% of a hypothetical $${req.notional_usd.toLocaleString("en-US")} ${req.side.toUpperCase()} ${snapshot.symbol} close — leaving ~$${baseWalk.unfilled_notional_usd_at_mark.toLocaleString("en-US")} unfilled across all ${closingLevels.length} visible levels.`;
+  const sanitizationNote = orderbookSanitization.duplicate_overflow_detected
+    ? ` Warning: duplicate-price overflow detected at ${overflowCountPhrase} (${discardedCountPhrase} invalid/overflow level(s) discarded).`
+    : hasSanitizationIssues
+      ? ` Note: ${discardedCountPhrase} invalid/zero-size order-book level(s) were discarded${discardedSideBreakdownPhrase}.`
+      : "";
+
+  const depthSummaryPhrase = `${fmtBaseOpt(concentration.total_visible_closing_base)} ${snapshot.symbol} / ${fmtUsdOpt(concentration.total_visible_closing_depth_usd)}`;
+
+  const summary =
+    (baseWalkUnavailable
+      ? `At live Phoenix slot ${snapshot.orderbook_slot}, exit coverage and execution-cost estimates are unavailable (${baseWalk.measurement_reason}) because ${walkUnavailableReasonPhrase}. Visible ${concentration.closing_side} book depth (${depthSummaryPhrase} across ${closingLevels.length} level(s)) is not reported as zero depth or a partial fill.`
+      : isCrossedOrLocked
+        ? `At live Phoenix slot ${snapshot.orderbook_slot}, the order book is crossed or locked (best bid $${bestBid} >= best ask $${bestAsk}); mid-relative spread and exit-friction metrics are suppressed. Visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close.`
+        : closingSideCorrupted
+          ? `At live Phoenix slot ${snapshot.orderbook_slot}, order-book integrity is ${bookIntegrityStatus} because ${fmtCountOpt(closingBook.discardedInvalidCount)} invalid/overflow ${concentration.closing_side} level(s) were discarded; midpoint and spread-dependent costs are suppressed. Remaining sanitized ${concentration.closing_side} levels (${depthSummaryPhrase}) cover ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close (unverified sanitized subset only, not authoritative full-book coverage).`
+          : oppositeSideCorrupted
+            ? `At live Phoenix slot ${snapshot.orderbook_slot}, closing-side ${concentration.closing_side} depth (${depthSummaryPhrase}) is uncorrupted and covers ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close (est. VWAP $${baseWalk.vwap_close_price ?? "N/A"}), but opposite-side ${oppositeBook.side} had ${fmtCountOpt(oppositeBook.discardedInvalidCount)} discarded/overflow level(s); whole-book integrity is ${bookIntegrityStatus} and midpoint/spread metrics are suppressed.`
+            : baseWalk.sufficient_visible_depth
+              ? `At live Phoenix slot ${snapshot.orderbook_slot}, visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers 100% of a hypothetical $${req.notional_usd.toLocaleString("en-US")} (${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) ${req.side.toUpperCase()} close across ${baseWalk.levels_consumed} aggregated level(s), with an estimated VWAP close of $${baseWalk.vwap_close_price} and total estimated exit friction of ${baseWalk.total_estimated_exit_friction_bps ?? "N/A"} bps (${fmtUsdOpt(baseWalk.total_estimated_exit_friction_usd)}, including ${baseWalk.estimated_taker_fee_bps ?? "N/A"} bps taker fee). Displayed order-book depth does not guarantee realized fills.`
+              : baseWalk.coverage_status === "ZERO_DEPTH"
+                ? `At live Phoenix slot ${snapshot.orderbook_slot}, visible ${concentration.closing_side} depth is empty (0% coverage) — 100% of the hypothetical $${req.notional_usd.toLocaleString("en-US")} (${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) ${req.side.toUpperCase()} close cannot be filled against resting levels.`
+                : `At live Phoenix slot ${snapshot.orderbook_slot}, visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers only ${baseWalk.coverage_pct}% (${fmtBaseOpt(baseWalk.filled_base_size)} of ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) of a hypothetical $${req.notional_usd.toLocaleString("en-US")} ${req.side.toUpperCase()} close — leaving ${baseWalk.unfilled_share_pct}% (~${fmtUsdOpt(baseWalk.unfilled_notional_usd_at_mark)} at mark) unfilled across all ${closingLevels.length} visible level(s). Reported VWAP ($${baseWalk.vwap_close_price}) and friction reflect the filled slice only.`) +
+    sanitizationNote;
 
   return {
+    schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
     assessment_kind: "PERPS_EXIT_INTELLIGENCE",
     source: "PHOENIX_PERPS_PUBLIC_REST_API",
     read_only: true,
@@ -737,13 +2684,18 @@ export function evaluatePerpsExitResilience(
     market: snapshot.market,
     market_context: {
       symbol: snapshot.symbol,
-      mark_price: snapshot.mark_price,
+      mark_price: validMarkPrice,
+      mark_price_reason: markPriceReason,
       mark_price_slot: snapshot.mark_price_slot,
       orderbook_slot: snapshot.orderbook_slot,
-      best_bid: snapshot.best_bid,
-      best_ask: snapshot.best_ask,
-      mid_price: snapshot.mid_price,
-      spread_bps: snapshot.spread_bps,
+      best_bid: bestBid,
+      best_ask: bestAsk,
+      mid_price: guardedMidPrice,
+      spread_bps: guardedSpreadBps,
+      book_integrity_status: bookIntegrityStatus,
+      closing_side_depth_integrity: closingSideDepthIntegrity,
+      opposite_side_corrupted: oppositeSideCorrupted,
+      orderbook_sanitization: orderbookSanitization,
       funding: snapshot.funding,
       risk_parameters: snapshot.risk_parameters,
     },
@@ -751,12 +2703,14 @@ export function evaluatePerpsExitResilience(
     position: {
       side: req.side,
       closing_action: req.side === "long" ? "SELL_INTO_BIDS" : "BUY_FROM_ASKS",
-      notional_usd: roundTo(req.notional_usd, 2),
-      base_size: roundTo(baseSize, 6),
-      entry_price: roundTo(entryPrice, 6),
+      notional_usd: roundTo(req.notional_usd, 2) ?? req.notional_usd,
+      base_size: baseSizeOverflowed ? null : roundBaseMetric(baseSize),
+      base_size_reason: baseSizeReason,
+      entry_price: roundedEntryPrice,
       entry_price_assumed_mark: entryAssumedMark,
-      collateral_usd: roundTo(collateralUsd, 2),
+      collateral_usd: roundTo(collateralUsd, 2) ?? collateralUsd,
       implied_leverage: impliedLeverage,
+      implied_leverage_reason: impliedLeverageReason,
       collateral_assumption_note: collateralNote,
       current_unrealized_pnl_usd: currentUnrealizedPnl,
     },
