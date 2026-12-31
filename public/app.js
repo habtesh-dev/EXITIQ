@@ -99,6 +99,276 @@
     }
   }
 
+  const VALID_BROWSER_COLLATERAL_INPUT_MODES = new Set([
+    "explicit_collateral",
+    "leverage",
+    "default_1x",
+  ]);
+  const VALID_BROWSER_FRESHNESS_STATUSES = new Set([
+    "live",
+    "stale",
+    "unavailable",
+  ]);
+
+  function isPlainBrowserRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function isFiniteBrowserNumber(value) {
+    return typeof value === "number" && Number.isFinite(value);
+  }
+
+  function isNullableFiniteBrowserNumber(value) {
+    return value === null || isFiniteBrowserNumber(value);
+  }
+
+  function isNonEmptyBrowserString(value) {
+    return typeof value === "string" && value.trim().length > 0;
+  }
+
+  function isNonNegativeSafeBrowserInt(value) {
+    return (
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    );
+  }
+
+  /**
+   * Defensive structural validator for Perps assessments stored in browser
+   * `localStorage` (mirrors M2-A's `isValidStoredPerpsAssessment()`, including
+   * A-01 nested checks and A-05 `position.closing_action`, while keeping newer
+   * v1.1/M1-B/M1-C/M2-A fields optional for historical v1.0 compatibility).
+   */
+  function isValidBrowserPerpsAssessment(value) {
+    if (!isPlainBrowserRecord(value)) return false;
+    if (value.assessment_kind !== "PERPS_EXIT_INTELLIGENCE") return false;
+    if (value.source !== "PHOENIX_PERPS_PUBLIC_REST_API") return false;
+    if (value.read_only !== true) return false;
+    if (
+      value.schema_version !== undefined &&
+      !isNonEmptyBrowserString(value.schema_version)
+    ) {
+      return false;
+    }
+
+    const mc = value.market_context;
+    if (!isPlainBrowserRecord(mc)) return false;
+    if (!isNonEmptyBrowserString(mc.symbol)) return false;
+    if (
+      mc.mark_price !== null &&
+      !(isFiniteBrowserNumber(mc.mark_price) && mc.mark_price > 0)
+    ) {
+      return false;
+    }
+    if (!isNonNegativeSafeBrowserInt(mc.orderbook_slot)) return false;
+    if (
+      mc.mark_price_slot !== null &&
+      !isNonNegativeSafeBrowserInt(mc.mark_price_slot)
+    ) {
+      return false;
+    }
+    if (!isNullableFiniteBrowserNumber(mc.best_bid)) return false;
+    if (!isNullableFiniteBrowserNumber(mc.best_ask)) return false;
+    if (!isNullableFiniteBrowserNumber(mc.mid_price)) return false;
+    if (!isNullableFiniteBrowserNumber(mc.spread_bps)) return false;
+
+    const mkt = value.market;
+    if (!isPlainBrowserRecord(mkt)) return false;
+    if (!isNonEmptyBrowserString(mkt.symbol)) return false;
+    if (typeof mkt.name !== "string") return false;
+
+    const disc = value.disclaimers;
+    if (!isPlainBrowserRecord(disc)) return false;
+    if (typeof disc.execution !== "string") return false;
+    if (typeof disc.margin !== "string") return false;
+    if (typeof disc.stress !== "string") return false;
+
+    const pos = value.position;
+    if (!isPlainBrowserRecord(pos)) return false;
+    if (pos.side !== "long" && pos.side !== "short") return false;
+    if (
+      pos.closing_action !== "SELL_INTO_BIDS" &&
+      pos.closing_action !== "BUY_FROM_ASKS"
+    ) {
+      return false;
+    }
+    if (!(isFiniteBrowserNumber(pos.notional_usd) && pos.notional_usd > 0)) {
+      return false;
+    }
+    if (
+      pos.base_size !== null &&
+      !(isFiniteBrowserNumber(pos.base_size) && pos.base_size >= 0)
+    ) {
+      return false;
+    }
+    if (!(isFiniteBrowserNumber(pos.collateral_usd) && pos.collateral_usd >= 0)) {
+      return false;
+    }
+    if (
+      pos.implied_leverage !== null &&
+      !(isFiniteBrowserNumber(pos.implied_leverage) && pos.implied_leverage > 0)
+    ) {
+      return false;
+    }
+    if (
+      pos.collateral_input_mode !== undefined &&
+      (typeof pos.collateral_input_mode !== "string" ||
+        !VALID_BROWSER_COLLATERAL_INPUT_MODES.has(pos.collateral_input_mode))
+    ) {
+      return false;
+    }
+
+    const est = value.exit_execution_estimate;
+    if (!isPlainBrowserRecord(est)) return false;
+    if (!isNullableFiniteBrowserNumber(est.coverage_pct)) return false;
+    if (typeof est.sufficient_visible_depth !== "boolean") return false;
+    if (!isNullableFiniteBrowserNumber(est.vwap_close_price)) return false;
+    if (!isNullableFiniteBrowserNumber(est.total_estimated_exit_friction_bps)) {
+      return false;
+    }
+    if (!isNullableFiniteBrowserNumber(est.total_estimated_exit_friction_usd)) {
+      return false;
+    }
+
+    const conc = value.orderbook_concentration;
+    if (!isPlainBrowserRecord(conc)) return false;
+    if (conc.closing_side !== "bids" && conc.closing_side !== "asks") {
+      return false;
+    }
+    if (!isNonEmptyBrowserString(conc.classification)) return false;
+    if (!isNonNegativeSafeBrowserInt(conc.visible_levels_count)) return false;
+    if (!isNullableFiniteBrowserNumber(conc.top_1_level_share_pct)) return false;
+    if (!isNullableFiniteBrowserNumber(conc.top_3_levels_share_pct)) return false;
+    if (!isNullableFiniteBrowserNumber(conc.top_5_levels_share_pct)) return false;
+    if (
+      conc.total_visible_closing_depth_usd !== undefined &&
+      !isNullableFiniteBrowserNumber(conc.total_visible_closing_depth_usd)
+    ) {
+      return false;
+    }
+
+    const ra = value.resilience_assessment;
+    if (!isPlainBrowserRecord(ra)) return false;
+    if (!isNonEmptyBrowserString(ra.overall_liquidity_verdict)) return false;
+    if (typeof ra.plain_language_summary !== "string") return false;
+    if (!Array.isArray(ra.dimensions)) return false;
+    for (const dim of ra.dimensions) {
+      if (
+        !isPlainBrowserRecord(dim) ||
+        !isNonEmptyBrowserString(dim.key) ||
+        !isNonEmptyBrowserString(dim.label) ||
+        !isNonEmptyBrowserString(dim.status) ||
+        typeof dim.headline_value !== "string" ||
+        typeof dim.explanation !== "string"
+      ) {
+        return false;
+      }
+    }
+    if (!Array.isArray(ra.main_risks)) return false;
+    for (const risk of ra.main_risks) {
+      if (typeof risk !== "string") return false;
+    }
+
+    const df = value.data_freshness;
+    if (!isPlainBrowserRecord(df)) return false;
+    if (!isNonEmptyBrowserString(df.fetched_at_utc)) return false;
+    if (!(isFiniteBrowserNumber(df.age_seconds) && df.age_seconds >= 0)) {
+      return false;
+    }
+    if (
+      typeof df.freshness_status !== "string" ||
+      !VALID_BROWSER_FRESHNESS_STATUSES.has(df.freshness_status)
+    ) {
+      return false;
+    }
+    if (typeof df.from_cache !== "boolean") return false;
+    if (
+      df.slot_skew !== undefined &&
+      df.slot_skew !== null &&
+      !isNonNegativeSafeBrowserInt(df.slot_skew)
+    ) {
+      return false;
+    }
+    if (
+      df.mixed_feed_freshness !== undefined &&
+      typeof df.mixed_feed_freshness !== "boolean"
+    ) {
+      return false;
+    }
+    if (
+      df.slot_skew_warning !== undefined &&
+      df.slot_skew_warning !== null &&
+      typeof df.slot_skew_warning !== "string"
+    ) {
+      return false;
+    }
+
+    if (!Array.isArray(value.depth_ladder)) return false;
+    for (const band of value.depth_ladder) {
+      if (
+        !isPlainBrowserRecord(band) ||
+        typeof band.band_label !== "string" ||
+        !isNullableFiniteBrowserNumber(band.covers_position_pct) ||
+        !isNullableFiniteBrowserNumber(band.notional_usd) ||
+        !isNonNegativeSafeBrowserInt(band.levels_count)
+      ) {
+        return false;
+      }
+    }
+
+    if (!Array.isArray(value.size_sensitivity_curve)) return false;
+    for (const pt of value.size_sensitivity_curve) {
+      if (
+        !isPlainBrowserRecord(pt) ||
+        !isFiniteBrowserNumber(pt.multiplier) ||
+        typeof pt.multiplier_label !== "string" ||
+        !isFiniteBrowserNumber(pt.notional_usd) ||
+        !isNullableFiniteBrowserNumber(pt.coverage_pct) ||
+        !isNullableFiniteBrowserNumber(pt.vwap_close_price) ||
+        !isNullableFiniteBrowserNumber(pt.total_estimated_exit_friction_bps) ||
+        !isNullableFiniteBrowserNumber(pt.total_estimated_exit_friction_usd) ||
+        typeof pt.sufficient_visible_depth !== "boolean"
+      ) {
+        return false;
+      }
+    }
+
+    if (!Array.isArray(value.stress_scenarios)) return false;
+    for (const scenario of value.stress_scenarios) {
+      if (!isPlainBrowserRecord(scenario)) return false;
+      if (typeof scenario.label !== "string") return false;
+      const assumptions = scenario.assumptions;
+      if (
+        !isPlainBrowserRecord(assumptions) ||
+        !isFiniteBrowserNumber(assumptions.adverse_price_move_pct) ||
+        !isFiniteBrowserNumber(assumptions.book_depth_haircut_pct)
+      ) {
+        return false;
+      }
+      const mm = scenario.illustrative_maintenance_margin;
+      if (
+        !isPlainBrowserRecord(mm) ||
+        typeof mm.status !== "string" ||
+        !isNullableFiniteBrowserNumber(mm.estimated_buffer_above_maintenance_usd)
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function isValidBrowserPerpsRecord(record) {
+    if (!isPlainBrowserRecord(record)) return false;
+    if (!isNonEmptyBrowserString(record.saved_id)) return false;
+    if (!isNonEmptyBrowserString(record.saved_at_utc)) return false;
+    return isValidBrowserPerpsAssessment(record.assessment);
+  }
+
+  function readValidBrowserPerpsRecords() {
+    const rawItems = readBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY);
+    return rawItems.filter(isValidBrowserPerpsRecord);
+  }
+
   function buildBrowserPerpsSummary(rec) {
     const a = rec.assessment;
     return {
@@ -124,7 +394,10 @@
   }
 
   function saveBrowserPerpsSnapshot(assessment, savedMeta) {
-    const existing = readBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY);
+    if (!isValidBrowserPerpsAssessment(assessment)) {
+      return null;
+    }
+    const existing = readValidBrowserPerpsRecords();
     const savedId =
       savedMeta?.saved_id ||
       (window.crypto && typeof window.crypto.randomUUID === "function"
@@ -140,17 +413,15 @@
     };
     const next = [
       record,
-      ...existing.filter((item) => item && item.saved_id !== savedId),
+      ...existing.filter((item) => item.saved_id !== savedId),
     ].slice(0, MAX_BROWSER_SAVED_ITEMS);
     writeBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY, next);
     return record;
   }
 
   function getBrowserPerpsRecordById(savedId) {
-    const records = readBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY);
-    return (
-      records.find((r) => r && r.saved_id === savedId && r.assessment) || null
-    );
+    const records = readValidBrowserPerpsRecords();
+    return records.find((r) => r.saved_id === savedId) || null;
   }
 
   function buildBrowserSpotSummary(a) {
@@ -4664,9 +4935,8 @@
     try {
       let items = [];
       if (isBrowserStorageMode()) {
-        const stored = readBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY);
+        const stored = readValidBrowserPerpsRecords();
         items = stored
-          .filter((rec) => rec && rec.assessment && rec.saved_id)
           .map(buildBrowserPerpsSummary)
           .filter((item) => !symbolFilter || item.symbol === symbolFilter);
       } else {
@@ -4681,9 +4951,8 @@
         if (data.storage_mode === "BROWSER_LOCAL_STORAGE_DEMO") {
           state.storageMode = "BROWSER_LOCAL_STORAGE_DEMO";
           syncStorageDisclosures();
-          const stored = readBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY);
+          const stored = readValidBrowserPerpsRecords();
           items = stored
-            .filter((rec) => rec && rec.assessment && rec.saved_id)
             .map(buildBrowserPerpsSummary)
             .filter((item) => !symbolFilter || item.symbol === symbolFilter);
         } else {
@@ -5471,6 +5740,12 @@
       renderOrderbookConcentrationHtml,
       renderPerpsSizeSensitivitySvg,
       renderPerpsComparisonPanel,
+      isValidBrowserPerpsAssessment,
+      isValidBrowserPerpsRecord,
+      readValidBrowserPerpsRecords,
+      buildBrowserPerpsSummary,
+      saveBrowserPerpsSnapshot,
+      getBrowserPerpsRecordById,
     });
   }
 

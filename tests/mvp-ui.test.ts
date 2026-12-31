@@ -1170,4 +1170,494 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     });
     expect(plainWithPosSpread).toContain("Spread: 12.5 bps");
   });
+
+  it("B-03: defensively validates browser localStorage Perps snapshots, skips corrupted entries, and preserves genuine v1.0 and v1.1 records", () => {
+    const STORAGE_KEY = "exitiq_browser_perps_snapshots_v1";
+    const storageBacking = new Map<string, string>();
+    const makeDummyEl = () => ({
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setAttribute: () => {},
+      getAttribute: () => null,
+      classList: {
+        add: () => {},
+        remove: () => {},
+        toggle: () => {},
+        contains: () => false,
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      style: {},
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      disabled: false,
+      checked: false,
+    });
+
+    const appSandbox: Record<string, unknown> = {
+      EXITIQ_UI: dashboardUtils,
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      addEventListener: () => {},
+      document: {
+        getElementById: () => makeDummyEl(),
+        querySelector: () => makeDummyEl(),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      location: { origin: "http://127.0.0.1:3000", search: "", hash: "" },
+      localStorage: {
+        getItem: (key: string) =>
+          storageBacking.has(key) ? storageBacking.get(key)! : null,
+        setItem: (key: string, val: string) => {
+          storageBacking.set(key, String(val));
+        },
+        removeItem: (key: string) => {
+          storageBacking.delete(key);
+        },
+      },
+      URLSearchParams,
+      console,
+      setTimeout,
+      clearTimeout,
+      Intl,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      Date,
+      JSON,
+      Boolean,
+      RegExp,
+      Error,
+      Promise,
+      Set,
+      Map,
+    };
+    appSandbox.window = appSandbox;
+    appSandbox.globalThis = appSandbox;
+    vm.runInNewContext(
+      readFileSync(resolve(PROJECT_ROOT, "public/app.js"), "utf-8"),
+      appSandbox,
+    );
+
+    const perpsUi = appSandbox.EXITIQ_PERPS_UI as {
+      isValidBrowserPerpsAssessment: (value: unknown) => boolean;
+      isValidBrowserPerpsRecord: (record: unknown) => boolean;
+      readValidBrowserPerpsRecords: () => Array<{
+        saved_id: string;
+        saved_at_utc: string;
+        assessment: Record<string, unknown>;
+      }>;
+      buildBrowserPerpsSummary: (rec: unknown) => {
+        saved_id: string;
+        symbol: string;
+        side: string;
+        coverage_pct: number | null;
+        overall_verdict: string;
+      };
+      saveBrowserPerpsSnapshot: (
+        assessment: unknown,
+        savedMeta?: { saved_id?: string; saved_at_utc?: string },
+      ) => {
+        saved_id: string;
+        saved_at_utc: string;
+        assessment: unknown;
+      } | null;
+      getBrowserPerpsRecordById: (savedId: string) => {
+        saved_id: string;
+        saved_at_utc: string;
+        assessment: Record<string, unknown>;
+      } | null;
+    };
+
+    const validV11Snapshot: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 25,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+        slot: 510_000,
+      },
+      mark_price: 100,
+      mark_price_slot: 510_001,
+      orderbook_slot: 510_000,
+      best_bid: 99.9,
+      best_ask: 100.1,
+      mid_price: 100,
+      spread_bps: 20,
+      bids: [
+        [99.9, 1000],
+        [99.5, 2000],
+      ],
+      asks: [
+        [100.1, 1000],
+        [100.5, 2000],
+      ],
+      total_bid_depth_usd: 298_900,
+      total_ask_depth_usd: 301_100,
+      bid_levels_count: 2,
+      ask_levels_count: 2,
+      funding: {
+        available: true,
+        latest_rate_pct_per_interval: "0.0012",
+        annualized_rate_pct_est: "10.51",
+        latest_timestamp_utc: "2026-12-16T00:00:00.000Z",
+        interval_seconds: 3600,
+        sample_count: 1,
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: 25,
+        initial_margin_rate_pct: 4,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 2,
+        cancel_order_factor_bps: 7500,
+        backstop_factor_bps: 2000,
+        high_risk_factor_bps: 1000,
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.00005,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-16T00:00:00.000Z",
+        age_seconds: 1,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [
+          "/v1/view/exchange/markets",
+          "/v1/view/orderbook/SOL",
+        ],
+        slot_skew: 1,
+        mixed_feed_freshness: false,
+        slot_skew_warning: null,
+      },
+    };
+    const validV11Assessment = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      validV11Snapshot,
+    );
+
+    // Genuine historical v1.0 assessment (omits schema_version, collateral_input_mode, market_limits, slot_skew)
+    const legacyV10Assessment: Record<string, unknown> = {
+      assessment_kind: "PERPS_EXIT_INTELLIGENCE",
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      read_only: true,
+      execution_verified: false,
+      market: {
+        symbol: "JUP",
+        name: "Jupiter",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 10,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        market_pubkey: null,
+        slot: 478_289_900,
+      },
+      market_context: {
+        symbol: "JUP",
+        mark_price: 0.2,
+        mark_price_slot: 478_289_901,
+        orderbook_slot: 478_289_900,
+        best_bid: 0.199,
+        best_ask: 0.201,
+        mid_price: 0.2,
+        spread_bps: 100,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-05T00:00:00.000Z",
+        age_seconds: 2,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: ["/v1/view/exchange/markets"],
+      },
+      position: {
+        side: "short",
+        closing_action: "BUY_FROM_ASKS",
+        notional_usd: 25_000,
+        base_size: 125_000,
+        entry_price: 0.2,
+        entry_price_assumed_mark: true,
+        collateral_usd: 5_000,
+        implied_leverage: 5,
+        current_unrealized_pnl_usd: 0,
+      },
+      exit_execution_estimate: {
+        coverage_pct: 100,
+        sufficient_visible_depth: true,
+        vwap_close_price: 0.2015,
+        total_estimated_exit_friction_bps: 78.5,
+        total_estimated_exit_friction_usd: 196.25,
+      },
+      depth_ladder: [
+        {
+          band_bps: 50,
+          band_label: "Within 50 bps",
+          notional_usd: 30_000,
+          levels_count: 8,
+          covers_position_pct: 100,
+        },
+      ],
+      orderbook_concentration: {
+        closing_side: "asks",
+        visible_levels_count: 20,
+        total_visible_closing_depth_usd: 120_000,
+        classification: "MODERATE_CONCENTRATION",
+        top_1_level_share_pct: 18,
+        top_3_levels_share_pct: 42,
+        top_5_levels_share_pct: 61,
+      },
+      size_sensitivity_curve: [
+        {
+          multiplier: 1,
+          multiplier_label: "1x",
+          notional_usd: 25_000,
+          coverage_pct: 100,
+          vwap_close_price: 0.2015,
+          total_estimated_exit_friction_bps: 78.5,
+          total_estimated_exit_friction_usd: 196.25,
+          sufficient_visible_depth: true,
+        },
+      ],
+      stress_scenarios: [
+        {
+          label: "Mild Adverse Move",
+          assumptions: {
+            adverse_price_move_pct: 5,
+            book_depth_haircut_pct: 25,
+          },
+          illustrative_maintenance_margin: {
+            status: "ABOVE_ILLUSTRATIVE_MM",
+            estimated_buffer_above_maintenance_usd: 2_400,
+          },
+        },
+      ],
+      resilience_assessment: {
+        overall_liquidity_verdict: "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+        plain_language_summary: "Historical v1.0 JUP short assessment.",
+        dimensions: [
+          {
+            key: "book_coverage",
+            label: "Visible Closing Book Coverage",
+            status: "FAVORABLE",
+            headline_value: "100%",
+            explanation: "Historical v1.0 coverage.",
+          },
+        ],
+        main_risks: ["Displayed book depth is not a guaranteed fill."],
+      },
+      disclaimers: {
+        execution: "Execution disclaimer.",
+        margin: "Margin disclaimer.",
+        stress: "Stress disclaimer.",
+      },
+    };
+
+    // 1. Malformed JSON & non-array top-level values return [] safely
+    for (const badRaw of ["{corrupted-json", "{}", "null", "123", '"string"']) {
+      storageBacking.set(STORAGE_KEY, badRaw);
+      expect(perpsUi.readValidBrowserPerpsRecords()).toEqual([]);
+    }
+
+    // 2. Direct validator checks on valid v1.0, valid v1.1, and invalid shapes/values
+    expect(perpsUi.isValidBrowserPerpsAssessment(validV11Assessment)).toBe(true);
+    expect(perpsUi.isValidBrowserPerpsAssessment(legacyV10Assessment)).toBe(true);
+    for (const badTop of [null, undefined, 42, "str", [], {}]) {
+      expect(perpsUi.isValidBrowserPerpsAssessment(badTop)).toBe(false);
+      expect(perpsUi.isValidBrowserPerpsRecord(badTop)).toBe(false);
+    }
+
+    // Direct NaN / Infinity / invalid closing_action checks
+    for (const badAction of [null, undefined, "", "MARKET_CLOSE", 123, {}, []]) {
+      const clone = structuredClone(legacyV10Assessment);
+      (clone.position as Record<string, unknown>).closing_action = badAction;
+      expect(perpsUi.isValidBrowserPerpsAssessment(clone)).toBe(false);
+    }
+    for (const badNum of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      const badMult = structuredClone(legacyV10Assessment);
+      (badMult.size_sensitivity_curve as Array<Record<string, unknown>>)[0]!.multiplier =
+        badNum;
+      expect(perpsUi.isValidBrowserPerpsAssessment(badMult)).toBe(false);
+
+      const badMove = structuredClone(legacyV10Assessment);
+      (
+        (badMove.stress_scenarios as Array<Record<string, unknown>>)[0]!
+          .assumptions as Record<string, unknown>
+      ).adverse_price_move_pct = badNum;
+      expect(perpsUi.isValidBrowserPerpsAssessment(badMove)).toBe(false);
+
+      const badSlot = structuredClone(legacyV10Assessment);
+      (badSlot.market_context as Record<string, unknown>).orderbook_slot = badNum;
+      expect(perpsUi.isValidBrowserPerpsAssessment(badSlot)).toBe(false);
+    }
+
+    // 3. Mixed localStorage array: corrupted entries skipped, valid v1.1 & v1.0 preserved and summarizable
+    const makeCorruptRec = (
+      id: string,
+      mutate: (a: Record<string, unknown>) => void,
+    ) => {
+      const clone = structuredClone(legacyV10Assessment);
+      mutate(clone);
+      return {
+        saved_id: id,
+        saved_at_utc: "2026-12-06T00:00:00.000Z",
+        storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+        is_saved_snapshot: true,
+        assessment: clone,
+      };
+    };
+
+    const validV11Rec = {
+      saved_id: "11111111-1111-4111-8111-111111111111",
+      saved_at_utc: "2026-12-16T01:00:00.000Z",
+      storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+      is_saved_snapshot: true,
+      assessment: validV11Assessment,
+    };
+    const validV10Rec = {
+      saved_id: "22222222-2222-4222-8222-222222222222",
+      saved_at_utc: "2026-12-05T00:00:00.000Z",
+      storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+      is_saved_snapshot: true,
+      assessment: legacyV10Assessment,
+    };
+
+    const mixedStoredPayload = [
+      null,
+      [],
+      {},
+      { saved_id: "missing-timestamp", assessment: legacyV10Assessment },
+      { saved_id: "", saved_at_utc: "2026-12-06T00:00:00.000Z", assessment: legacyV10Assessment },
+      validV11Rec,
+      makeCorruptRec("corrupt-disclaimers", (a) => {
+        a.disclaimers = null;
+      }),
+      makeCorruptRec("corrupt-market", (a) => {
+        a.market = null;
+      }),
+      makeCorruptRec("corrupt-closing-action", (a) => {
+        (a.position as Record<string, unknown>).closing_action = null;
+      }),
+      makeCorruptRec("corrupt-closing-action-str", (a) => {
+        (a.position as Record<string, unknown>).closing_action = "INVALID";
+      }),
+      makeCorruptRec("corrupt-levels-count", (a) => {
+        (a.orderbook_concentration as Record<string, unknown>).visible_levels_count = -2;
+      }),
+      makeCorruptRec("corrupt-dimension-headline", (a) => {
+        delete (
+          (a.resilience_assessment as Record<string, unknown>)
+            .dimensions as Array<Record<string, unknown>>
+        )[0]!.headline_value;
+      }),
+      makeCorruptRec("corrupt-stress-null", (a) => {
+        a.stress_scenarios = [null];
+      }),
+      makeCorruptRec("corrupt-stress-empty", (a) => {
+        a.stress_scenarios = [{}];
+      }),
+      makeCorruptRec("corrupt-sensitivity-null", (a) => {
+        a.size_sensitivity_curve = [null];
+      }),
+      makeCorruptRec("corrupt-ladder-null", (a) => {
+        a.depth_ladder = [null];
+      }),
+      makeCorruptRec("corrupt-numeric-str", (a) => {
+        (
+          (a.stress_scenarios as Array<Record<string, unknown>>)[0]!
+            .assumptions as Record<string, unknown>
+        ).adverse_price_move_pct = "NaN";
+      }),
+      validV10Rec,
+    ];
+
+    storageBacking.set(STORAGE_KEY, JSON.stringify(mixedStoredPayload));
+
+    const validRecords = perpsUi.readValidBrowserPerpsRecords();
+    expect(validRecords.map((r) => r.saved_id)).toEqual([
+      validV11Rec.saved_id,
+      validV10Rec.saved_id,
+    ]);
+
+    const summaries = validRecords.map((r) =>
+      perpsUi.buildBrowserPerpsSummary(r),
+    );
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0]).toMatchObject({
+      saved_id: validV11Rec.saved_id,
+      symbol: "SOL",
+      side: "long",
+      coverage_pct: 100,
+    });
+    expect(summaries[1]).toMatchObject({
+      saved_id: validV10Rec.saved_id,
+      symbol: "JUP",
+      side: "short",
+      coverage_pct: 100,
+    });
+
+    // getBrowserPerpsRecordById returns valid records and null for corrupted IDs
+    expect(perpsUi.getBrowserPerpsRecordById(validV11Rec.saved_id)?.saved_id).toBe(
+      validV11Rec.saved_id,
+    );
+    expect(perpsUi.getBrowserPerpsRecordById(validV10Rec.saved_id)?.saved_id).toBe(
+      validV10Rec.saved_id,
+    );
+    expect(perpsUi.getBrowserPerpsRecordById("corrupt-stress-empty")).toBeNull();
+    expect(perpsUi.getBrowserPerpsRecordById("corrupt-closing-action")).toBeNull();
+
+    // 4. saveBrowserPerpsSnapshot rejects invalid assessments, cleans corrupt entries, and enforces 50-item FIFO cap
+    expect(perpsUi.saveBrowserPerpsSnapshot({ bad: true })).toBeNull();
+
+    const savedNew = perpsUi.saveBrowserPerpsSnapshot(validV11Assessment, {
+      saved_id: "33333333-3333-4333-8333-333333333333",
+      saved_at_utc: "2026-12-16T02:00:00.000Z",
+    });
+    expect(savedNew).not.toBeNull();
+    expect(savedNew!.saved_id).toBe("33333333-3333-4333-8333-333333333333");
+
+    const afterSaveRaw = JSON.parse(storageBacking.get(STORAGE_KEY)!) as Array<{
+      saved_id: string;
+    }>;
+    expect(afterSaveRaw.map((r) => r.saved_id)).toEqual([
+      "33333333-3333-4333-8333-333333333333",
+      validV11Rec.saved_id,
+      validV10Rec.saved_id,
+    ]);
+
+    // Verify 50-item FIFO cap preserves newest 50 valid records
+    for (let i = 0; i < 52; i++) {
+      perpsUi.saveBrowserPerpsSnapshot(validV11Assessment, {
+        saved_id: `fifo-id-${i}`,
+        saved_at_utc: "2026-12-16T03:00:00.000Z",
+      });
+    }
+    const afterFifo = perpsUi.readValidBrowserPerpsRecords();
+    expect(afterFifo).toHaveLength(50);
+    expect(afterFifo[0]!.saved_id).toBe("fifo-id-51");
+    expect(afterFifo[49]!.saved_id).toBe("fifo-id-2");
+    expect(perpsUi.getBrowserPerpsRecordById("fifo-id-0")).toBeNull();
+  });
 });
