@@ -1660,4 +1660,881 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     expect(afterFifo[49]!.saved_id).toBe("fifo-id-2");
     expect(perpsUi.getBrowserPerpsRecordById("fifo-id-0")).toBeNull();
   });
+
+  it("B-01: saves exact-slot snapshots via POST /:id/save in SQLite mode, uses localStorage directly in stateless mode, handles 409/404/422/500/storage errors, and guards overlapping clicks", async () => {
+    const STORAGE_KEY = "exitiq_browser_perps_snapshots_v1";
+    const appSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/app.js"),
+      "utf-8",
+    );
+    // Ensure frontend never falls back to legacy live-refetching ?save=1 endpoint
+    expect(appSource).not.toContain("/api/perps/assessments?save=1");
+
+    const storageBacking = new Map<string, string>();
+    let throwOnGetItem: Error | null = null;
+    let throwOnSetItem: Error | null = null;
+    let setItemCalls = 0;
+
+    type MockFetchCall = {
+      url: string;
+      init?: {
+        method?: string;
+        headers?: Record<string, string>;
+        body?: string;
+      };
+    };
+    type MockFetchResp = {
+      ok: boolean;
+      status: number;
+      headers: { get: (k: string) => string | null };
+      json: () => Promise<unknown>;
+    };
+
+    const fetchCalls: MockFetchCall[] = [];
+    let fetchHandler: (
+      url: string,
+      init?: MockFetchCall["init"],
+    ) => Promise<MockFetchResp> = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({
+        storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+        assessments: [],
+      }),
+    });
+
+    const makeJsonResp = (status: number, body: unknown): MockFetchResp => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: () => null },
+      json: async () => body,
+    });
+
+    const makeDummyEl = () => {
+      const classes = new Set<string>();
+      const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
+      return {
+        addEventListener: (event: string, fn: (...args: unknown[]) => unknown) => {
+          const list = listeners.get(event) || [];
+          list.push(fn);
+          listeners.set(event, list);
+        },
+        removeEventListener: (
+          event: string,
+          fn: (...args: unknown[]) => unknown,
+        ) => {
+          const list = listeners.get(event) || [];
+          listeners.set(
+            event,
+            list.filter((item) => item !== fn),
+          );
+        },
+        triggerEvent: async (event: string) => {
+          const list = listeners.get(event) || [];
+          for (const fn of list) {
+            await fn();
+          }
+        },
+        clearListeners: () => {
+          listeners.clear();
+        },
+        setAttribute: () => {},
+        getAttribute: () => null,
+        classList: {
+          add: (c: string) => {
+            classes.add(c);
+          },
+          remove: (c: string) => {
+            classes.delete(c);
+          },
+          toggle: (c: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c);
+              else classes.add(c);
+            } else if (force) {
+              classes.add(c);
+            } else {
+              classes.delete(c);
+            }
+          },
+          contains: (c: string) => classes.has(c),
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        style: {},
+        value: "",
+        textContent: "",
+        innerHTML: "",
+        disabled: false,
+        checked: false,
+      };
+    };
+
+    const trackedElements: Record<string, ReturnType<typeof makeDummyEl>> = {
+      "nav-saved-count": makeDummyEl(),
+      "perps-bar-saved-count": makeDummyEl(),
+      "saved-list-count": makeDummyEl(),
+      "saved-storage-notice": makeDummyEl(),
+      "perps-save-btn": makeDummyEl(),
+      "perps-form-error": makeDummyEl(),
+      "perps-results-view": makeDummyEl(),
+    };
+    const scheduledTimers: Array<{ id: number; fn: () => void; ms: number }> =
+      [];
+    let nextTimerId = 1;
+
+    const appSandbox: Record<string, unknown> = {
+      EXITIQ_UI: dashboardUtils,
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      addEventListener: () => {},
+      document: {
+        getElementById: (id: string) => trackedElements[id] || makeDummyEl(),
+        querySelector: () => makeDummyEl(),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      location: { origin: "http://127.0.0.1:3000", search: "", hash: "" },
+      localStorage: {
+        getItem: (key: string) => {
+          if (throwOnGetItem) throw throwOnGetItem;
+          return storageBacking.has(key) ? storageBacking.get(key)! : null;
+        },
+        setItem: (key: string, val: string) => {
+          setItemCalls += 1;
+          if (throwOnSetItem) throw throwOnSetItem;
+          storageBacking.set(key, String(val));
+        },
+        removeItem: (key: string) => {
+          storageBacking.delete(key);
+        },
+      },
+      fetch: async (url: string, init?: MockFetchCall["init"]) => {
+        fetchCalls.push({ url, init });
+        return fetchHandler(url, init);
+      },
+      structuredClone,
+      URLSearchParams,
+      encodeURIComponent,
+      console,
+      setTimeout: (fn: () => void, ms?: number) => {
+        const id = nextTimerId++;
+        scheduledTimers.push({ id, fn, ms: ms ?? 0 });
+        return id;
+      },
+      clearTimeout: (id: number) => {
+        const idx = scheduledTimers.findIndex((t) => t.id === id);
+        if (idx !== -1) scheduledTimers.splice(idx, 1);
+      },
+      Intl,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      Date,
+      JSON,
+      Boolean,
+      RegExp,
+      Error,
+      Promise,
+      Set,
+      Map,
+    };
+    appSandbox.window = appSandbox;
+    appSandbox.globalThis = appSandbox;
+    vm.runInNewContext(appSource, appSandbox);
+
+    const perpsUi = appSandbox.EXITIQ_PERPS_UI as {
+      applyStorageModeFromServer: (mode: string) => void;
+      getStorageMode: () => string;
+      renderPerpsAssessment: (result: unknown) => void;
+      saveCurrentPerpsSnapshot: (assessment: unknown) => Promise<{
+        ok: boolean;
+        skipped?: boolean;
+        status?: number;
+        reason?: string;
+        error?: string;
+        storage_mode?: string;
+        assessment_id?: string;
+        saved_snapshot?: {
+          saved_id: string;
+          saved_at_utc: string;
+          storage_mode: string;
+        };
+        record?: {
+          saved_id: string;
+          saved_at_utc: string;
+          assessment: Record<string, unknown>;
+        };
+      }>;
+      isValidBrowserPerpsRecord: (record: unknown) => boolean;
+      readValidBrowserPerpsRecords: () => Array<{
+        saved_id: string;
+        saved_at_utc: string;
+        assessment: Record<string, unknown>;
+      }>;
+      getBrowserPerpsRecordById: (savedId: string) => {
+        saved_id: string;
+        saved_at_utc: string;
+        assessment: Record<string, unknown>;
+      } | null;
+      buildBrowserPerpsSummary: (rec: unknown) => {
+        saved_id: string;
+        symbol: string;
+        orderbook_slot: number;
+      };
+    };
+
+    const snapshot: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 25,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+        slot: 520_100,
+      },
+      mark_price: 100,
+      mark_price_slot: 520_104,
+      orderbook_slot: 520_100,
+      best_bid: 99.9,
+      best_ask: 100.1,
+      mid_price: 100,
+      spread_bps: 20,
+      bids: [
+        [99.9, 1000],
+        [99.5, 2000],
+      ],
+      asks: [
+        [100.1, 1000],
+        [100.5, 2000],
+      ],
+      total_bid_depth_usd: 298_900,
+      total_ask_depth_usd: 301_100,
+      bid_levels_count: 2,
+      ask_levels_count: 2,
+      funding: {
+        available: true,
+        latest_rate_pct_per_interval: "0.0012",
+        annualized_rate_pct_est: "10.51",
+        latest_timestamp_utc: "2026-12-16T00:00:00.000Z",
+        interval_seconds: 3600,
+        sample_count: 1,
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: 25,
+        initial_margin_rate_pct: 4,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 2,
+        cancel_order_factor_bps: 7500,
+        backstop_factor_bps: 2000,
+        high_risk_factor_bps: 1000,
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.00005,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-16T00:00:00.000Z",
+        age_seconds: 1,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [
+          "/v1/view/exchange/markets",
+          "/v1/view/orderbook/SOL",
+        ],
+        slot_skew: 4,
+        mixed_feed_freshness: false,
+        slot_skew_warning: null,
+      },
+    };
+
+    const baseAssessment = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+      snapshot,
+    );
+    const ASSESSMENT_ID = "11111111-2222-4333-8444-555555555555";
+    const assessmentWithId = {
+      ...structuredClone(baseAssessment),
+      assessment_id: ASSESSMENT_ID,
+    };
+    const assessmentBeforeSave = structuredClone(assessmentWithId);
+
+    // 1. Local SQLite mode: exact-slot POST /:id/save with strict empty {} body and zero Phoenix refetches
+    perpsUi.applyStorageModeFromServer("LOCAL_SQLITE_SNAPSHOTS");
+    fetchCalls.length = 0;
+    fetchHandler = async (url, init) => {
+      if (url === `/api/perps/assessments/${ASSESSMENT_ID}/save`) {
+        return makeJsonResp(201, {
+          schema_version: "1.1",
+          assessment_id: ASSESSMENT_ID,
+          saved_snapshot: {
+            saved_id: ASSESSMENT_ID,
+            saved_at_utc: "2027-01-01T12:00:00.000Z",
+            storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+          },
+        });
+      }
+      if (url === "/api/perps/assessments?limit=100" && !init) {
+        return makeJsonResp(200, {
+          schema_version: "1.1",
+          storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+          assessments: [
+            {
+              saved_id: ASSESSMENT_ID,
+              saved_at_utc: "2027-01-01T12:00:00.000Z",
+              symbol: "SOL",
+              side: "long",
+              notional_usd: 50_000,
+              leverage: 5,
+              orderbook_slot: 520_100,
+              freshness_status: "live",
+              coverage_pct: 100,
+              total_friction_bps: 13.5,
+              top_3_share_pct: 100,
+              overall_verdict: "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const sqliteOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(sqliteOutcome).toMatchObject({
+      ok: true,
+      status: 201,
+      storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+      assessment_id: ASSESSMENT_ID,
+      saved_snapshot: {
+        saved_id: ASSESSMENT_ID,
+        saved_at_utc: "2027-01-01T12:00:00.000Z",
+        storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+      },
+    });
+    expect(fetchCalls).toHaveLength(2);
+    expect(fetchCalls[0]).toEqual({
+      url: `/api/perps/assessments/${ASSESSMENT_ID}/save`,
+      init: {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      },
+    });
+    expect(fetchCalls[1]?.url).toBe("/api/perps/assessments?limit=100");
+    // Zero Phoenix refetches or legacy ?save=1 reassessment calls
+    expect(
+      fetchCalls.some(
+        (c) =>
+          c.url.includes("?save=1") ||
+          c.url.includes("/api/perps/market") ||
+          (c.url === "/api/perps/assessments" && c.init?.method === "POST"),
+      ),
+    ).toBe(false);
+    // Displayed assessment remains completely unmutated with original slots
+    expect(assessmentWithId).toEqual(assessmentBeforeSave);
+    expect(trackedElements["nav-saved-count"]!.textContent).toBe("1");
+    expect(trackedElements["perps-bar-saved-count"]!.textContent).toBe("1");
+
+    // 2. Stateless Vercel mode: saves directly to localStorage with ZERO network requests
+    perpsUi.applyStorageModeFromServer("BROWSER_LOCAL_STORAGE_DEMO");
+    fetchCalls.length = 0;
+    storageBacking.clear();
+
+    const statelessAssessment = structuredClone(assessmentWithId);
+    const statelessOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(statelessAssessment);
+    expect(fetchCalls).toHaveLength(0);
+    expect(statelessOutcome.ok).toBe(true);
+    expect(statelessOutcome.storage_mode).toBe("BROWSER_LOCAL_STORAGE_DEMO");
+    expect(statelessOutcome.saved_snapshot?.saved_id).toBe(ASSESSMENT_ID);
+
+    // Mutating caller object after save must not mutate persisted browser record
+    statelessAssessment.market_context.orderbook_slot = 999_999;
+    const reopenedStateless = perpsUi.getBrowserPerpsRecordById(ASSESSMENT_ID);
+    expect(reopenedStateless).not.toBeNull();
+    expect(perpsUi.isValidBrowserPerpsRecord(reopenedStateless)).toBe(true);
+    expect(
+      (reopenedStateless!.assessment.market_context as Record<string, unknown>)
+        .orderbook_slot,
+    ).toBe(520_100);
+    expect(
+      (reopenedStateless!.assessment.market_context as Record<string, unknown>)
+        .mark_price_slot,
+    ).toBe(520_104);
+    expect(reopenedStateless!.assessment.assessment_id).toBe(ASSESSMENT_ID);
+    expect(perpsUi.buildBrowserPerpsSummary(reopenedStateless)).toMatchObject({
+      saved_id: ASSESSMENT_ID,
+      symbol: "SOL",
+      orderbook_slot: 520_100,
+    });
+
+    // 3. HTTP 409 fallback: switches storage mode to BROWSER_LOCAL_STORAGE_DEMO and persists exact snapshot locally
+    perpsUi.applyStorageModeFromServer("LOCAL_SQLITE_SNAPSHOTS");
+    fetchCalls.length = 0;
+    storageBacking.clear();
+    const FALLBACK_ID = "22222222-3333-4444-8555-666666666666";
+    const fallbackAssessment = {
+      ...structuredClone(baseAssessment),
+      assessment_id: FALLBACK_ID,
+    };
+    fetchHandler = async (url) => {
+      if (url === `/api/perps/assessments/${FALLBACK_ID}/save`) {
+        return makeJsonResp(409, {
+          error:
+            "Server SQLite persistence is disabled in stateless Vercel demo mode.",
+          storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+        });
+      }
+      throw new Error(`Unexpected fetch URL during 409 fallback: ${url}`);
+    };
+
+    const fallbackOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(fallbackAssessment);
+    expect(fallbackOutcome.ok).toBe(true);
+    expect(fallbackOutcome.storage_mode).toBe("BROWSER_LOCAL_STORAGE_DEMO");
+    expect(perpsUi.getStorageMode()).toBe("BROWSER_LOCAL_STORAGE_DEMO");
+    // Only the initial POST /:id/save occurred — zero Phoenix refetch or extra server requests
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]?.url).toBe(
+      `/api/perps/assessments/${FALLBACK_ID}/save`,
+    );
+    const reopenedFallback = perpsUi.getBrowserPerpsRecordById(FALLBACK_ID);
+    expect(reopenedFallback).not.toBeNull();
+    expect(perpsUi.isValidBrowserPerpsRecord(reopenedFallback)).toBe(true);
+    expect(
+      (reopenedFallback!.assessment.market_context as Record<string, unknown>)
+        .orderbook_slot,
+    ).toBe(520_100);
+    expect(
+      (reopenedFallback!.assessment.market_context as Record<string, unknown>)
+        .mark_price_slot,
+    ).toBe(520_104);
+
+    // 4. HTTP 404 expired/missing server cache entry: explicit error, no silent fallback, no ?save=1 retry
+    perpsUi.applyStorageModeFromServer("LOCAL_SQLITE_SNAPSHOTS");
+    fetchCalls.length = 0;
+    storageBacking.clear();
+    fetchHandler = async () =>
+      makeJsonResp(404, {
+        error: "Perps assessment not found or expired in server session cache.",
+      });
+
+    const expiredOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(expiredOutcome).toMatchObject({
+      ok: false,
+      status: 404,
+      reason: "EXPIRED_OR_NOT_FOUND",
+    });
+    expect(expiredOutcome.error).toContain("expired");
+    expect(fetchCalls).toHaveLength(1);
+    expect(perpsUi.readValidBrowserPerpsRecords()).toEqual([]);
+
+    // 5. HTTP 422, HTTP 500, network failure, missing assessment_id, and invalid assessment
+    fetchHandler = async () =>
+      makeJsonResp(422, {
+        error: "Cannot persist snapshot with unavailable mark price.",
+      });
+    const unpersistableOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(unpersistableOutcome).toMatchObject({
+      ok: false,
+      status: 422,
+      reason: "UNPERSISTABLE_SNAPSHOT",
+    });
+    expect(unpersistableOutcome.error).toContain("unavailable mark price");
+
+    fetchHandler = async () =>
+      makeJsonResp(500, { error: "Internal SQLite write failure" });
+    const serverErrOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(serverErrOutcome).toMatchObject({
+      ok: false,
+      status: 500,
+      reason: "SERVER_ERROR",
+    });
+    expect(serverErrOutcome.error).toContain("Internal SQLite write failure");
+
+    fetchHandler = async () => {
+      throw new Error("ECONNREFUSED");
+    };
+    const netErrOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(netErrOutcome).toMatchObject({
+      ok: false,
+      reason: "NETWORK_ERROR",
+    });
+    expect(netErrOutcome.error).toContain("ECONNREFUSED");
+
+    fetchCalls.length = 0;
+    const missingIdOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(baseAssessment);
+    expect(missingIdOutcome).toMatchObject({
+      ok: false,
+      reason: "MISSING_ASSESSMENT_ID",
+    });
+    expect(fetchCalls).toHaveLength(0);
+
+    const invalidAssessOutcome = await perpsUi.saveCurrentPerpsSnapshot({
+      bad: true,
+    });
+    expect(invalidAssessOutcome).toMatchObject({
+      ok: false,
+      reason: "INVALID_ASSESSMENT",
+    });
+    expect(fetchCalls).toHaveLength(0);
+
+    // 6. localStorage exceptions (getItem throws, setItem/quota throws) preserve existing records; corrupted JSON recovers
+    perpsUi.applyStorageModeFromServer("BROWSER_LOCAL_STORAGE_DEMO");
+    storageBacking.clear();
+    const seedOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(seedOutcome.ok).toBe(true);
+
+    // 6a. getItem throws -> refuses to call setItem and never wipes valid records
+    setItemCalls = 0;
+    throwOnGetItem = new Error("SecurityError: localStorage disabled");
+    const getItemErrOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(fallbackAssessment);
+    throwOnGetItem = null;
+    expect(getItemErrOutcome).toMatchObject({
+      ok: false,
+      reason: "BROWSER_STORAGE_ERROR",
+    });
+    expect(setItemCalls).toBe(0);
+    expect(perpsUi.getBrowserPerpsRecordById(ASSESSMENT_ID)).not.toBeNull();
+
+    // 6b. setItem throws (QuotaExceededError) -> returns explicit error and keeps existing records intact
+    throwOnSetItem = new Error("QuotaExceededError: storage full");
+    const quotaErrOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(fallbackAssessment);
+    throwOnSetItem = null;
+    expect(quotaErrOutcome).toMatchObject({
+      ok: false,
+      reason: "BROWSER_STORAGE_ERROR",
+    });
+    expect(quotaErrOutcome.error).toContain("localStorage");
+    expect(perpsUi.readValidBrowserPerpsRecords().map((r) => r.saved_id)).toEqual([
+      ASSESSMENT_ID,
+    ]);
+
+    // 6c. Corrupted JSON string in localStorage (readable, non-throwing storage) recovers cleanly on save
+    storageBacking.set(STORAGE_KEY, "{corrupted-json");
+    const recoveryOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(fallbackAssessment);
+    expect(recoveryOutcome.ok).toBe(true);
+    expect(perpsUi.readValidBrowserPerpsRecords().map((r) => r.saved_id)).toEqual([
+      FALLBACK_ID,
+    ]);
+
+    // 7. Overlapping save / duplicate-click protection
+    perpsUi.applyStorageModeFromServer("LOCAL_SQLITE_SNAPSHOTS");
+    fetchCalls.length = 0;
+    let releaseFirstSave!: () => void;
+    const firstSaveGate = new Promise<void>((res) => {
+      releaseFirstSave = res;
+    });
+    fetchHandler = async (url, init) => {
+      if (url === `/api/perps/assessments/${ASSESSMENT_ID}/save`) {
+        await firstSaveGate;
+        return makeJsonResp(201, {
+          schema_version: "1.1",
+          assessment_id: ASSESSMENT_ID,
+          saved_snapshot: {
+            saved_id: ASSESSMENT_ID,
+            saved_at_utc: "2027-01-01T12:05:00.000Z",
+            storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+          },
+        });
+      }
+      if (url === "/api/perps/assessments?limit=100" && !init) {
+        return makeJsonResp(200, {
+          schema_version: "1.1",
+          storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+          assessments: [],
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const firstPromise = perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    const overlappingOutcome =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(overlappingOutcome).toEqual({
+      ok: false,
+      skipped: true,
+      reason: "SAVE_IN_PROGRESS",
+    });
+    // Only one POST /:id/save in flight
+    expect(
+      fetchCalls.filter(
+        (c) => c.url === `/api/perps/assessments/${ASSESSMENT_ID}/save`,
+      ),
+    ).toHaveLength(1);
+
+    releaseFirstSave();
+    const firstResolved = await firstPromise;
+    expect(firstResolved.ok).toBe(true);
+
+    // Lock is released once the first save completes
+    const secondResolved =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(secondResolved.ok).toBe(true);
+    expect(
+      fetchCalls.filter(
+        (c) => c.url === `/api/perps/assessments/${ASSESSMENT_ID}/save`,
+      ),
+    ).toHaveLength(2);
+
+    // 8. B1-A1: Malformed or incomplete HTTP 201 responses must fail closed with SERVER_ERROR
+    //    (never falsely returning ok: true, never fabricating saved metadata, never falling back to browser storage)
+    perpsUi.applyStorageModeFromServer("LOCAL_SQLITE_SNAPSHOTS");
+    storageBacking.clear();
+
+    const malformed201Cases: Array<{
+      name: string;
+      responder: () => MockFetchResp;
+    }> = [
+      {
+        name: "invalid JSON (resp.json() rejects)",
+        responder: () => ({
+          ok: true,
+          status: 201,
+          headers: { get: () => null },
+          json: async () => {
+            throw new SyntaxError("Unexpected token < in JSON at position 0");
+          },
+        }),
+      },
+      {
+        name: "empty response object {}",
+        responder: () => makeJsonResp(201, {}),
+      },
+      {
+        name: "saved_snapshot: {}",
+        responder: () => makeJsonResp(201, { saved_snapshot: {} }),
+      },
+      {
+        name: "saved_snapshot: []",
+        responder: () => makeJsonResp(201, { saved_snapshot: [] }),
+      },
+      {
+        name: 'saved_snapshot: "bad"',
+        responder: () => makeJsonResp(201, { saved_snapshot: "bad" }),
+      },
+      {
+        name: "missing saved_id",
+        responder: () =>
+          makeJsonResp(201, {
+            saved_snapshot: {
+              saved_at_utc: "2027-01-01T12:10:00.000Z",
+              storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+            },
+          }),
+      },
+      {
+        name: "empty saved_id",
+        responder: () =>
+          makeJsonResp(201, {
+            saved_snapshot: {
+              saved_id: "   ",
+              saved_at_utc: "2027-01-01T12:10:00.000Z",
+              storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+            },
+          }),
+      },
+      {
+        name: "missing saved_at_utc",
+        responder: () =>
+          makeJsonResp(201, {
+            saved_snapshot: {
+              saved_id: ASSESSMENT_ID,
+              storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+            },
+          }),
+      },
+      {
+        name: "empty saved_at_utc",
+        responder: () =>
+          makeJsonResp(201, {
+            saved_snapshot: {
+              saved_id: ASSESSMENT_ID,
+              saved_at_utc: "",
+              storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+            },
+          }),
+      },
+    ];
+
+    for (const tc of malformed201Cases) {
+      fetchCalls.length = 0;
+      fetchHandler = async (url) => {
+        if (url === `/api/perps/assessments/${ASSESSMENT_ID}/save`) {
+          return tc.responder();
+        }
+        throw new Error(
+          `Unexpected follow-up fetch on malformed 201 (${tc.name}): ${url}`,
+        );
+      };
+
+      const res = await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+      expect(res.ok, tc.name).toBe(false);
+      expect(res.status, tc.name).toBe(201);
+      expect(res.reason, tc.name).toBe("SERVER_ERROR");
+      expect(res.saved_snapshot, tc.name).toBeUndefined();
+      expect(perpsUi.getStorageMode(), tc.name).toBe("LOCAL_SQLITE_SNAPSHOTS");
+      expect(perpsUi.readValidBrowserPerpsRecords(), tc.name).toEqual([]);
+      expect(fetchCalls, tc.name).toHaveLength(1);
+    }
+
+    // Positive check: valid 201 response still succeeds after malformed attempts
+    fetchCalls.length = 0;
+    fetchHandler = async (url, init) => {
+      if (url === `/api/perps/assessments/${ASSESSMENT_ID}/save`) {
+        return makeJsonResp(201, {
+          schema_version: "1.1",
+          assessment_id: ASSESSMENT_ID,
+          saved_snapshot: {
+            saved_id: ASSESSMENT_ID,
+            saved_at_utc: "2027-01-01T12:15:00.000Z",
+            storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+          },
+        });
+      }
+      if (url === "/api/perps/assessments?limit=100" && !init) {
+        return makeJsonResp(200, {
+          schema_version: "1.1",
+          storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+          assessments: [],
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    const validAfterMalformed =
+      await perpsUi.saveCurrentPerpsSnapshot(assessmentWithId);
+    expect(validAfterMalformed).toMatchObject({
+      ok: true,
+      status: 201,
+      storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+      assessment_id: ASSESSMENT_ID,
+      saved_snapshot: {
+        saved_id: ASSESSMENT_ID,
+        saved_at_utc: "2027-01-01T12:15:00.000Z",
+        storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+      },
+    });
+
+    // 9. B1-A2: Real #perps-save-btn DOM click-handler verification
+    const saveBtnEl = trackedElements["perps-save-btn"]!;
+    const formErrEl = trackedElements["perps-form-error"]!;
+    saveBtnEl.clearListeners();
+    saveBtnEl.disabled = false;
+    saveBtnEl.textContent = "Save Snapshot";
+    formErrEl.textContent = "";
+    formErrEl.innerHTML = "";
+    formErrEl.classList.add("hidden");
+    scheduledTimers.length = 0;
+
+    const domAssessment = structuredClone(assessmentWithId);
+    const domAssessmentSnapshot = structuredClone(domAssessment);
+    perpsUi.renderPerpsAssessment(domAssessment);
+
+    // 9a. Pending state, duplicate-click suppression, confirmed "Saved ✓", and 2200ms reset
+    perpsUi.applyStorageModeFromServer("LOCAL_SQLITE_SNAPSHOTS");
+    fetchCalls.length = 0;
+    let releaseDomSave!: () => void;
+    const domSaveGate = new Promise<void>((res) => {
+      releaseDomSave = res;
+    });
+    fetchHandler = async (url, init) => {
+      if (url === `/api/perps/assessments/${ASSESSMENT_ID}/save`) {
+        await domSaveGate;
+        return makeJsonResp(201, {
+          schema_version: "1.1",
+          assessment_id: ASSESSMENT_ID,
+          saved_snapshot: {
+            saved_id: ASSESSMENT_ID,
+            saved_at_utc: "2027-01-01T12:20:00.000Z",
+            storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+          },
+        });
+      }
+      if (url === "/api/perps/assessments?limit=100" && !init) {
+        return makeJsonResp(200, {
+          schema_version: "1.1",
+          storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+          assessments: [],
+        });
+      }
+      throw new Error(`Unexpected fetch URL in DOM test: ${url}`);
+    };
+
+    const firstClickPromise = saveBtnEl.triggerEvent("click");
+    // Immediately while pending: disabled + "Saving…"
+    expect(saveBtnEl.disabled).toBe(true);
+    expect(saveBtnEl.textContent).toBe("Saving…");
+    expect(formErrEl.classList.contains("hidden")).toBe(true);
+
+    // Second click while pending must NOT trigger another POST /:id/save
+    await saveBtnEl.triggerEvent("click");
+    expect(
+      fetchCalls.filter(
+        (c) => c.url === `/api/perps/assessments/${ASSESSMENT_ID}/save`,
+      ),
+    ).toHaveLength(1);
+
+    releaseDomSave();
+    await firstClickPromise;
+
+    expect(saveBtnEl.textContent).toBe("Saved ✓");
+    expect(formErrEl.classList.contains("hidden")).toBe(true);
+    expect(domAssessment).toEqual(domAssessmentSnapshot);
+
+    // Fire the 2200ms UI reset timer -> returns cleanly to enabled "Save Snapshot"
+    const resetTimer = scheduledTimers.find((t) => t.ms === 2200);
+    expect(resetTimer).toBeDefined();
+    resetTimer!.fn();
+    expect(saveBtnEl.disabled).toBe(false);
+    expect(saveBtnEl.textContent).toBe("Save Snapshot");
+
+    // 9b. Failure via malformed 201 -> button re-enabled as "Save Snapshot", never "Saved ✓", error via safe textContent sink
+    fetchCalls.length = 0;
+    fetchHandler = async () => makeJsonResp(201, { saved_snapshot: {} });
+    await saveBtnEl.triggerEvent("click");
+    expect(saveBtnEl.disabled).toBe(false);
+    expect(saveBtnEl.textContent).toBe("Save Snapshot");
+    expect(formErrEl.classList.contains("hidden")).toBe(false);
+    expect(formErrEl.textContent).toContain("Failed to save snapshot on server");
+    expect(formErrEl.innerHTML).toBe("");
+    expect(domAssessment).toEqual(domAssessmentSnapshot);
+
+    // 9c. Failure via HTTP 404 with HTML-like error string -> displayed safely via textContent only, identity & slots unchanged
+    fetchHandler = async () =>
+      makeJsonResp(404, {
+        error: "Expired <img src=x onerror=alert(1)> snapshot",
+      });
+    await saveBtnEl.triggerEvent("click");
+    expect(saveBtnEl.disabled).toBe(false);
+    expect(saveBtnEl.textContent).toBe("Save Snapshot");
+    expect(formErrEl.classList.contains("hidden")).toBe(false);
+    expect(formErrEl.textContent).toBe(
+      "Expired <img src=x onerror=alert(1)> snapshot",
+    );
+    expect(formErrEl.innerHTML).toBe("");
+    expect(domAssessment).toEqual(domAssessmentSnapshot);
+  });
 });

@@ -60,6 +60,7 @@
     savedSelectedIds: [],
     savedComparison: null,
     storageMode: "PENDING", // "PENDING" | "LOCAL_SQLITE_SNAPSHOTS" | "BROWSER_LOCAL_STORAGE_DEMO"
+    perpsSaveInFlight: false,
   };
 
   const BROWSER_PERPS_STORAGE_KEY = "exitiq_browser_perps_snapshots_v1";
@@ -76,15 +77,38 @@
     return state.storageMode === "LOCAL_SQLITE_SNAPSHOTS";
   }
 
-  function readBrowserStorageArray(key) {
-    try {
-      const raw = window.localStorage.getItem(key);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
+  function applyStorageModeFromServer(storageMode) {
+    if (storageMode === "BROWSER_LOCAL_STORAGE_DEMO") {
+      state.storageMode = "BROWSER_LOCAL_STORAGE_DEMO";
+      syncStorageDisclosures();
+    } else if (storageMode === "LOCAL_SQLITE_SNAPSHOTS") {
+      state.storageMode = "LOCAL_SQLITE_SNAPSHOTS";
+      syncStorageDisclosures();
     }
+  }
+
+  function getStorageMode() {
+    return state.storageMode;
+  }
+
+  function tryReadBrowserStorageArray(key) {
+    let raw;
+    try {
+      raw = window.localStorage.getItem(key);
+    } catch (err) {
+      return { ok: false, items: [], error: err };
+    }
+    if (!raw) return { ok: true, items: [] };
+    try {
+      const parsed = JSON.parse(raw);
+      return { ok: true, items: Array.isArray(parsed) ? parsed : [] };
+    } catch {
+      return { ok: true, items: [] };
+    }
+  }
+
+  function readBrowserStorageArray(key) {
+    return tryReadBrowserStorageArray(key).items;
   }
 
   function writeBrowserStorageArray(key, items) {
@@ -393,29 +417,51 @@
     };
   }
 
+  function cloneAssessmentSnapshot(assessment) {
+    if (typeof structuredClone === "function") {
+      return structuredClone(assessment);
+    }
+    return JSON.parse(JSON.stringify(assessment));
+  }
+
   function saveBrowserPerpsSnapshot(assessment, savedMeta) {
     if (!isValidBrowserPerpsAssessment(assessment)) {
       return null;
     }
-    const existing = readValidBrowserPerpsRecords();
+    const readRes = tryReadBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY);
+    if (!readRes.ok) {
+      return null;
+    }
+    const existing = readRes.items.filter(isValidBrowserPerpsRecord);
     const savedId =
-      savedMeta?.saved_id ||
+      (isNonEmptyBrowserString(savedMeta?.saved_id)
+        ? savedMeta.saved_id.trim()
+        : null) ||
+      (isNonEmptyBrowserString(assessment.assessment_id)
+        ? assessment.assessment_id.trim()
+        : null) ||
       (window.crypto && typeof window.crypto.randomUUID === "function"
         ? window.crypto.randomUUID()
         : `browser-${Date.now()}`);
-    const savedAtUtc = savedMeta?.saved_at_utc || new Date().toISOString();
+    const savedAtUtc =
+      (isNonEmptyBrowserString(savedMeta?.saved_at_utc)
+        ? savedMeta.saved_at_utc.trim()
+        : null) || new Date().toISOString();
     const record = {
       saved_id: savedId,
       saved_at_utc: savedAtUtc,
       storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
       is_saved_snapshot: true,
-      assessment,
+      assessment: cloneAssessmentSnapshot(assessment),
     };
     const next = [
       record,
       ...existing.filter((item) => item.saved_id !== savedId),
     ].slice(0, MAX_BROWSER_SAVED_ITEMS);
-    writeBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY, next);
+    const wrote = writeBrowserStorageArray(BROWSER_PERPS_STORAGE_KEY, next);
+    if (!wrote) {
+      return null;
+    }
     return record;
   }
 
@@ -4207,31 +4253,40 @@
 
     const saveBtn = document.getElementById("perps-save-btn");
     if (saveBtn) {
+      let saveResetTimer = null;
       saveBtn.addEventListener("click", async () => {
+        if (state.perpsSaveInFlight) return;
+        if (saveResetTimer) {
+          clearTimeout(saveResetTimer);
+          saveResetTimer = null;
+        }
         saveBtn.disabled = true;
         saveBtn.textContent = "Saving…";
-        const payload = buildPayloadFromAssessment(result);
-        const saved = await submitPerpsAssessment(payload, { save: true });
-        if (saved && saved.saved_snapshot) {
-          if (
-            saved.saved_snapshot.storage_mode === "BROWSER_LOCAL_STORAGE_DEMO" ||
-            isBrowserStorageMode()
-          ) {
-            state.storageMode = "BROWSER_LOCAL_STORAGE_DEMO";
-            syncStorageDisclosures();
-            saveBrowserPerpsSnapshot(saved, saved.saved_snapshot);
-          }
-          await loadSavedPerpsAssessments({ quiet: true });
-          const refreshedBtn = document.getElementById("perps-save-btn");
-          if (refreshedBtn) {
-            refreshedBtn.textContent = "Saved ✓";
-            setTimeout(() => {
-              refreshedBtn.textContent = "Save Snapshot";
-            }, 2200);
-          }
+        if (el.perpsFormError) {
+          el.perpsFormError.classList.add("hidden");
+          el.perpsFormError.textContent = "";
+        }
+        const outcome = await saveCurrentPerpsSnapshot(result);
+        if (outcome.skipped) {
+          return;
+        }
+        if (outcome.ok) {
+          saveBtn.textContent = "Saved ✓";
+          saveResetTimer = setTimeout(() => {
+            saveResetTimer = null;
+            saveBtn.disabled = false;
+            saveBtn.textContent = "Save Snapshot";
+          }, 2200);
         } else {
           saveBtn.disabled = false;
           saveBtn.textContent = "Save Snapshot";
+          if (el.perpsFormError) {
+            el.perpsFormError.textContent =
+              outcome.error || "Unable to save snapshot";
+            el.perpsFormError.classList.remove("hidden");
+          } else {
+            showGlobalError(outcome.error || "Unable to save snapshot");
+          }
         }
       });
     }
@@ -5180,6 +5235,172 @@
     }
   }
 
+  async function persistPerpsSnapshotInBrowserStorage(targetAssessment, savedMeta) {
+    const record = saveBrowserPerpsSnapshot(targetAssessment, savedMeta);
+    if (!record) {
+      return {
+        ok: false,
+        storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+        reason: "BROWSER_STORAGE_ERROR",
+        error:
+          "Unable to save snapshot to browser localStorage (storage unavailable or quota exceeded). Existing saved snapshots were left unchanged.",
+      };
+    }
+    await loadSavedPerpsAssessments({ quiet: true });
+    return {
+      ok: true,
+      storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+      assessment_id: isNonEmptyBrowserString(targetAssessment.assessment_id)
+        ? targetAssessment.assessment_id.trim()
+        : record.saved_id,
+      saved_snapshot: {
+        saved_id: record.saved_id,
+        saved_at_utc: record.saved_at_utc,
+        storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+      },
+      record,
+    };
+  }
+
+  /**
+   * Exact-slot snapshot save workflow (M2-B / B-01):
+   * - Never refetches Phoenix or recalculates the assessment during save.
+   * - Stateless Vercel mode (`BROWSER_LOCAL_STORAGE_DEMO`): saves directly to
+   *   validated browser `localStorage` with zero server requests.
+   * - Local SQLite mode: persists the exact server-cached assessment via
+   *   `POST /api/perps/assessments/:id/save` with strict empty JSON body `{}`.
+   * - Handles HTTP 409 browser-storage fallback, HTTP 404 expired snapshot,
+   *   HTTP 422/500 server failures, `localStorage` exceptions, and overlapping
+   *   click protection without mutating the currently viewed assessment.
+   */
+  async function saveCurrentPerpsSnapshot(targetAssessment) {
+    if (state.perpsSaveInFlight) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: "SAVE_IN_PROGRESS",
+      };
+    }
+    if (!isValidBrowserPerpsAssessment(targetAssessment)) {
+      return {
+        ok: false,
+        reason: "INVALID_ASSESSMENT",
+        error:
+          "Current assessment payload is incomplete or invalid and cannot be saved.",
+      };
+    }
+
+    state.perpsSaveInFlight = true;
+    try {
+      if (isBrowserStorageMode()) {
+        return await persistPerpsSnapshotInBrowserStorage(targetAssessment);
+      }
+
+      const assessmentId = isNonEmptyBrowserString(
+        targetAssessment.assessment_id,
+      )
+        ? targetAssessment.assessment_id.trim()
+        : "";
+      if (!assessmentId) {
+        return {
+          ok: false,
+          reason: "MISSING_ASSESSMENT_ID",
+          error: state.perpsViewingSavedMeta
+            ? "This snapshot is already saved. Run a fresh assessment before saving a new snapshot."
+            : "This assessment does not have an active server session ID. Click Analyze Exit to generate a saveable snapshot.",
+        };
+      }
+
+      let resp;
+      try {
+        resp = await fetch(
+          `/api/perps/assessments/${encodeURIComponent(assessmentId)}/save`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          },
+        );
+      } catch (err) {
+        return {
+          ok: false,
+          reason: "NETWORK_ERROR",
+          error:
+            err instanceof Error
+              ? `Failed to save snapshot: ${err.message}`
+              : "Failed to save snapshot due to a network error.",
+        };
+      }
+
+      const data = await safeParseJson(resp);
+
+      if (
+        resp.status === 409 &&
+        isPlainBrowserRecord(data) &&
+        data.storage_mode === "BROWSER_LOCAL_STORAGE_DEMO"
+      ) {
+        applyStorageModeFromServer("BROWSER_LOCAL_STORAGE_DEMO");
+        return await persistPerpsSnapshotInBrowserStorage(targetAssessment);
+      }
+
+      const savedSnap =
+        isPlainBrowserRecord(data) && isPlainBrowserRecord(data.saved_snapshot)
+          ? data.saved_snapshot
+          : null;
+      if (
+        resp.ok &&
+        savedSnap &&
+        isNonEmptyBrowserString(savedSnap.saved_id) &&
+        isNonEmptyBrowserString(savedSnap.saved_at_utc)
+      ) {
+        applyStorageModeFromServer("LOCAL_SQLITE_SNAPSHOTS");
+        await loadSavedPerpsAssessments({ quiet: true });
+        return {
+          ok: true,
+          status: resp.status,
+          storage_mode: isNonEmptyBrowserString(savedSnap.storage_mode)
+            ? savedSnap.storage_mode.trim()
+            : "LOCAL_SQLITE_SNAPSHOTS",
+          assessment_id: isNonEmptyBrowserString(data.assessment_id)
+            ? data.assessment_id.trim()
+            : assessmentId,
+          saved_snapshot: savedSnap,
+        };
+      }
+
+      if (resp.status === 404) {
+        return {
+          ok: false,
+          status: 404,
+          reason: "EXPIRED_OR_NOT_FOUND",
+          error:
+            (data && typeof data.error === "string" && data.error) ||
+            "This assessment expired from the server session cache (10-minute limit) or was not found. Re-run Analyze Exit before saving.",
+        };
+      }
+
+      if (resp.status === 422) {
+        return {
+          ok: false,
+          status: 422,
+          reason: "UNPERSISTABLE_SNAPSHOT",
+          error:
+            (data && typeof data.error === "string" && data.error) ||
+            "This snapshot cannot be persisted due to unavailable mark price or slot metadata.",
+        };
+      }
+
+      return {
+        ok: false,
+        status: resp.status,
+        reason: "SERVER_ERROR",
+        error: formatApiError(resp, data, "Failed to save snapshot on server"),
+      };
+    } finally {
+      state.perpsSaveInFlight = false;
+    }
+  }
+
   async function submitPerpsAssessment(payload, opts = {}) {
     if (el.perpsFormError) {
       el.perpsFormError.classList.add("hidden");
@@ -5187,11 +5408,10 @@
     }
     if (el.perpsRunBtn) {
       el.perpsRunBtn.disabled = true;
-      el.perpsRunBtn.textContent = opts.save ? "Saving Live Snapshot…" : "Fetching Live Phoenix Book…";
+      el.perpsRunBtn.textContent = "Fetching Live Phoenix Book…";
     }
     try {
-      const endpoint = opts.save ? "/api/perps/assessments?save=1" : "/api/perps/assessments";
-      const resp = await fetch(endpoint, {
+      const resp = await fetch("/api/perps/assessments", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -5687,10 +5907,8 @@
       ]);
       if (healthResp && healthResp.ok) {
         const healthData = await safeParseJson(healthResp);
-        if (healthData && healthData.storage_mode === "BROWSER_LOCAL_STORAGE_DEMO") {
-          state.storageMode = "BROWSER_LOCAL_STORAGE_DEMO";
-        } else if (healthData && healthData.storage_mode === "LOCAL_SQLITE_SNAPSHOTS") {
-          state.storageMode = "LOCAL_SQLITE_SNAPSHOTS";
+        if (healthData && healthData.storage_mode) {
+          applyStorageModeFromServer(healthData.storage_mode);
         }
       }
       syncStorageDisclosures();
@@ -5746,6 +5964,10 @@
       buildBrowserPerpsSummary,
       saveBrowserPerpsSnapshot,
       getBrowserPerpsRecordById,
+      saveCurrentPerpsSnapshot,
+      renderPerpsAssessment,
+      applyStorageModeFromServer,
+      getStorageMode,
     });
   }
 
