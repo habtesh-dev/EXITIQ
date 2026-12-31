@@ -188,6 +188,204 @@ export type PerpsCollateralInputMode =
   | "leverage"
   | "default_1x";
 
+export type PerpsOpenInterestCapStatus =
+  | "VALID"
+  | "ZERO_CAP"
+  | "MISSING"
+  | "INVALID_OR_UNSAFE";
+
+export type PerpsTierSelectionStatus =
+  | "MATCHED_TIER"
+  | "ABOVE_ALL_PUBLISHED_TIERS"
+  | "LEGACY_SINGLE_TIER_FALLBACK"
+  | "UNAVAILABLE_MISSING_METADATA"
+  | "UNAVAILABLE_INVALID_METADATA";
+
+export interface PerpsLeverageTier {
+  max_leverage: number;
+  max_size_base_lots: number;
+}
+
+/** Max trimmed digits accepted before `BigInt` OI-cap parsing (u64 max is 20 digits; prevents oversized-string DoS). */
+export const MAX_OI_CAP_STRING_LENGTH = 20;
+/** Max `|baseLotsDecimals|` where `10^|d|` is an exact IEEE-754 integer (`<= 1e15 < Number.MAX_SAFE_INTEGER`). */
+export const MAX_BASE_LOTS_DECIMALS_ABS = 15;
+/** Max combined base-10 exponent magnitude for exact `BigInt` rational lot conversion (prevents `10n ** huge` DoS). */
+export const MAX_RATIONAL_EXP10_ABS = 80;
+
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Parses any finite strictly positive JS number's canonical decimal
+ * representation into exact `{ coeff, exp10 }` such that `val === coeff * 10^exp10`.
+ * Supports standard decimals and scientific notation (e.g. `4e-7`, `1.25e+21`).
+ */
+function parsePositiveFiniteDecimal(
+  val: number,
+): { coeff: bigint; exp10: number } | null {
+  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+    return null;
+  }
+  const s = val.toString().toLowerCase();
+  const parts = s.split("e");
+  if (parts.length > 2) return null;
+  const mantissa = parts[0];
+  if (!mantissa) return null;
+  const exp = parts[1] !== undefined ? Number(parts[1]) : 0;
+  if (!Number.isInteger(exp)) return null;
+
+  const mantissaParts = mantissa.split(".");
+  if (mantissaParts.length > 2) return null;
+  const intPart = mantissaParts[0] ?? "";
+  const fracPart = mantissaParts[1] ?? "";
+  if (!/^\d+$/.test(intPart) || (fracPart.length > 0 && !/^\d+$/.test(fracPart))) {
+    return null;
+  }
+  const rawDigits = `${intPart}${fracPart}`.replace(/^0+/, "");
+  if (rawDigits.length === 0) return null;
+  return {
+    coeff: BigInt(rawDigits),
+    exp10: exp - fracPart.length,
+  };
+}
+
+/**
+ * Exact `BigInt` rational ceiling for `ceil((notionalUsd / markPrice) * 10^baseLotsDecimals)`.
+ *
+ * - Eliminates IEEE-754 binary64 division and negative-decimal (`10^-2 = 0.01`) drift.
+ * - Uses zero ULP snapping heuristics, so genuine fractional base lots are NEVER undercounted.
+ * - Returns `null` on invalid inputs, extreme exponents, or results exceeding `Number.MAX_SAFE_INTEGER`.
+ */
+export function computeExactBaseLotsFromNotional(
+  notionalUsd: number,
+  markPrice: number,
+  baseLotsDecimals: number,
+): number | null {
+  if (
+    typeof baseLotsDecimals !== "number" ||
+    !Number.isInteger(baseLotsDecimals) ||
+    Math.abs(baseLotsDecimals) > MAX_BASE_LOTS_DECIMALS_ABS
+  ) {
+    return null;
+  }
+  const n = parsePositiveFiniteDecimal(notionalUsd);
+  const m = parsePositiveFiniteDecimal(markPrice);
+  if (n === null || m === null) return null;
+
+  const exp10 = n.exp10 - m.exp10 + baseLotsDecimals;
+  if (!Number.isInteger(exp10) || Math.abs(exp10) > MAX_RATIONAL_EXP10_ABS) {
+    return null;
+  }
+
+  const num = exp10 >= 0 ? n.coeff * 10n ** BigInt(exp10) : n.coeff;
+  const den = exp10 < 0 ? m.coeff * 10n ** BigInt(-exp10) : m.coeff;
+  if (den <= 0n) return null;
+
+  const lots = (num + den - 1n) / den;
+  if (lots <= 0n || lots > MAX_SAFE_INTEGER_BIGINT) {
+    return null;
+  }
+  return Number(lots);
+}
+
+/**
+ * Exact `BigInt` rational ceiling for `ceil(baseUnits * 10^baseLotsDecimals)`
+ * with zero ULP snapping heuristics.
+ */
+export function convertBaseUnitsToLots(
+  baseUnits: number,
+  baseLotsDecimals: number,
+): number | null {
+  if (
+    typeof baseLotsDecimals !== "number" ||
+    !Number.isInteger(baseLotsDecimals) ||
+    Math.abs(baseLotsDecimals) > MAX_BASE_LOTS_DECIMALS_ABS
+  ) {
+    return null;
+  }
+  const q = parsePositiveFiniteDecimal(baseUnits);
+  if (q === null) return null;
+
+  const exp10 = q.exp10 + baseLotsDecimals;
+  if (!Number.isInteger(exp10) || Math.abs(exp10) > MAX_RATIONAL_EXP10_ABS) {
+    return null;
+  }
+
+  const num = exp10 >= 0 ? q.coeff * 10n ** BigInt(exp10) : q.coeff;
+  const den = exp10 < 0 ? 10n ** BigInt(-exp10) : 1n;
+  const lots = (num + den - 1n) / den;
+  if (lots <= 0n || lots > MAX_SAFE_INTEGER_BIGINT) {
+    return null;
+  }
+  return Number(lots);
+}
+
+/**
+ * Converts a validated non-negative safe-integer base-lot count into base units
+ * using exact integer powers of 10 (`10^|d|` for `|d| <= 15`).
+ */
+export function convertLotsToBaseUnits(
+  baseLots: number,
+  baseLotsDecimals: number,
+): number | null {
+  if (
+    typeof baseLots !== "number" ||
+    !Number.isSafeInteger(baseLots) ||
+    baseLots < 0
+  ) {
+    return null;
+  }
+  if (
+    typeof baseLotsDecimals !== "number" ||
+    !Number.isInteger(baseLotsDecimals) ||
+    Math.abs(baseLotsDecimals) > MAX_BASE_LOTS_DECIMALS_ABS
+  ) {
+    return null;
+  }
+  if (baseLots === 0) return 0;
+  if (baseLotsDecimals === 0) return baseLots;
+  const scale = 10 ** Math.abs(baseLotsDecimals);
+  const result = baseLotsDecimals > 0 ? baseLots / scale : baseLots * scale;
+  return Number.isFinite(result) && result >= 0 ? result : null;
+}
+
+/**
+ * Validates and parses Phoenix's `openInterestCapBaseLots` (`string | number | undefined`)
+ * with an explicit pre-`BigInt` string length ceiling (`MAX_OI_CAP_STRING_LENGTH = 20`)
+ * and `Number.MAX_SAFE_INTEGER` precision enforcement.
+ */
+export function parseOpenInterestCapBaseLots(raw: unknown): {
+  cap: number | null;
+  status: PerpsOpenInterestCapStatus;
+} {
+  if (raw === undefined || raw === null) {
+    return { cap: null, status: "MISSING" };
+  }
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      return { cap: null, status: "INVALID_OR_UNSAFE" };
+    }
+    return { cap: raw, status: raw === 0 ? "ZERO_CAP" : "VALID" };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > MAX_OI_CAP_STRING_LENGTH ||
+      !/^\d+$/.test(trimmed)
+    ) {
+      return { cap: null, status: "INVALID_OR_UNSAFE" };
+    }
+    const parsed = BigInt(trimmed);
+    if (parsed > MAX_SAFE_INTEGER_BIGINT) {
+      return { cap: null, status: "INVALID_OR_UNSAFE" };
+    }
+    const num = Number(parsed);
+    return { cap: num, status: num === 0 ? "ZERO_CAP" : "VALID" };
+  }
+  return { cap: null, status: "INVALID_OR_UNSAFE" };
+}
+
 export type PerpsBookIntegrityStatus =
   | "NORMAL"
   | "DEGRADED_SANITIZED"
@@ -621,6 +819,14 @@ export interface PerpsMarketSnapshot {
     high_risk_factor_bps: number | null;
     /** Positive uPnL credit factor in bps (`[0, 10_000]`); `null` / omitted when absent from upstream (defaults to `10_000` bps in explicit collateral mode). */
     upnl_factor_bps?: number | null;
+    /** Market base-lot decimal exponent (`10^base_lots_decimals` lots per base unit; may be negative, e.g. `-2` on kBONK). */
+    base_lots_decimals?: number | null;
+    /** Market-wide Phoenix OI cap in base lots (shared across ALL traders; never individual opening capacity), or `null` if missing/invalid/unsafe. */
+    open_interest_cap_base_lots?: number | null;
+    /** Validation/presence status for `open_interest_cap_base_lots`. */
+    open_interest_cap_status?: PerpsOpenInterestCapStatus;
+    /** Published Phoenix leverage tiers (`max_leverage`, `max_size_base_lots`). Omitted only on legacy/minimal pre-M1-C snapshots. */
+    leverage_tiers?: PerpsLeverageTier[];
     taker_fee_rate: number;
     maker_fee_rate: number;
   };

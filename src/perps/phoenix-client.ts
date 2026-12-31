@@ -15,10 +15,12 @@ import {
   computeAggregateDepthUsd,
   computeTopOfBookMetrics,
   normalizeOrderbookLevelsWithDiagnostics,
+  parseOpenInterestCapBaseLots,
   safeRoundFinite,
   type OrderbookSanitizationSummary,
   type PerpsFreshnessStatus,
   type PerpsFundingSummary,
+  type PerpsLeverageTier,
   type PerpsMarketListItem,
   type PerpsMarketSnapshot,
   type PhoenixFundingRatesResponse,
@@ -686,6 +688,19 @@ export class PhoenixPerpsClient {
     const feeOrMarginOverflowWarning = feeOrMarginOverflowed
       ? "Market fee or margin-parameter conversion overflowed finite bounds; affected values are reported as null rather than zero."
       : null;
+    const parsedOiCap = parseOpenInterestCapBaseLots(
+      marketObj.openInterestCapBaseLots,
+    );
+    const oiCapInvalidWarning =
+      parsedOiCap.status === "INVALID_OR_UNSAFE"
+        ? "Market openInterestCapBaseLots metadata is malformed or exceeds safe integer precision; market OI cap is reported as null."
+        : null;
+    const mappedLeverageTiers: PerpsLeverageTier[] = marketObj.leverageTiers.map(
+      (tier) => ({
+        max_leverage: tier.maxLeverage,
+        max_size_base_lots: tier.maxSizeBaseLots,
+      }),
+    );
     const warnings = Array.from(
       new Set(
         [
@@ -695,6 +710,7 @@ export class PhoenixPerpsClient {
           sanitizationWarning,
           depthOverflowWarning,
           feeOrMarginOverflowWarning,
+          oiCapInvalidWarning,
         ].filter((w): w is string => Boolean(w)),
       ),
     );
@@ -735,6 +751,10 @@ export class PhoenixPerpsClient {
           marketObj.riskFactors.upnlBps !== undefined
             ? marketObj.riskFactors.upnlBps
             : null,
+        base_lots_decimals: marketObj.baseLotsDecimals,
+        open_interest_cap_base_lots: parsedOiCap.cap,
+        open_interest_cap_status: parsedOiCap.status,
+        leverage_tiers: mappedLeverageTiers,
         taker_fee_rate: marketObj.takerFee,
         maker_fee_rate: marketObj.makerFee,
       },

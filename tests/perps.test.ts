@@ -22,16 +22,21 @@ import {
   type PhoenixTransport,
 } from "../src/perps/phoenix-client.js";
 import {
+  MAX_OI_CAP_STRING_LENGTH,
   PERPS_ASSESSMENT_SCHEMA_VERSION,
   PERPS_EXECUTION_DISCLAIMER,
   PERPS_MARGIN_DISCLAIMER,
   PERPS_STRESS_DISCLAIMER,
   PerpsExitAssessmentRequestSchema,
   computeAggregateDepthUsd,
+  computeExactBaseLotsFromNotional,
   computeTopOfBookMetrics,
+  convertBaseUnitsToLots,
+  convertLotsToBaseUnits,
   detectOrderbookIntegrity,
   normalizeOrderbookLevels,
   normalizeOrderbookLevelsWithDiagnostics,
+  parseOpenInterestCapBaseLots,
   roundSchemaMetric,
   safeRoundFinite,
   type PerpsMarketSnapshot,
@@ -5542,6 +5547,818 @@ describe("Milestone M1-B: Collateral modes, stress net equity, disclosures, and 
     const serialized = JSON.stringify(overflowU0);
     expect(serialized).not.toContain("NaN");
     expect(serialized).not.toContain("Infinity");
+  });
+});
+
+describe("Milestone M1-C (M-7b): Market-wide OI cap, maximum leverage, and dynamic multi-tier lookup", () => {
+  function makeM1CSnapshot(params: {
+    symbol: string;
+    markPrice: number;
+    baseLotsDecimals?: number | null;
+    openInterestCapBaseLots?: number | null;
+    openInterestCapStatus?: "VALID" | "ZERO_CAP" | "MISSING" | "INVALID_OR_UNSAFE";
+    leverageTiers?: Array<{ max_leverage: number; max_size_base_lots: number }>;
+    maxLeverage?: number;
+    maintenanceBps?: number;
+  }): PerpsMarketSnapshot {
+    const maxLev =
+      params.maxLeverage ?? params.leverageTiers?.[0]?.max_leverage ?? 10;
+    const maintBps = params.maintenanceBps ?? 5000;
+    const imr = (1 / maxLev) * 100;
+    const mmr = imr * (maintBps / 10_000);
+    const p = params.markPrice;
+    const bid = Number.isFinite(p) && p > 0 ? p * 0.9995 : 99.95;
+    const ask = Number.isFinite(p) && p > 0 ? p * 1.0005 : 100.05;
+    return {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: params.symbol,
+      market: {
+        symbol: params.symbol,
+        name: params.symbol,
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: maxLev,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: maintBps,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        market_pubkey: `Phx${params.symbol}Perp1111111111111111111111111111111`,
+        slot: 482233200,
+      },
+      mark_price: p,
+      mark_price_slot: 482233201,
+      orderbook_slot: 482233201,
+      best_bid: bid,
+      best_ask: ask,
+      mid_price: Number.isFinite(p) && p > 0 ? p : null,
+      spread_bps: 10,
+      book_integrity_status: "NORMAL",
+      bids: [[bid, 1e12]],
+      asks: [[ask, 1e12]],
+      total_bid_depth_usd: 1e12,
+      total_ask_depth_usd: 1e12,
+      bid_levels_count: 1,
+      ask_levels_count: 1,
+      funding: {
+        available: true,
+        latest_rate_pct_per_interval: "0.0010",
+        annualized_rate_pct_est: "8.76",
+        latest_timestamp_utc: "2026-12-16T00:00:00.000Z",
+        interval_seconds: 3600,
+        sample_count: 1,
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: maxLev,
+        initial_margin_rate_pct: safeRoundFinite(imr, 4),
+        maintenance_factor_bps: maintBps,
+        implied_single_position_mmr_pct: safeRoundFinite(mmr, 4),
+        risk_parameters_reason: "OK",
+        cancel_order_factor_bps: 7500,
+        backstop_factor_bps: 2000,
+        high_risk_factor_bps: 1000,
+        upnl_factor_bps: 10000,
+        ...(params.baseLotsDecimals !== undefined
+          ? { base_lots_decimals: params.baseLotsDecimals }
+          : {}),
+        ...(params.openInterestCapBaseLots !== undefined
+          ? { open_interest_cap_base_lots: params.openInterestCapBaseLots }
+          : {}),
+        ...(params.openInterestCapStatus !== undefined
+          ? { open_interest_cap_status: params.openInterestCapStatus }
+          : {}),
+        ...(params.leverageTiers !== undefined
+          ? { leverage_tiers: params.leverageTiers }
+          : {}),
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.00005,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-16T00:00:00.000Z",
+        age_seconds: 0,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [],
+      },
+    };
+  }
+
+  it("uses exact BigInt rational base-lot conversion with zero ULP snapping across decimals, fractions, scientific notation, and safe-int limits", () => {
+    // Exact boundaries across positive (SOL d=2), zero (JUP d=0), positive (RAY d=1), negative (kBONK d=-2)
+    expect(computeExactBaseLotsFromNotional(17_356_063.4864, 53.96, 2)).toBe(
+      32_164_684,
+    );
+    expect(computeExactBaseLotsFromNotional(2_588_606.6844, 0.001804, -2)).toBe(
+      14_349_261,
+    );
+    expect(
+      computeExactBaseLotsFromNotional(2_588_606.686204, 0.001804, -2),
+    ).toBe(14_349_262);
+    expect(computeExactBaseLotsFromNotional(566_401.55, 1.0705, 1)).toBe(
+      5_291_000,
+    );
+    expect(computeExactBaseLotsFromNotional(1_182_965.4, 0.18, 0)).toBe(
+      6_572_030,
+    );
+    expect(computeExactBaseLotsFromNotional(1_182_965.58, 0.18, 0)).toBe(
+      6_572_031,
+    );
+
+    // Zero ULP snapping: genuine fractional lots are NEVER silently undercounted
+    expect(computeExactBaseLotsFromNotional(100, 1, 0)).toBe(100);
+    expect(computeExactBaseLotsFromNotional(99.999999999999, 1, 0)).toBe(100);
+    expect(computeExactBaseLotsFromNotional(100.000000000001, 1, 0)).toBe(101);
+    expect(computeExactBaseLotsFromNotional(100_000_000_000_000.1, 1, 0)).toBe(
+      100_000_000_000_001,
+    );
+
+    // Scientific notation & small mark prices
+    expect(computeExactBaseLotsFromNotional(100_000, 4e-7, -2)).toBe(
+      2_500_000_000,
+    );
+    expect(convertBaseUnitsToLots(1.25e6, -2)).toBe(12_500);
+    expect(convertBaseUnitsToLots(1434926100, -2)).toBe(14_349_261);
+    expect(convertBaseUnitsToLots(1434926101, -2)).toBe(14_349_262);
+    expect(convertLotsToBaseUnits(14_349_261, -2)).toBe(1_434_926_100);
+    expect(convertLotsToBaseUnits(32_164_684, 2)).toBe(321_646.84);
+    expect(convertLotsToBaseUnits(0, -2)).toBe(0);
+
+    // Number.MAX_SAFE_INTEGER boundary & exponent DoS / invalid guards
+    expect(
+      computeExactBaseLotsFromNotional(Number.MAX_SAFE_INTEGER, 1, 0),
+    ).toBe(Number.MAX_SAFE_INTEGER);
+    expect(
+      computeExactBaseLotsFromNotional(Number.MAX_SAFE_INTEGER, 0.5, 0),
+    ).toBeNull();
+    expect(computeExactBaseLotsFromNotional(100_000, 1e-305, 2)).toBeNull();
+    expect(computeExactBaseLotsFromNotional(100_000, 100, 16)).toBeNull();
+    expect(computeExactBaseLotsFromNotional(100_000, 100, -16)).toBeNull();
+    expect(computeExactBaseLotsFromNotional(100_000, 100, 1.5)).toBeNull();
+    expect(computeExactBaseLotsFromNotional(Number.NaN, 100, 0)).toBeNull();
+    expect(
+      computeExactBaseLotsFromNotional(100, Number.POSITIVE_INFINITY, 0),
+    ).toBeNull();
+    expect(convertLotsToBaseUnits(Number.MAX_SAFE_INTEGER + 1, 0)).toBeNull();
+    expect(convertLotsToBaseUnits(-1, 0)).toBeNull();
+  });
+
+  it("enforces JUP (d=0), SOL (d=2), RAY (d=1), and kBONK (d=-2) OI-cap boundaries and max-leverage warnings without clamping", () => {
+    // 1. JUP (d = 0): exact cap 6,572,030 @ 10x vs +1 lot (6,572,031 matches Tier 1 @ 1x & exceeds OI cap) vs +4 lots (above all tiers)
+    const jupSnap = makeM1CSnapshot({
+      symbol: "JUP",
+      markPrice: 0.18,
+      baseLotsDecimals: 0,
+      openInterestCapBaseLots: 6_572_030,
+      openInterestCapStatus: "VALID",
+      leverageTiers: [
+        { max_leverage: 10, max_size_base_lots: 6_572_030 },
+        { max_leverage: 1, max_size_base_lots: 6_572_031 },
+        { max_leverage: 1, max_size_base_lots: 6_572_032 },
+        { max_leverage: 1, max_size_base_lots: 6_572_033 },
+      ],
+    });
+    const jupAtCap = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 1_182_965.4, leverage: 10 },
+      jupSnap,
+    );
+    expect(jupAtCap.position.market_limits.requested_base_lots).toBe(6_572_030);
+    expect(jupAtCap.position.market_limits.exceeds_market_oi_cap).toBe(false);
+    expect(jupAtCap.position.market_limits.position_pct_of_market_oi_cap).toBe(
+      100,
+    );
+    expect(jupAtCap.position.market_limits.tier_selection_status).toBe(
+      "MATCHED_TIER",
+    );
+    expect(jupAtCap.position.market_limits.active_tier_max_leverage).toBe(10);
+    expect(jupAtCap.position.market_limits.active_tier_mmr_pct).toBe(5);
+    expect(jupAtCap.position.market_limits.leverage_exceeds_market_max).toBe(
+      false,
+    );
+    expect(jupAtCap.position.market_limits.oi_cap_scope_note).toContain(
+      "does not represent individual opening capacity",
+    );
+
+    const jupPlusOne = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 1_182_965.58, leverage: 10 },
+      jupSnap,
+    );
+    expect(jupPlusOne.position.market_limits.requested_base_lots).toBe(
+      6_572_031,
+    );
+    expect(jupPlusOne.position.market_limits.exceeds_market_oi_cap).toBe(true);
+    expect(jupPlusOne.position.market_limits.tier_selection_status).toBe(
+      "MATCHED_TIER",
+    );
+    expect(jupPlusOne.position.market_limits.active_tier_max_leverage).toBe(1);
+    expect(jupPlusOne.position.market_limits.active_tier_mmr_pct).toBe(50);
+    expect(jupPlusOne.position.market_limits.leverage_exceeds_market_max).toBe(
+      true,
+    );
+    expect(jupPlusOne.position.implied_leverage).toBe(10); // never clamped
+
+    // Above BOTH OI cap AND all 4 published tiers (6,572,034 > 6,572,033)
+    const jupAboveAll = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 2_000_000, leverage: 10 },
+      jupSnap,
+    );
+    expect(jupAboveAll.position.market_limits.exceeds_market_oi_cap).toBe(true);
+    expect(jupAboveAll.position.market_limits.tier_selection_status).toBe(
+      "ABOVE_ALL_PUBLISHED_TIERS",
+    );
+    expect(jupAboveAll.position.market_limits.exceeds_all_leverage_tiers).toBe(
+      true,
+    );
+    expect(jupAboveAll.position.market_limits.active_tier_max_leverage).toBeNull();
+    expect(jupAboveAll.position.market_limits.active_tier_mmr_pct).toBeNull();
+    expect(
+      jupAboveAll.position.market_limits.highest_published_tier_max_leverage,
+    ).toBe(1);
+    expect(jupAboveAll.position.baseline_illustrative_mm.status).toBe(
+      "UNAVAILABLE",
+    );
+    for (const s of jupAboveAll.stress_scenarios) {
+      expect(s.illustrative_maintenance_margin.status).toBe("UNAVAILABLE");
+    }
+
+    // 2. SOL (d = 2): exact cap vs +1 lot
+    const solSnap = makeM1CSnapshot({
+      symbol: "SOL",
+      markPrice: 53.96,
+      baseLotsDecimals: 2,
+      openInterestCapBaseLots: 32_164_684,
+      openInterestCapStatus: "VALID",
+      leverageTiers: [{ max_leverage: 25, max_size_base_lots: 32_164_684 }],
+    });
+    const solAtCap = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 17_356_063.4864,
+        leverage: 25,
+      },
+      solSnap,
+    );
+    expect(solAtCap.position.market_limits.requested_base_lots).toBe(32_164_684);
+    expect(solAtCap.position.market_limits.exceeds_market_oi_cap).toBe(false);
+    expect(solAtCap.position.market_limits.active_tier_mmr_pct).toBe(2);
+
+    const solOverCap = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 17_356_064.026,
+        leverage: 25,
+      },
+      solSnap,
+    );
+    expect(solOverCap.position.market_limits.requested_base_lots).toBe(
+      32_164_685,
+    );
+    expect(solOverCap.position.market_limits.exceeds_market_oi_cap).toBe(true);
+
+    // 3. RAY (d = 1): leverage at max (5x) vs above max (20x, un-clamped) + exact cap
+    const raySnap = makeM1CSnapshot({
+      symbol: "RAY",
+      markPrice: 1.0705,
+      baseLotsDecimals: 1,
+      openInterestCapBaseLots: 5_291_000,
+      openInterestCapStatus: "VALID",
+      leverageTiers: [{ max_leverage: 5, max_size_base_lots: 5_291_000 }],
+    });
+    const rayAtMaxLev = evaluatePerpsExitResilience(
+      { symbol: "RAY", side: "long", notional_usd: 566_401.55, leverage: 5 },
+      raySnap,
+    );
+    expect(rayAtMaxLev.position.market_limits.requested_base_lots).toBe(
+      5_291_000,
+    );
+    expect(rayAtMaxLev.position.market_limits.exceeds_market_oi_cap).toBe(false);
+    expect(rayAtMaxLev.position.market_limits.leverage_exceeds_market_max).toBe(
+      false,
+    );
+
+    const rayOverMaxLev = evaluatePerpsExitResilience(
+      { symbol: "RAY", side: "long", notional_usd: 100_000, leverage: 20 },
+      raySnap,
+    );
+    expect(rayOverMaxLev.position.market_limits.leverage_exceeds_market_max).toBe(
+      true,
+    );
+    expect(rayOverMaxLev.position.implied_leverage).toBe(20); // never clamped to 5x
+    expect(
+      rayOverMaxLev.resilience_assessment.main_risks.some((r) =>
+        r.includes("Requested leverage exceeds active tier maximum"),
+      ),
+    ).toBe(true);
+
+    // 4. kBONK (d = -2): negative decimals exact cap & +1 base unit
+    const bonkSnap = makeM1CSnapshot({
+      symbol: "kBONK",
+      markPrice: 0.001804,
+      baseLotsDecimals: -2,
+      openInterestCapBaseLots: 14_349_261,
+      openInterestCapStatus: "VALID",
+      leverageTiers: [{ max_leverage: 10, max_size_base_lots: 14_349_261 }],
+    });
+    const bonkAtCap = evaluatePerpsExitResilience(
+      {
+        symbol: "kBONK",
+        side: "long",
+        notional_usd: 2_588_606.6844,
+        leverage: 5,
+      },
+      bonkSnap,
+    );
+    expect(bonkAtCap.position.market_limits.requested_base_lots).toBe(
+      14_349_261,
+    );
+    expect(bonkAtCap.position.market_limits.requested_base_units_from_lots).toBe(
+      1_434_926_100,
+    );
+    expect(bonkAtCap.position.market_limits.exceeds_market_oi_cap).toBe(false);
+    expect(bonkAtCap.position.market_limits.position_pct_of_market_oi_cap).toBe(
+      100,
+    );
+
+    const bonkPlusOneUnit = evaluatePerpsExitResilience(
+      {
+        symbol: "kBONK",
+        side: "long",
+        notional_usd: 2_588_606.686204,
+        leverage: 5,
+      },
+      bonkSnap,
+    );
+    expect(bonkPlusOneUnit.position.market_limits.requested_base_lots).toBe(
+      14_349_262,
+    );
+    expect(bonkPlusOneUnit.position.market_limits.exceeds_market_oi_cap).toBe(
+      true,
+    );
+  });
+
+  it("handles unsorted multi-tier lookup, whole-position MMR propagation across baseline & stress, and above-all-tiers without OI-cap breach", () => {
+    // Unsorted tiers: 1,000 @ 25x (2% MMR), 5,000 @ 10x (5% MMR), 10,000 @ 5x (10% MMR); OI cap = 20,000
+    const multiSnap = makeM1CSnapshot({
+      symbol: "SYNTH",
+      markPrice: 100,
+      baseLotsDecimals: 0,
+      openInterestCapBaseLots: 20_000,
+      openInterestCapStatus: "VALID",
+      maxLeverage: 25,
+      maintenanceBps: 5000,
+      leverageTiers: [
+        { max_leverage: 5, max_size_base_lots: 10_000 },
+        { max_leverage: 25, max_size_base_lots: 1_000 },
+        { max_leverage: 10, max_size_base_lots: 5_000 },
+      ],
+    });
+
+    // 2,500 lots ($250k) -> selects 10x tier (5% MMR) across whole position at t=0 and all stress scenarios
+    const midTier = evaluatePerpsExitResilience(
+      { symbol: "SYNTH", side: "long", notional_usd: 250_000, leverage: 15 },
+      multiSnap,
+    );
+    expect(midTier.position.market_limits.tier_selection_status).toBe(
+      "MATCHED_TIER",
+    );
+    expect(midTier.position.market_limits.active_tier_index).toBe(1);
+    expect(midTier.position.market_limits.active_tier_max_leverage).toBe(10);
+    expect(midTier.position.market_limits.active_tier_mmr_pct).toBe(5);
+    expect(midTier.position.market_limits.leverage_exceeds_market_max).toBe(
+      true,
+    );
+    expect(midTier.position.implied_leverage).toBe(15); // un-clamped
+    // Baseline MM = $250,000 * 5% = $12,500 (NOT Tier-0 2% = $5,000!)
+    expect(
+      midTier.position.baseline_illustrative_mm
+        .estimated_maintenance_margin_usd,
+    ).toBe(12_500);
+    // -5% stress notional = $237,500 * 5% = $11,875 (NOT 2% = $4,750!)
+    expect(
+      midTier.stress_scenarios[0]!.illustrative_maintenance_margin
+        .estimated_maintenance_margin_usd,
+    ).toBe(11_875);
+    // -12% stress notional = $220,000 * 5% = $11,000
+    expect(
+      midTier.stress_scenarios[1]!.illustrative_maintenance_margin
+        .estimated_maintenance_margin_usd,
+    ).toBe(11_000);
+    // -20% stress notional = $200,000 * 5% = $10,000
+    expect(
+      midTier.stress_scenarios[2]!.illustrative_maintenance_margin
+        .estimated_maintenance_margin_usd,
+    ).toBe(10_000);
+
+    // Explicit collateral yielding 10.001x (> 10x active tier max) -> leverage_exceeds_market_max = true
+    const expOverLev = evaluatePerpsExitResilience(
+      {
+        symbol: "SYNTH",
+        side: "long",
+        notional_usd: 250_000,
+        collateral_usd: 24_997.5,
+      },
+      multiSnap,
+    );
+    expect(expOverLev.position.market_limits.active_tier_max_leverage).toBe(10);
+    expect(expOverLev.position.market_limits.leverage_exceeds_market_max).toBe(
+      true,
+    );
+
+    // Explicit collateral with overflowed implied leverage -> leverage_exceeds_market_max = null
+    const expOverflowLev = evaluatePerpsExitResilience(
+      {
+        symbol: "SYNTH",
+        side: "long",
+        notional_usd: 250_000,
+        collateral_usd: 1e-305,
+      },
+      multiSnap,
+    );
+    expect(expOverflowLev.position.implied_leverage).toBeNull();
+    expect(
+      expOverflowLev.position.market_limits.leverage_exceeds_market_max,
+    ).toBeNull();
+
+    // 12,000 lots ($1.2M): BELOW OI cap (20,000) but ABOVE every published tier boundary (10,000)
+    // Must NOT inherit final tier 5x or fall back to Tier-0 25x!
+    const aboveTiersUnderOi = evaluatePerpsExitResilience(
+      { symbol: "SYNTH", side: "long", notional_usd: 1_200_000, leverage: 5 },
+      multiSnap,
+    );
+    expect(aboveTiersUnderOi.position.market_limits.exceeds_market_oi_cap).toBe(
+      false,
+    );
+    expect(
+      aboveTiersUnderOi.position.market_limits.position_pct_of_market_oi_cap,
+    ).toBe(60);
+    expect(aboveTiersUnderOi.position.market_limits.tier_selection_status).toBe(
+      "ABOVE_ALL_PUBLISHED_TIERS",
+    );
+    expect(
+      aboveTiersUnderOi.position.market_limits.exceeds_all_leverage_tiers,
+    ).toBe(true);
+    expect(
+      aboveTiersUnderOi.position.market_limits.active_tier_index,
+    ).toBeNull();
+    expect(
+      aboveTiersUnderOi.position.market_limits.active_tier_max_leverage,
+    ).toBeNull();
+    expect(
+      aboveTiersUnderOi.position.market_limits.active_tier_mmr_pct,
+    ).toBeNull();
+    expect(
+      aboveTiersUnderOi.position.market_limits.leverage_exceeds_market_max,
+    ).toBeNull();
+    expect(
+      aboveTiersUnderOi.position.market_limits
+        .highest_published_tier_max_size_base_lots,
+    ).toBe(10_000);
+    expect(
+      aboveTiersUnderOi.position.market_limits
+        .highest_published_tier_max_leverage,
+    ).toBe(5);
+    expect(aboveTiersUnderOi.position.baseline_illustrative_mm.status).toBe(
+      "UNAVAILABLE",
+    );
+    expect(
+      aboveTiersUnderOi.position.baseline_illustrative_mm
+        .estimated_maintenance_margin_usd,
+    ).toBeNull();
+    for (const s of aboveTiersUnderOi.stress_scenarios) {
+      expect(s.illustrative_maintenance_margin.status).toBe("UNAVAILABLE");
+      expect(
+        s.illustrative_maintenance_margin.estimated_maintenance_margin_usd,
+      ).toBeNull();
+    }
+    expect(
+      aboveTiersUnderOi.resilience_assessment.main_risks.some((r) =>
+        r.includes("Exceeds all published leverage-tier boundaries"),
+      ),
+    ).toBe(true);
+  });
+
+  it("fails closed on empty, invalid, conflicting-duplicate, zero-size tiers and missing/invalid decimals or OI caps", () => {
+    // 1. Empty leverage_tiers [] -> UNAVAILABLE_MISSING_METADATA (never falls back to Tier-0 max_leverage)
+    const emptyTiers = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      makeM1CSnapshot({
+        symbol: "SOL",
+        markPrice: 100,
+        baseLotsDecimals: 2,
+        openInterestCapBaseLots: 1_000_000,
+        openInterestCapStatus: "VALID",
+        leverageTiers: [],
+      }),
+    );
+    expect(emptyTiers.position.market_limits.tier_selection_status).toBe(
+      "UNAVAILABLE_MISSING_METADATA",
+    );
+    expect(emptyTiers.position.market_limits.active_tier_max_leverage).toBeNull();
+    expect(emptyTiers.position.market_limits.active_tier_mmr_pct).toBeNull();
+    expect(emptyTiers.position.baseline_illustrative_mm.status).toBe(
+      "UNAVAILABLE",
+    );
+    // OI cap remains independently evaluated
+    expect(emptyTiers.position.market_limits.exceeds_market_oi_cap).toBe(false);
+
+    // 2. Partially invalid or all-invalid tier array -> UNAVAILABLE_INVALID_METADATA, zero NaN/Infinity in JSON
+    const badTiers = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      makeM1CSnapshot({
+        symbol: "SOL",
+        markPrice: 100,
+        baseLotsDecimals: 2,
+        leverageTiers: [
+          { max_leverage: 10, max_size_base_lots: 100_000 },
+          { max_leverage: Number.NaN, max_size_base_lots: 500_000 },
+        ],
+      }),
+    );
+    expect(badTiers.position.market_limits.tier_selection_status).toBe(
+      "UNAVAILABLE_INVALID_METADATA",
+    );
+    expect(badTiers.position.market_limits.active_tier_mmr_pct).toBeNull();
+    expect(badTiers.position.baseline_illustrative_mm.status).toBe("UNAVAILABLE");
+    expect(JSON.stringify(badTiers)).not.toContain("NaN");
+    expect(JSON.stringify(badTiers)).not.toContain("Infinity");
+
+    // 3. Duplicate max_size_base_lots: identical deduplicates; conflicting fails closed
+    const identicalDup = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      makeM1CSnapshot({
+        symbol: "SOL",
+        markPrice: 100,
+        baseLotsDecimals: 0,
+        leverageTiers: [
+          { max_leverage: 10, max_size_base_lots: 1_000 },
+          { max_leverage: 10, max_size_base_lots: 1_000 },
+        ],
+      }),
+    );
+    expect(identicalDup.position.market_limits.tier_selection_status).toBe(
+      "MATCHED_TIER",
+    );
+    expect(identicalDup.position.market_limits.leverage_tiers_count).toBe(1);
+    expect(identicalDup.position.market_limits.active_tier_max_leverage).toBe(10);
+
+    const conflictingDup = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      makeM1CSnapshot({
+        symbol: "SOL",
+        markPrice: 100,
+        baseLotsDecimals: 0,
+        leverageTiers: [
+          { max_leverage: 25, max_size_base_lots: 1_000 },
+          { max_leverage: 10, max_size_base_lots: 1_000 },
+        ],
+      }),
+    );
+    expect(conflictingDup.position.market_limits.tier_selection_status).toBe(
+      "UNAVAILABLE_INVALID_METADATA",
+    );
+    expect(
+      conflictingDup.position.market_limits.active_tier_max_leverage,
+    ).toBeNull();
+    expect(conflictingDup.position.baseline_illustrative_mm.status).toBe(
+      "UNAVAILABLE",
+    );
+
+    // 4. Zero-size tier: positive position NEVER matches 0-size tier
+    const zeroAndNext = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100, leverage: 5 },
+      makeM1CSnapshot({
+        symbol: "SOL",
+        markPrice: 100,
+        baseLotsDecimals: 0,
+        leverageTiers: [
+          { max_leverage: 50, max_size_base_lots: 0 },
+          { max_leverage: 10, max_size_base_lots: 1_000 },
+        ],
+      }),
+    );
+    expect(zeroAndNext.position.market_limits.tier_selection_status).toBe(
+      "MATCHED_TIER",
+    );
+    expect(zeroAndNext.position.market_limits.active_tier_max_leverage).toBe(10);
+
+    const soleZeroTier = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100, leverage: 5 },
+      makeM1CSnapshot({
+        symbol: "SOL",
+        markPrice: 100,
+        baseLotsDecimals: 0,
+        leverageTiers: [{ max_leverage: 50, max_size_base_lots: 0 }],
+      }),
+    );
+    expect(soleZeroTier.position.market_limits.tier_selection_status).toBe(
+      "ABOVE_ALL_PUBLISHED_TIERS",
+    );
+    expect(
+      soleZeroTier.position.market_limits.active_tier_max_leverage,
+    ).toBeNull();
+    expect(soleZeroTier.position.baseline_illustrative_mm.status).toBe(
+      "UNAVAILABLE",
+    );
+
+    // 5. Missing/invalid baseLotsDecimals -> requested_base_lots null, tier UNAVAILABLE_MISSING_METADATA
+    const missingDecimals = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      makeM1CSnapshot({
+        symbol: "SOL",
+        markPrice: 100,
+        baseLotsDecimals: null,
+        openInterestCapBaseLots: 1_000_000,
+        leverageTiers: [{ max_leverage: 10, max_size_base_lots: 1_000_000 }],
+      }),
+    );
+    expect(missingDecimals.position.market_limits.requested_base_lots).toBeNull();
+    expect(
+      missingDecimals.position.market_limits.exceeds_market_oi_cap,
+    ).toBeNull();
+    expect(missingDecimals.position.market_limits.tier_selection_status).toBe(
+      "UNAVAILABLE_MISSING_METADATA",
+    );
+    expect(missingDecimals.position.baseline_illustrative_mm.status).toBe(
+      "UNAVAILABLE",
+    );
+
+    // 6. OI-cap parser DoS length guard, zero cap, malformed strings, and unsafe integers
+    expect(parseOpenInterestCapBaseLots(undefined)).toEqual({
+      cap: null,
+      status: "MISSING",
+    });
+    expect(parseOpenInterestCapBaseLots("0")).toEqual({
+      cap: 0,
+      status: "ZERO_CAP",
+    });
+    expect(parseOpenInterestCapBaseLots(0)).toEqual({
+      cap: 0,
+      status: "ZERO_CAP",
+    });
+    expect(
+      parseOpenInterestCapBaseLots("9".repeat(MAX_OI_CAP_STRING_LENGTH + 1)),
+    ).toEqual({ cap: null, status: "INVALID_OR_UNSAFE" });
+    expect(parseOpenInterestCapBaseLots("9".repeat(500))).toEqual({
+      cap: null,
+      status: "INVALID_OR_UNSAFE",
+    });
+    expect(parseOpenInterestCapBaseLots("99999999999999999999")).toEqual({
+      cap: null,
+      status: "INVALID_OR_UNSAFE",
+    });
+    expect(parseOpenInterestCapBaseLots("-5")).toEqual({
+      cap: null,
+      status: "INVALID_OR_UNSAFE",
+    });
+    expect(parseOpenInterestCapBaseLots("12.5")).toEqual({
+      cap: null,
+      status: "INVALID_OR_UNSAFE",
+    });
+    expect(parseOpenInterestCapBaseLots("1e6")).toEqual({
+      cap: null,
+      status: "INVALID_OR_UNSAFE",
+    });
+    expect(
+      parseOpenInterestCapBaseLots(Number.MAX_SAFE_INTEGER + 1),
+    ).toEqual({ cap: null, status: "INVALID_OR_UNSAFE" });
+
+    const zeroCapRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100, leverage: 5 },
+      makeM1CSnapshot({
+        symbol: "SOL",
+        markPrice: 100,
+        baseLotsDecimals: 0,
+        openInterestCapBaseLots: 0,
+        openInterestCapStatus: "ZERO_CAP",
+        leverageTiers: [{ max_leverage: 10, max_size_base_lots: 1_000 }],
+      }),
+    );
+    expect(zeroCapRes.position.market_limits.open_interest_cap_status).toBe(
+      "ZERO_CAP",
+    );
+    expect(zeroCapRes.position.market_limits.exceeds_market_oi_cap).toBe(true);
+    expect(
+      zeroCapRes.position.market_limits.position_pct_of_market_oi_cap,
+    ).toBeNull();
+    expect(
+      zeroCapRes.resilience_assessment.main_risks.some((r) =>
+        r.includes("Market-wide OI cap is zero"),
+      ),
+    ).toBe(true);
+  });
+
+  it("propagates base_lots_decimals, open_interest_cap_base_lots, and leverage_tiers through PhoenixPerpsClient and SQLite v3", async () => {
+    const customMarkets = [
+      {
+        ...MOCK_MARKETS_PAYLOAD[0]!,
+        symbol: "SOL",
+        baseLotsDecimals: 2,
+        openInterestCapBaseLots: "32164684",
+        leverageTiers: [
+          { maxLeverage: 25, maxSizeBaseLots: 32164684 },
+          { maxLeverage: 1, maxSizeBaseLots: 32164685 },
+        ],
+      },
+      {
+        ...MOCK_MARKETS_PAYLOAD[1]!,
+        symbol: "JUP",
+        baseLotsDecimals: -2,
+        openInterestCapBaseLots: "9".repeat(50), // oversized invalid OI cap string
+        leverageTiers: [{ maxLeverage: 10, maxSizeBaseLots: 50000000 }],
+      },
+    ];
+
+    const client = new PhoenixPerpsClient({
+      nowMs: () => 1_796_000_000_000,
+      transport: async (url) => {
+        if (url.pathname === "/v1/view/exchange/markets") {
+          return { status: 200, bodyText: JSON.stringify(customMarkets) };
+        }
+        if (url.pathname === "/v1/view/orderbook/JUP") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289900,
+              symbol: "JUP",
+              bids: [[0.179, 1_000_000]],
+              asks: [[0.181, 1_000_000]],
+            }),
+          };
+        }
+        if (url.pathname === "/v1/market/JUP/mark-price") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 478289901,
+              symbol: "JUP",
+              markPrice: { price: 0.18, slot: 478289901 },
+            }),
+          };
+        }
+        if (url.pathname === "/v1/funding/JUP/rates") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({ symbol: "JUP", rates: [] }),
+          };
+        }
+        return createMockTransport()(url, 5_000);
+      },
+    });
+
+    const solSnap = await client.getMarketSnapshot("SOL");
+    expect(solSnap.risk_parameters.base_lots_decimals).toBe(2);
+    expect(solSnap.risk_parameters.open_interest_cap_base_lots).toBe(32_164_684);
+    expect(solSnap.risk_parameters.open_interest_cap_status).toBe("VALID");
+    expect(solSnap.risk_parameters.leverage_tiers).toEqual([
+      { max_leverage: 25, max_size_base_lots: 32_164_684 },
+      { max_leverage: 1, max_size_base_lots: 32_164_685 },
+    ]);
+
+    const jupSnap = await client.getMarketSnapshot("JUP");
+    expect(jupSnap.risk_parameters.base_lots_decimals).toBe(-2);
+    expect(jupSnap.risk_parameters.open_interest_cap_base_lots).toBeNull();
+    expect(jupSnap.risk_parameters.open_interest_cap_status).toBe(
+      "INVALID_OR_UNSAFE",
+    );
+    expect(jupSnap.data_freshness.upstream_warning).toContain(
+      "openInterestCapBaseLots",
+    );
+
+    // SQLite v3 round-trip preserves market_limits without schema migration
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-m1c-sqlite-"));
+    const dbPath = join(tmpDir, "m1c.sqlite");
+    const repo = new MvpAssessmentRepository(dbPath);
+    try {
+      expect(repo.getSchemaVersion()).toBe(3);
+      const assessment = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+        solSnap,
+      );
+      const saved = repo.savePerpsAssessment(assessment);
+      const loaded = repo.getPerpsAssessmentById(saved.saved_id);
+      expect(loaded).not.toBeNull();
+      expect(loaded!.assessment.position.market_limits.requested_base_lots).toBe(
+        100_000,
+      );
+      expect(
+        loaded!.assessment.position.market_limits.tier_selection_status,
+      ).toBe("MATCHED_TIER");
+      expect(
+        loaded!.assessment.position.market_limits.active_tier_max_leverage,
+      ).toBe(25);
+      expect(loaded!.assessment.position.market_limits.exceeds_market_oi_cap).toBe(
+        false,
+      );
+    } finally {
+      repo.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -3,9 +3,13 @@ import {
   PERPS_EXECUTION_DISCLAIMER,
   PERPS_MARGIN_DISCLAIMER,
   PERPS_STRESS_DISCLAIMER,
+  MAX_BASE_LOTS_DECIMALS_ABS,
   PerpsExitAssessmentRequestSchema,
+  computeExactBaseLotsFromNotional,
   computeTopOfBookMetrics,
+  convertLotsToBaseUnits,
   normalizeOrderbookLevelsWithDiagnostics,
+  parseOpenInterestCapBaseLots,
   safeRoundFinite,
   type OrderbookSanitizationSummary,
   type PerpsBookIntegrityStatus,
@@ -15,8 +19,11 @@ import {
   type PerpsCoverageTrustStatus,
   type PerpsDiscardedCountStatus,
   type PerpsExitAssessmentRequest,
+  type PerpsLeverageTier,
   type PerpsMarketSnapshot,
   type PerpsMeasurementReasonCode,
+  type PerpsOpenInterestCapStatus,
+  type PerpsTierSelectionStatus,
   type PhoenixOrderbookLevel,
 } from "./phoenix.schema.js";
 
@@ -1202,6 +1209,35 @@ export interface BaselineIllustrativeMaintenanceMargin {
     | "UNAVAILABLE";
 }
 
+export interface PerpsMarketLimitsAssessment {
+  base_lots_decimals: number | null;
+  requested_base_lots: number | null;
+  requested_base_units_from_lots: number | null;
+  open_interest_cap_base_lots: number | null;
+  open_interest_cap_status: PerpsOpenInterestCapStatus;
+  open_interest_cap_base_units: number | null;
+  open_interest_cap_usd_at_mark: number | null;
+  /** `true` iff `requested_base_lots > open_interest_cap_base_lots`; `false` iff `<= cap`; `null` when cap or base lots are unavailable/invalid. Never implies individual opening capacity. */
+  exceeds_market_oi_cap: boolean | null;
+  /** `(requested_base_lots / open_interest_cap_base_lots) * 100`, or `null` when cap is missing, zero, invalid, or overflows. */
+  position_pct_of_market_oi_cap: number | null;
+  leverage_tiers_count: number;
+  tier_selection_status: PerpsTierSelectionStatus;
+  exceeds_all_leverage_tiers: boolean | null;
+  active_tier_index: number | null;
+  active_tier_max_size_base_lots: number | null;
+  active_tier_max_leverage: number | null;
+  active_tier_mmr_pct: number | null;
+  /** Reference-only highest published tier boundary; never confirmed applicable when `tier_selection_status === "ABOVE_ALL_PUBLISHED_TIERS"`. */
+  highest_published_tier_max_size_base_lots: number | null;
+  /** Reference-only highest published tier leverage; never inherited into active leverage/MMR above published boundaries. */
+  highest_published_tier_max_leverage: number | null;
+  /** `true` iff unrounded requested/implied leverage strictly exceeds `active_tier_max_leverage`; `null` when unavailable. Requested leverage is never silently clamped. */
+  leverage_exceeds_market_max: boolean | null;
+  tier_boundary_note: string;
+  oi_cap_scope_note: string;
+}
+
 export interface StressScenarioResult {
   scenario_id: string;
   label: string;
@@ -1308,6 +1344,8 @@ export interface PerpsExitAssessmentResult {
     current_unrealized_pnl_usd: number | null;
     /** Mandatory zero-shock (`t=0`) illustrative single-position maintenance-margin validation. */
     baseline_illustrative_mm: BaselineIllustrativeMaintenanceMargin;
+    /** Market-wide OI cap, dynamic multi-tier leverage lookup, and active-tier MMR evaluation (M-7b). */
+    market_limits: PerpsMarketLimitsAssessment;
   };
   exit_execution_estimate: BookWalkResult;
   depth_ladder: DepthBandMetric[];
@@ -1968,6 +2006,240 @@ function computeConcentrationFromNormalized(params: {
   };
 }
 
+const OI_CAP_SCOPE_NOTE =
+  "Phoenix's openInterestCapBaseLots is an exchange-wide open-interest ceiling shared across all traders in the market combined — being at or below this cap does not represent individual opening capacity or guarantee that a position can be opened.";
+
+const TIER_BOUNDARY_NOTE =
+  "Illustrative single-position leverage-tier selection using inclusive baseLots <= maxSizeBaseLots (exact on-chain < vs <= boundary behavior is undisclosed in public REST docs). Leverage tiers are market-specific and can change; public metadata cannot observe other traders' OI, resting risk-increasing orders, or cross-margin positions.";
+
+function evaluateMarketLimitsAndTier(params: {
+  notionalUsd: number;
+  validMarkPrice: number | null;
+  rawRequestedLeverage: number | null;
+  riskParameters: PerpsMarketSnapshot["risk_parameters"];
+}): PerpsMarketLimitsAssessment {
+  const { notionalUsd, validMarkPrice, rawRequestedLeverage, riskParameters } =
+    params;
+
+  const rawDecimals = riskParameters.base_lots_decimals;
+  const validBaseLotsDecimals =
+    typeof rawDecimals === "number" &&
+    Number.isInteger(rawDecimals) &&
+    Math.abs(rawDecimals) <= MAX_BASE_LOTS_DECIMALS_ABS
+      ? rawDecimals
+      : null;
+
+  // Exact BigInt rational ceiling with zero ULP snapping heuristics
+  const requestedBaseLots =
+    validMarkPrice !== null && validBaseLotsDecimals !== null
+      ? computeExactBaseLotsFromNotional(
+          notionalUsd,
+          validMarkPrice,
+          validBaseLotsDecimals,
+        )
+      : null;
+  const requestedBaseUnitsFromLots =
+    requestedBaseLots !== null && validBaseLotsDecimals !== null
+      ? convertLotsToBaseUnits(requestedBaseLots, validBaseLotsDecimals)
+      : null;
+
+  // Independent market-wide OI cap validation & comparison
+  const rawOiCap = riskParameters.open_interest_cap_base_lots;
+  const upstreamCapStatus = riskParameters.open_interest_cap_status;
+  const parsedOiCap =
+    rawOiCap === null && upstreamCapStatus === "INVALID_OR_UNSAFE"
+      ? { cap: null, status: "INVALID_OR_UNSAFE" as PerpsOpenInterestCapStatus }
+      : parseOpenInterestCapBaseLots(rawOiCap);
+
+  const oiCapBaseUnits =
+    parsedOiCap.cap !== null && validBaseLotsDecimals !== null
+      ? convertLotsToBaseUnits(parsedOiCap.cap, validBaseLotsDecimals)
+      : null;
+  const oiCapUsdAtMark =
+    oiCapBaseUnits !== null && validMarkPrice !== null
+      ? roundTo(oiCapBaseUnits * validMarkPrice, 2)
+      : null;
+
+  let exceedsMarketOiCap: boolean | null;
+  let positionPctOfMarketOiCap: number | null;
+  if (requestedBaseLots === null || parsedOiCap.cap === null) {
+    exceedsMarketOiCap = null;
+    positionPctOfMarketOiCap = null;
+  } else if (parsedOiCap.cap === 0) {
+    exceedsMarketOiCap = requestedBaseLots > 0;
+    positionPctOfMarketOiCap = null;
+  } else {
+    exceedsMarketOiCap = requestedBaseLots > parsedOiCap.cap;
+    positionPctOfMarketOiCap = roundTo(
+      (requestedBaseLots / parsedOiCap.cap) * 100,
+      2,
+    );
+  }
+
+  // Maintenance factor validation for active-tier MMR calculation
+  const rawMaintBps = riskParameters.maintenance_factor_bps;
+  const validMaintBps =
+    typeof rawMaintBps === "number" &&
+    Number.isFinite(rawMaintBps) &&
+    rawMaintBps >= 0 &&
+    rawMaintBps <= 10_000
+      ? rawMaintBps
+      : null;
+
+  const computeTierMmrPct = (maxLev: number): number | null => {
+    if (!Number.isFinite(maxLev) || maxLev <= 0 || validMaintBps === null) {
+      return null;
+    }
+    const rawImrPct = (1 / maxLev) * 100;
+    if (!Number.isFinite(rawImrPct)) return null;
+    return safeRoundFinite(rawImrPct * (validMaintBps / 10_000), 4);
+  };
+
+  let tierSelectionStatus: PerpsTierSelectionStatus;
+  let exceedsAllLeverageTiers: boolean | null = null;
+  let activeTierIndex: number | null = null;
+  let activeTierMaxSizeBaseLots: number | null = null;
+  let activeTierMaxLeverage: number | null = null;
+  let activeTierMmrPct: number | null = null;
+  let highestPublishedTierMaxSizeBaseLots: number | null = null;
+  let highestPublishedTierMaxLeverage: number | null = null;
+  let leverageTiersCount = 0;
+
+  const rawTiers = riskParameters.leverage_tiers;
+  if (rawTiers === undefined) {
+    // Legacy/minimal pre-M1-C snapshot without leverage_tiers: preserve M1-A/M1-B fallback
+    tierSelectionStatus = "LEGACY_SINGLE_TIER_FALLBACK";
+    activeTierMaxLeverage =
+      typeof riskParameters.max_leverage === "number" &&
+      Number.isFinite(riskParameters.max_leverage) &&
+      riskParameters.max_leverage > 0
+        ? riskParameters.max_leverage
+        : null;
+    activeTierMmrPct =
+      riskParameters.implied_single_position_mmr_pct !== null &&
+      Number.isFinite(riskParameters.implied_single_position_mmr_pct) &&
+      riskParameters.implied_single_position_mmr_pct >= 0
+        ? riskParameters.implied_single_position_mmr_pct
+        : null;
+  } else if (!Array.isArray(rawTiers)) {
+    tierSelectionStatus = "UNAVAILABLE_INVALID_METADATA";
+  } else if (rawTiers.length === 0) {
+    // Explicitly empty tier array must fail closed (never fall back to Tier-0 max_leverage)
+    tierSelectionStatus = "UNAVAILABLE_MISSING_METADATA";
+  } else {
+    leverageTiersCount = rawTiers.length;
+    let hasInvalidTier = false;
+    const validTiers: PerpsLeverageTier[] = [];
+    for (const tier of rawTiers) {
+      if (
+        !tier ||
+        typeof tier.max_leverage !== "number" ||
+        !Number.isFinite(tier.max_leverage) ||
+        tier.max_leverage <= 0 ||
+        typeof tier.max_size_base_lots !== "number" ||
+        !Number.isSafeInteger(tier.max_size_base_lots) ||
+        tier.max_size_base_lots < 0
+      ) {
+        hasInvalidTier = true;
+        break;
+      }
+      validTiers.push({
+        max_leverage: tier.max_leverage,
+        max_size_base_lots: tier.max_size_base_lots,
+      });
+    }
+
+    if (hasInvalidTier) {
+      tierSelectionStatus = "UNAVAILABLE_INVALID_METADATA";
+    } else {
+      // Sort ascending by max_size_base_lots and check for duplicate boundaries
+      validTiers.sort((a, b) => a.max_size_base_lots - b.max_size_base_lots);
+      const dedupedTiers: PerpsLeverageTier[] = [];
+      let hasConflictingDuplicate = false;
+      for (const tier of validTiers) {
+        const prev = dedupedTiers[dedupedTiers.length - 1];
+        if (prev && prev.max_size_base_lots === tier.max_size_base_lots) {
+          if (prev.max_leverage !== tier.max_leverage) {
+            hasConflictingDuplicate = true;
+            break;
+          }
+          // Identical duplicate boundary -> deduplicate cleanly
+          continue;
+        }
+        dedupedTiers.push(tier);
+      }
+
+      if (hasConflictingDuplicate || dedupedTiers.length === 0) {
+        tierSelectionStatus = "UNAVAILABLE_INVALID_METADATA";
+      } else {
+        leverageTiersCount = dedupedTiers.length;
+        const highestTier = dedupedTiers[dedupedTiers.length - 1]!;
+        highestPublishedTierMaxSizeBaseLots = highestTier.max_size_base_lots;
+        highestPublishedTierMaxLeverage = highestTier.max_leverage;
+
+        if (requestedBaseLots === null) {
+          // Cannot verify applicable tier without exact base lots (never guess Tier 0)
+          tierSelectionStatus = "UNAVAILABLE_MISSING_METADATA";
+        } else {
+          // Safeguard: positive position can NEVER match a zero-size tier (`max_size_base_lots > 0`)
+          const matchedIdx = dedupedTiers.findIndex(
+            (t) =>
+              requestedBaseLots > 0 &&
+              t.max_size_base_lots > 0 &&
+              requestedBaseLots <= t.max_size_base_lots,
+          );
+          if (matchedIdx >= 0) {
+            const matched = dedupedTiers[matchedIdx]!;
+            tierSelectionStatus = "MATCHED_TIER";
+            exceedsAllLeverageTiers = false;
+            activeTierIndex = matchedIdx;
+            activeTierMaxSizeBaseLots = matched.max_size_base_lots;
+            activeTierMaxLeverage = matched.max_leverage;
+            activeTierMmrPct = computeTierMmrPct(matched.max_leverage);
+          } else {
+            // Position exceeds EVERY published tier boundary: fail closed, do NOT inherit final tier leverage/MMR
+            tierSelectionStatus = "ABOVE_ALL_PUBLISHED_TIERS";
+            exceedsAllLeverageTiers = true;
+          }
+        }
+      }
+    }
+  }
+
+  const leverageExceedsMarketMax =
+    activeTierMaxLeverage !== null &&
+    rawRequestedLeverage !== null &&
+    Number.isFinite(rawRequestedLeverage) &&
+    rawRequestedLeverage > 0
+      ? rawRequestedLeverage > activeTierMaxLeverage
+      : null;
+
+  return {
+    base_lots_decimals: validBaseLotsDecimals,
+    requested_base_lots: requestedBaseLots,
+    requested_base_units_from_lots: requestedBaseUnitsFromLots,
+    open_interest_cap_base_lots: parsedOiCap.cap,
+    open_interest_cap_status: parsedOiCap.status,
+    open_interest_cap_base_units: oiCapBaseUnits,
+    open_interest_cap_usd_at_mark: oiCapUsdAtMark,
+    exceeds_market_oi_cap: exceedsMarketOiCap,
+    position_pct_of_market_oi_cap: positionPctOfMarketOiCap,
+    leverage_tiers_count: leverageTiersCount,
+    tier_selection_status: tierSelectionStatus,
+    exceeds_all_leverage_tiers: exceedsAllLeverageTiers,
+    active_tier_index: activeTierIndex,
+    active_tier_max_size_base_lots: activeTierMaxSizeBaseLots,
+    active_tier_max_leverage: activeTierMaxLeverage,
+    active_tier_mmr_pct: activeTierMmrPct,
+    highest_published_tier_max_size_base_lots:
+      highestPublishedTierMaxSizeBaseLots,
+    highest_published_tier_max_leverage: highestPublishedTierMaxLeverage,
+    leverage_exceeds_market_max: leverageExceedsMarketMax,
+    tier_boundary_note: TIER_BOUNDARY_NOTE,
+    oi_cap_scope_note: OI_CAP_SCOPE_NOTE,
+  };
+}
+
 /**
  * Evaluates a hypothetical perpetual position exit on Phoenix using a live
  * validated Phoenix market snapshot. Strictly read-only, transparent, and
@@ -2023,11 +2295,67 @@ export function evaluatePerpsExitResilience(
     upnlFactorInvalid = true;
   }
 
-  const sanitizedRiskParameters: PerpsMarketSnapshot["risk_parameters"] =
+  const sanitizedTiers = Array.isArray(snapshot.risk_parameters.leverage_tiers)
+    ? snapshot.risk_parameters.leverage_tiers.map((tier) => ({
+        max_leverage:
+          tier &&
+          typeof tier.max_leverage === "number" &&
+          Number.isFinite(tier.max_leverage)
+            ? tier.max_leverage
+            : Number.NaN,
+        max_size_base_lots:
+          tier &&
+          typeof tier.max_size_base_lots === "number" &&
+          Number.isFinite(tier.max_size_base_lots)
+            ? tier.max_size_base_lots
+            : Number.NaN,
+      }))
+    : undefined;
+  const hasNonFiniteTierValue =
+    sanitizedTiers !== undefined &&
+    sanitizedTiers.some(
+      (t) =>
+        !Number.isFinite(t.max_leverage) ||
+        !Number.isFinite(t.max_size_base_lots),
+    );
+  const rawBaseLotsDec = snapshot.risk_parameters.base_lots_decimals;
+  const hasNonFiniteBaseLotsDec =
+    rawBaseLotsDec !== undefined &&
+    rawBaseLotsDec !== null &&
+    (typeof rawBaseLotsDec !== "number" || !Number.isFinite(rawBaseLotsDec));
+  const rawOiCapVal = snapshot.risk_parameters.open_interest_cap_base_lots;
+  const hasNonFiniteOiCap =
+    rawOiCapVal !== undefined &&
+    rawOiCapVal !== null &&
+    (typeof rawOiCapVal !== "number" || !Number.isFinite(rawOiCapVal));
+  const hasNonFiniteUpnl =
     rawUpnlBps !== undefined &&
     rawUpnlBps !== null &&
-    (typeof rawUpnlBps !== "number" || !Number.isFinite(rawUpnlBps))
-      ? { ...snapshot.risk_parameters, upnl_factor_bps: null }
+    (typeof rawUpnlBps !== "number" || !Number.isFinite(rawUpnlBps));
+
+  const sanitizedRiskParameters: PerpsMarketSnapshot["risk_parameters"] =
+    hasNonFiniteUpnl ||
+    hasNonFiniteBaseLotsDec ||
+    hasNonFiniteOiCap ||
+    hasNonFiniteTierValue
+      ? {
+          ...snapshot.risk_parameters,
+          ...(hasNonFiniteUpnl ? { upnl_factor_bps: null } : {}),
+          ...(hasNonFiniteBaseLotsDec ? { base_lots_decimals: null } : {}),
+          ...(hasNonFiniteOiCap ? { open_interest_cap_base_lots: null } : {}),
+          ...(hasNonFiniteTierValue
+            ? {
+                leverage_tiers: snapshot.risk_parameters.leverage_tiers?.filter(
+                  (t) =>
+                    t &&
+                    typeof t.max_leverage === "number" &&
+                    Number.isFinite(t.max_leverage) &&
+                    typeof t.max_size_base_lots === "number" &&
+                    Number.isFinite(t.max_size_base_lots),
+                ),
+              }
+            : {}),
+        }
       : snapshot.risk_parameters;
 
   const rawPriceDiff =
@@ -2053,6 +2381,7 @@ export function evaluatePerpsExitResilience(
   let collateralInputMode: PerpsCollateralInputMode;
   let collateralUsd: number;
   let rawCurrentEquity: number | null;
+  let rawRequestedLeverageForLimits: number | null;
   let impliedLeverage: number | null;
   let impliedLeverageReason: "OK" | "IMPLIED_LEVERAGE_OVERFLOW" = "OK";
   let collateralNote: string;
@@ -2061,9 +2390,13 @@ export function evaluatePerpsExitResilience(
     collateralInputMode = "explicit_collateral";
     collateralUsd = req.collateral_usd;
     const rawImpliedLev = req.notional_usd / collateralUsd;
-    const roundedLev =
+    rawRequestedLeverageForLimits =
       Number.isFinite(rawImpliedLev) && rawImpliedLev > 0
-        ? roundTo(rawImpliedLev, 2)
+        ? rawImpliedLev
+        : null;
+    const roundedLev =
+      rawRequestedLeverageForLimits !== null
+        ? roundTo(rawRequestedLeverageForLimits, 2)
         : null;
     if (roundedLev === null || roundedLev <= 0) {
       impliedLeverage = null;
@@ -2085,6 +2418,7 @@ export function evaluatePerpsExitResilience(
     }
   } else if (req.leverage !== undefined) {
     collateralInputMode = "leverage";
+    rawRequestedLeverageForLimits = req.leverage;
     impliedLeverage = roundTo(req.leverage, 2) ?? req.leverage;
     const rawEq = req.notional_usd / req.leverage;
     rawCurrentEquity = Number.isFinite(rawEq) ? rawEq : null;
@@ -2095,6 +2429,7 @@ export function evaluatePerpsExitResilience(
     collateralNote = `Derived from user-specified ${impliedLeverage}x current effective leverage ($${collateralUsd.toLocaleString("en-US")} inferred current mark-to-market equity at current mark; stress shocks apply incrementally from current mark).`;
   } else {
     collateralInputMode = "default_1x";
+    rawRequestedLeverageForLimits = 1;
     impliedLeverage = 1;
     rawCurrentEquity = Number.isFinite(req.notional_usd) ? req.notional_usd : null;
     collateralUsd = roundTo(req.notional_usd, 2) ?? req.notional_usd;
@@ -2105,8 +2440,18 @@ export function evaluatePerpsExitResilience(
   const currentEstimatedEquityUsd =
     rawCurrentEquity !== null ? roundTo(rawCurrentEquity, 2) : null;
 
-  // Mandatory zero-shock (t=0) illustrative single-position maintenance-margin validation
-  const rawMmrPct = snapshot.risk_parameters.implied_single_position_mmr_pct;
+  // M-7b: Evaluate market-wide OI cap, dynamic multi-tier leverage lookup, and active-tier MMR
+  const marketLimits = evaluateMarketLimitsAndTier({
+    notionalUsd: req.notional_usd,
+    validMarkPrice,
+    rawRequestedLeverage: rawRequestedLeverageForLimits,
+    riskParameters: snapshot.risk_parameters,
+  });
+
+  // Mandatory zero-shock (t=0) illustrative single-position maintenance-margin validation.
+  // Propagates active-tier MMR (whole-position recalculation) and strictly stays UNAVAILABLE
+  // whenever tier MMR is unavailable (never falls back to 0 or Tier-0 MMR).
+  const rawMmrPct = marketLimits.active_tier_mmr_pct;
   const mmrFraction =
     rawMmrPct !== null && Number.isFinite(rawMmrPct) && rawMmrPct >= 0
       ? rawMmrPct / 100
@@ -2669,10 +3014,16 @@ export function evaluatePerpsExitResilience(
   const stressStatus: ExitResilienceDimension["status"] =
     baselineMmStatus === "BELOW_ILLUSTRATIVE_MM" ||
     sharpStressMmStatus === "BELOW_ILLUSTRATIVE_MM" ||
+    marketLimits.exceeds_market_oi_cap === true ||
     (!sharpStressMeasurementUnavailable &&
       !sharpStress.stressed_sufficient_visible_depth)
       ? "CRITICAL_RISK"
       : baselineMmStatus === "NEAR_ILLUSTRATIVE_MM" ||
+          baselineMmStatus === "UNAVAILABLE" ||
+          marketLimits.leverage_exceeds_market_max === true ||
+          marketLimits.tier_selection_status === "ABOVE_ALL_PUBLISHED_TIERS" ||
+          marketLimits.tier_selection_status ===
+            "UNAVAILABLE_INVALID_METADATA" ||
           sharpStressMmStatus === "NEAR_ILLUSTRATIVE_MM" ||
           sharpStressMmStatus === "UNAVAILABLE" ||
           (sharpStressCostAvailable && sharpStressCostBps > 50)
@@ -2845,6 +3196,43 @@ export function evaluatePerpsExitResilience(
       `Baseline margin breach at current mark (t=0): illustrative current equity (${fmtUsdOpt(currentEstimatedEquityUsd)}) is at or below illustrative single-position maintenance margin (${fmtUsdOpt(baselineMmUsd)}) before any stress shock (illustrative only; not a guaranteed Phoenix cross-margin liquidation check).`,
     );
   }
+  if (marketLimits.exceeds_market_oi_cap === true) {
+    if (marketLimits.open_interest_cap_status === "ZERO_CAP") {
+      mainRisks.push(
+        `Market-wide OI cap is zero: Phoenix's market-wide open-interest cap is 0 base lots, so this hypothetical position (${marketLimits.requested_base_lots} base lots) cannot be opened on Phoenix.`,
+      );
+    } else {
+      mainRisks.push(
+        `Exceeds Phoenix market-wide OI cap: hypothetical position (${marketLimits.requested_base_lots} base lots / ${fmtBaseOpt(marketLimits.requested_base_units_from_lots)} ${snapshot.symbol}) exceeds Phoenix's entire market-wide open-interest cap (${marketLimits.open_interest_cap_base_lots} base lots / ${fmtBaseOpt(marketLimits.open_interest_cap_base_units)} ${snapshot.symbol}, ~${fmtUsdOpt(marketLimits.open_interest_cap_usd_at_mark)} at current mark) shared across all traders and cannot be opened as a single position on Phoenix.`,
+      );
+    }
+  } else if (marketLimits.open_interest_cap_status === "INVALID_OR_UNSAFE") {
+    mainRisks.push(
+      "Market OI-cap metadata unavailable: upstream openInterestCapBaseLots is malformed or exceeds safe integer precision; OI-cap comparison is reported as null.",
+    );
+  }
+  if (marketLimits.tier_selection_status === "ABOVE_ALL_PUBLISHED_TIERS") {
+    mainRisks.push(
+      `Exceeds all published leverage-tier boundaries: hypothetical position (${marketLimits.requested_base_lots} base lots) exceeds the highest published maxSizeBaseLots tier boundary (${marketLimits.highest_published_tier_max_size_base_lots} base lots; reference leverage ${marketLimits.highest_published_tier_max_leverage}x). Active tier leverage and illustrative maintenance margin are reported as unavailable (null) rather than extrapolated.`,
+    );
+  } else if (
+    marketLimits.tier_selection_status === "UNAVAILABLE_INVALID_METADATA"
+  ) {
+    mainRisks.push(
+      "Invalid or ambiguous leverage-tier metadata: published leverage_tiers contain invalid entries or conflicting duplicate maxSizeBaseLots boundaries; active tier leverage and illustrative maintenance margin are reported as unavailable (null).",
+    );
+  } else if (
+    marketLimits.tier_selection_status === "UNAVAILABLE_MISSING_METADATA"
+  ) {
+    mainRisks.push(
+      "Leverage-tier metadata incomplete: cannot resolve an applicable leverage tier (empty leverage_tiers, missing/invalid baseLotsDecimals, or unavailable base lots); active tier leverage and illustrative maintenance margin are reported as unavailable (null).",
+    );
+  }
+  if (marketLimits.leverage_exceeds_market_max === true) {
+    mainRisks.push(
+      `Requested leverage exceeds active tier maximum: requested/implied ${impliedLeverage}x leverage exceeds Phoenix's active tier maximum of ${marketLimits.active_tier_max_leverage}x for this position size (illustrative active-tier MMR ${marketLimits.active_tier_mmr_pct ?? "N/A"}%). Requested leverage is preserved un-clamped for analytical comparison.`,
+    );
+  }
   if (isCrossedOrLocked) {
     mainRisks.push(
       `Order-book integrity warning: snapshot is crossed or locked (best bid $${bestBid} >= best ask $${bestAsk}); mid-relative spread and exit-friction bps/USD are suppressed (mark-relative deviation reflects the independent mark feed only).`,
@@ -2984,6 +3372,7 @@ export function evaluatePerpsExitResilience(
       collateral_assumption_note: collateralNote,
       current_unrealized_pnl_usd: currentUnrealizedPnl,
       baseline_illustrative_mm: baselineIllustrativeMm,
+      market_limits: marketLimits,
     },
     exit_execution_estimate: baseWalk,
     depth_ladder: depthLadder,
