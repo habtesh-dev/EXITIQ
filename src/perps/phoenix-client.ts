@@ -731,6 +731,10 @@ export class PhoenixPerpsClient {
         cancel_order_factor_bps: marketObj.riskFactors.cancelOrderBps ?? null,
         backstop_factor_bps: marketObj.riskFactors.backstopBps ?? null,
         high_risk_factor_bps: marketObj.riskFactors.highRiskBps ?? null,
+        upnl_factor_bps:
+          marketObj.riskFactors.upnlBps !== undefined
+            ? marketObj.riskFactors.upnlBps
+            : null,
         taker_fee_rate: marketObj.takerFee,
         maker_fee_rate: marketObj.makerFee,
       },

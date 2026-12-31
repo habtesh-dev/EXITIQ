@@ -4583,6 +4583,968 @@ describe("Phoenix Perps freshness, stale fallback, non-fatal funding, and failur
   });
 });
 
+describe("Milestone M1-B: Collateral modes, stress net equity, disclosures, and effective friction bps", () => {
+  function makeM1BCleanSnapshot(
+    overrides: Partial<PerpsMarketSnapshot> = {},
+  ): PerpsMarketSnapshot {
+    const base: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 10,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+        slot: 478289900,
+      },
+      mark_price: 100,
+      mark_price_slot: 478289901,
+      orderbook_slot: 478289901,
+      best_bid: 99.95,
+      best_ask: 100.05,
+      mid_price: 100,
+      spread_bps: 10,
+      book_integrity_status: "NORMAL",
+      bids: [
+        [99.95, 2000],
+        [99.9, 4000],
+      ],
+      asks: [
+        [100.05, 2000],
+        [100.1, 4000],
+      ],
+      total_bid_depth_usd: 599_500,
+      total_ask_depth_usd: 600_500,
+      bid_levels_count: 2,
+      ask_levels_count: 2,
+      funding: {
+        available: true,
+        latest_rate_pct_per_interval: "0.0010",
+        annualized_rate_pct_est: "8.76",
+        latest_timestamp_utc: "2026-12-06T00:00:00.000Z",
+        interval_seconds: 3600,
+        sample_count: 1,
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: 10,
+        initial_margin_rate_pct: 10,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 5,
+        risk_parameters_reason: "OK",
+        cancel_order_factor_bps: 7500,
+        backstop_factor_bps: 2000,
+        high_risk_factor_bps: 1000,
+        upnl_factor_bps: 10000,
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.00005,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-06T00:00:00.000Z",
+        age_seconds: 0,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [
+          "/v1/view/exchange/markets",
+          "/v1/view/orderbook/SOL",
+          "/v1/market/SOL/mark-price",
+          "/v1/funding/SOL/rates",
+        ],
+      },
+    };
+    return {
+      ...base,
+      ...overrides,
+      risk_parameters: {
+        ...base.risk_parameters,
+        ...(overrides.risk_parameters ?? {}),
+      },
+    };
+  }
+
+  it("M-5 & M-6 Fixture 1: leverage mode with entry != mark applies incremental stress PnL without double-counting", () => {
+    const snap = makeM1BCleanSnapshot();
+    const res = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 120,
+        leverage: 5,
+      },
+      snap,
+    );
+
+    expect(res.position.collateral_input_mode).toBe("leverage");
+    expect(res.position.collateral_usd).toBe(20_000);
+    expect(res.position.current_estimated_equity_usd).toBe(20_000);
+    expect(res.position.current_unrealized_pnl_usd).toBe(-20_000);
+    expect(res.position.baseline_illustrative_mm).toEqual({
+      single_position_illustrative_only: true,
+      estimated_maintenance_margin_usd: 5_000,
+      current_estimated_equity_usd: 20_000,
+      estimated_buffer_above_maintenance_usd: 15_000,
+      estimated_buffer_pct_of_notional: 15,
+      status: "ABOVE_ILLUSTRATIVE_MM",
+    });
+
+    const mild = res.stress_scenarios[0]!;
+    expect(mild.stressed_mark_price).toBe(95);
+    expect(mild.stressed_incremental_pnl_usd).toBe(-5_000);
+    expect(mild.stressed_unrealized_pnl_usd).toBe(-25_000);
+    expect(mild.stressed_estimated_equity_usd).toBe(15_000);
+    expect(mild.stressed_estimated_equity_usd).not.toBe(-5_000);
+    expect(mild.stressed_total_exit_friction_usd).toBe(80.73);
+    expect(mild.stressed_net_exit_equity_usd).toBe(14_919.27);
+    expect(mild.stressed_net_exit_equity_usd!).toBeLessThan(
+      mild.stressed_estimated_equity_usd!,
+    );
+    expect(mild.stressed_cost_basis_scope).toBe("FULL_POSITION");
+    expect(mild.illustrative_maintenance_margin.estimated_maintenance_margin_usd).toBe(
+      4_750,
+    );
+    expect(
+      mild.illustrative_maintenance_margin.estimated_buffer_above_maintenance_usd,
+    ).toBe(10_250);
+    expect(mild.illustrative_maintenance_margin.status).toBe(
+      "ABOVE_ILLUSTRATIVE_MM",
+    );
+  });
+
+  it("M-5 Fixtures 2 & 3: explicit collateral with positive uPnL (100% and 80% uPnL credit) and negative uPnL", () => {
+    // Positive uPnL with 100% uPnL credit (10,000 bps)
+    const pos100 = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 80,
+        collateral_usd: 20_000,
+        leverage: 5, // collateral_usd must take precedence over leverage
+      },
+      makeM1BCleanSnapshot(),
+    );
+    expect(pos100.position.collateral_input_mode).toBe("explicit_collateral");
+    expect(pos100.position.current_unrealized_pnl_usd).toBe(20_000);
+    expect(pos100.position.current_estimated_equity_usd).toBe(40_000);
+    expect(pos100.position.baseline_illustrative_mm.status).toBe(
+      "ABOVE_ILLUSTRATIVE_MM",
+    );
+    expect(
+      pos100.position.baseline_illustrative_mm
+        .estimated_buffer_above_maintenance_usd,
+    ).toBe(35_000);
+    expect(pos100.stress_scenarios[0]!.stressed_unrealized_pnl_usd).toBe(15_000);
+    expect(pos100.stress_scenarios[0]!.stressed_incremental_pnl_usd).toBe(-5_000);
+    expect(pos100.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(35_000);
+    expect(pos100.stress_scenarios[0]!.stressed_net_exit_equity_usd).toBe(
+      34_919.27,
+    );
+
+    // Positive uPnL with 80% uPnL credit (8,000 bps)
+    const pos80 = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 80,
+        collateral_usd: 20_000,
+      },
+      makeM1BCleanSnapshot({
+        risk_parameters: {
+          ...makeM1BCleanSnapshot().risk_parameters,
+          upnl_factor_bps: 8000,
+        },
+      }),
+    );
+    expect(pos80.position.current_estimated_equity_usd).toBe(36_000);
+    expect(pos80.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(32_000);
+    expect(pos80.stress_scenarios[0]!.stressed_net_exit_equity_usd).toBe(
+      31_919.27,
+    );
+
+    // Negative uPnL still solvent at t=0 (100% negative uPnL even when upnl_factor_bps is 8,000)
+    const negSolvent = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 110,
+        collateral_usd: 20_000,
+      },
+      makeM1BCleanSnapshot({
+        risk_parameters: {
+          ...makeM1BCleanSnapshot().risk_parameters,
+          upnl_factor_bps: 8000,
+        },
+      }),
+    );
+    expect(negSolvent.position.collateral_input_mode).toBe("explicit_collateral");
+    expect(negSolvent.position.current_unrealized_pnl_usd).toBe(-10_000);
+    expect(negSolvent.position.current_estimated_equity_usd).toBe(10_000);
+    expect(negSolvent.position.baseline_illustrative_mm.status).toBe(
+      "ABOVE_ILLUSTRATIVE_MM",
+    );
+    expect(negSolvent.stress_scenarios[0]!.stressed_unrealized_pnl_usd).toBe(
+      -15_000,
+    );
+    expect(negSolvent.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      5_000,
+    );
+    expect(negSolvent.stress_scenarios[0]!.stressed_net_exit_equity_usd).toBe(
+      4_919.27,
+    );
+    expect(
+      negSolvent.stress_scenarios[0]!.illustrative_maintenance_margin.status,
+    ).toBe("NEAR_ILLUSTRATIVE_MM");
+    expect(negSolvent.stress_scenarios[1]!.stressed_estimated_equity_usd).toBe(
+      -2_000,
+    );
+    expect(
+      negSolvent.stress_scenarios[1]!.illustrative_maintenance_margin.status,
+    ).toBe("BELOW_ILLUSTRATIVE_MM");
+  });
+
+  it("M-5 Fixture 4: explicit collateral already below MM at t=0 emits warning and CRITICAL_RISK", () => {
+    const res = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 120,
+        collateral_usd: 20_000,
+      },
+      makeM1BCleanSnapshot(),
+    );
+
+    expect(res.position.collateral_input_mode).toBe("explicit_collateral");
+    expect(res.position.current_unrealized_pnl_usd).toBe(-20_000);
+    expect(res.position.current_estimated_equity_usd).toBe(0);
+    expect(res.position.baseline_illustrative_mm).toEqual({
+      single_position_illustrative_only: true,
+      estimated_maintenance_margin_usd: 5_000,
+      current_estimated_equity_usd: 0,
+      estimated_buffer_above_maintenance_usd: -5_000,
+      estimated_buffer_pct_of_notional: -5,
+      status: "BELOW_ILLUSTRATIVE_MM",
+    });
+    expect(
+      res.resilience_assessment.main_risks.some((r) =>
+        r.includes("Baseline margin breach at current mark (t=0)"),
+      ),
+    ).toBe(true);
+    const stressDim = res.resilience_assessment.dimensions.find(
+      (d) => d.key === "size_and_stress",
+    );
+    expect(stressDim?.status).toBe("CRITICAL_RISK");
+
+    const mild = res.stress_scenarios[0]!;
+    expect(mild.stressed_estimated_equity_usd).toBe(-5_000);
+    expect(mild.stressed_net_exit_equity_usd).toBe(-5_080.73);
+
+    // Boundary check: NEAR_ILLUSTRATIVE_MM when MM0 < E0 <= 1.5 * MM0
+    const nearRes = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 112.5,
+        collateral_usd: 20_000,
+      },
+      makeM1BCleanSnapshot(),
+    );
+    expect(nearRes.position.current_estimated_equity_usd).toBe(7_500);
+    expect(nearRes.position.baseline_illustrative_mm.status).toBe(
+      "NEAR_ILLUSTRATIVE_MM",
+    );
+  });
+
+  it("M-5 Fixtures 5, 6 & 7: default_1x mode and Short positions across leverage and explicit collateral modes", () => {
+    const snap = makeM1BCleanSnapshot();
+
+    // Default 1x with entry != mark
+    const def1x = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 120,
+      },
+      snap,
+    );
+    expect(def1x.position.collateral_input_mode).toBe("default_1x");
+    expect(def1x.position.implied_leverage).toBe(1);
+    expect(def1x.position.collateral_usd).toBe(100_000);
+    expect(def1x.position.current_estimated_equity_usd).toBe(100_000);
+    expect(def1x.position.current_unrealized_pnl_usd).toBe(-20_000);
+    expect(def1x.position.baseline_illustrative_mm.status).toBe(
+      "ABOVE_ILLUSTRATIVE_MM",
+    );
+    expect(def1x.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(95_000);
+    expect(def1x.stress_scenarios[0]!.stressed_net_exit_equity_usd).toBe(
+      94_919.27,
+    );
+
+    // Short in leverage mode (entry 80 vs mark 100 => underwater -$20k, +5% shock to $105)
+    const shortLev = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "short",
+        notional_usd: 100_000,
+        entry_price: 80,
+        leverage: 5,
+      },
+      snap,
+    );
+    expect(shortLev.position.collateral_input_mode).toBe("leverage");
+    expect(shortLev.position.current_unrealized_pnl_usd).toBe(-20_000);
+    expect(shortLev.position.current_estimated_equity_usd).toBe(20_000);
+    expect(shortLev.stress_scenarios[0]!.stressed_mark_price).toBe(105);
+    expect(shortLev.stress_scenarios[0]!.stressed_incremental_pnl_usd).toBe(
+      -5_000,
+    );
+    expect(shortLev.stress_scenarios[0]!.stressed_unrealized_pnl_usd).toBe(
+      -25_000,
+    );
+    expect(shortLev.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      15_000,
+    );
+    expect(shortLev.stress_scenarios[0]!.stressed_total_exit_friction_usd).toBe(
+      89.27,
+    );
+    expect(shortLev.stress_scenarios[0]!.stressed_net_exit_equity_usd).toBe(
+      14_910.73,
+    );
+    expect(
+      shortLev.stress_scenarios[0]!.illustrative_maintenance_margin
+        .estimated_maintenance_margin_usd,
+    ).toBe(5_250);
+    expect(
+      shortLev.stress_scenarios[0]!.illustrative_maintenance_margin.status,
+    ).toBe("ABOVE_ILLUSTRATIVE_MM");
+
+    // Short in explicit collateral mode (entry 120 vs mark 100 => positive +$20k uPnL, +5% shock leaves +$15k)
+    const shortExp = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "short",
+        notional_usd: 100_000,
+        entry_price: 120,
+        collateral_usd: 20_000,
+      },
+      snap,
+    );
+    expect(shortExp.position.collateral_input_mode).toBe("explicit_collateral");
+    expect(shortExp.position.current_unrealized_pnl_usd).toBe(20_000);
+    expect(shortExp.position.current_estimated_equity_usd).toBe(40_000);
+    expect(shortExp.stress_scenarios[0]!.stressed_unrealized_pnl_usd).toBe(
+      15_000,
+    );
+    expect(shortExp.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      35_000,
+    );
+    expect(shortExp.stress_scenarios[0]!.stressed_net_exit_equity_usd).toBe(
+      34_910.73,
+    );
+  });
+
+  it("M-5 uPnL factor validation: distinguishes absent (defaults 10,000 bps), valid [0..10,000], and invalid/out-of-range", async () => {
+    // 1. Phoenix client exposes upnl_factor_bps when present and null when genuinely absent
+    const clientWithUpnl = new PhoenixPerpsClient({
+      transport: createMockTransport(),
+      nowMs: () => 1_796_000_000_000,
+    });
+    const liveSnap = await clientWithUpnl.getMarketSnapshot("SOL");
+    expect(liveSnap.risk_parameters.upnl_factor_bps).toBe(10_000);
+
+    const marketsWithoutUpnl = MOCK_MARKETS_PAYLOAD.map((m) => {
+      const rf = { ...m.riskFactors } as Record<string, unknown>;
+      delete rf.upnlBps;
+      return { ...m, riskFactors: rf };
+    });
+    const clientWithoutUpnl = new PhoenixPerpsClient({
+      nowMs: () => 1_796_000_000_000,
+      transport: async (url) => {
+        if (url.pathname === "/v1/view/exchange/markets") {
+          return { status: 200, bodyText: JSON.stringify(marketsWithoutUpnl) };
+        }
+        return createMockTransport()(url, 5_000);
+      },
+    });
+    const absentSnap = await clientWithoutUpnl.getMarketSnapshot("SOL");
+    expect(absentSnap.risk_parameters.upnl_factor_bps).toBeNull();
+
+    // Absent upnl_factor_bps defaults to 10,000 bps (100%)
+    const absentRes = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 80,
+        collateral_usd: 20_000,
+      },
+      makeM1BCleanSnapshot({
+        risk_parameters: {
+          ...makeM1BCleanSnapshot().risk_parameters,
+          upnl_factor_bps: undefined,
+        },
+      }),
+    );
+    expect(absentRes.position.current_estimated_equity_usd).toBe(40_000);
+
+    // Valid 0 bps gives 0% credit on positive uPnL
+    const zeroUpnlRes = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 80,
+        collateral_usd: 20_000,
+      },
+      makeM1BCleanSnapshot({
+        risk_parameters: {
+          ...makeM1BCleanSnapshot().risk_parameters,
+          upnl_factor_bps: 0,
+        },
+      }),
+    );
+    expect(zeroUpnlRes.position.current_estimated_equity_usd).toBe(20_000);
+    expect(zeroUpnlRes.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      20_000,
+    );
+
+    // Invalid / out-of-range / non-finite upnl_factor_bps must NEVER silently default to 100%
+    for (const invalidUpnlBps of [-1, 10_001, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const invalidRes = evaluatePerpsExitResilience(
+        {
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          entry_price: 80,
+          collateral_usd: 20_000,
+        },
+        makeM1BCleanSnapshot({
+          risk_parameters: {
+            ...makeM1BCleanSnapshot().risk_parameters,
+            upnl_factor_bps: invalidUpnlBps,
+          },
+        }),
+      );
+      expect(invalidRes.position.current_estimated_equity_usd).toBeNull();
+      expect(invalidRes.position.baseline_illustrative_mm.status).toBe(
+        "UNAVAILABLE",
+      );
+      expect(
+        invalidRes.stress_scenarios[0]!.stressed_estimated_equity_usd,
+      ).toBeNull();
+      expect(
+        invalidRes.stress_scenarios[0]!.stressed_net_exit_equity_usd,
+      ).toBeNull();
+      expect(
+        invalidRes.resilience_assessment.main_risks.some((r) =>
+          r.includes("Invalid market uPnL credit factor"),
+        ),
+      ).toBe(true);
+      // Verify no NaN/Infinity leaks in direct return or JSON serialization
+      const serialized = JSON.stringify(invalidRes);
+      expect(serialized).not.toContain("NaN");
+      expect(serialized).not.toContain("Infinity");
+      if (!Number.isFinite(invalidUpnlBps)) {
+        expect(invalidRes.market_context.risk_parameters.upnl_factor_bps).toBeNull();
+      }
+    }
+  });
+
+  it("M-9 Fixtures 9 & 10: exact effective_total_exit_friction_bps_vs_mid on deep Long, deep Short, partial fill, and empty book", () => {
+    // Deep Long: 500 @ 99 + 500 @ 95 => VWAP 97, filledUsd 97,000, costVsMid 3,000, takerFee 33.95, total 3,033.95
+    // Effective bps vs mid: (3033.95 / 100000) * 10000 = 303.395 -> 303.40 (vs additive 303.50)
+    const deepLong = walkOrderBookForClose({
+      side: "long",
+      levels: [
+        [99, 500],
+        [95, 500],
+      ],
+      targetBaseSize: 1000,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(deepLong.vwap_close_price).toBe(97);
+    expect(deepLong.total_estimated_exit_friction_usd).toBe(3_033.95);
+    expect(deepLong.total_estimated_exit_friction_bps).toBe(303.5);
+    expect(deepLong.effective_total_exit_friction_bps_vs_mid).toBe(303.4);
+
+    // Deep Short: 500 @ 101 + 500 @ 105 => VWAP 103, filledUsd 103,000, costVsMid 3,000, takerFee 36.05, total 3,036.05
+    // Effective bps vs mid: (3036.05 / 100000) * 10000 = 303.605 -> 303.61 (vs additive 303.50)
+    const deepShort = walkOrderBookForClose({
+      side: "short",
+      levels: [
+        [101, 500],
+        [105, 500],
+      ],
+      targetBaseSize: 1000,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(deepShort.vwap_close_price).toBe(103);
+    expect(deepShort.total_estimated_exit_friction_usd).toBe(3_036.05);
+    expect(deepShort.total_estimated_exit_friction_bps).toBe(303.5);
+    expect(deepShort.effective_total_exit_friction_bps_vs_mid).toBe(303.61);
+
+    // Partial fill on NORMAL book: 500 of 1000 filled @ 99 => refMidNotional 50,000, costVsMid 500, takerFee 17.33, total 517.33
+    // Effective bps vs mid: (517.33 / 50000) * 10000 = 103.466 -> 103.47
+    const partialLong = walkOrderBookForClose({
+      side: "long",
+      levels: [[99, 500]],
+      targetBaseSize: 1000,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(partialLong.coverage_status).toBe("PARTIAL_DEPTH");
+    expect(partialLong.cost_basis_scope).toBe("FILLED_SLICE_ONLY");
+    expect(partialLong.total_estimated_exit_friction_usd).toBe(517.33);
+    expect(partialLong.total_estimated_exit_friction_bps).toBe(103.5);
+    expect(partialLong.effective_total_exit_friction_bps_vs_mid).toBe(103.47);
+
+    // Empty book -> null (never 0)
+    const emptyLong = walkOrderBookForClose({
+      side: "long",
+      levels: [],
+      targetBaseSize: 1000,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(emptyLong.effective_total_exit_friction_bps_vs_mid).toBeNull();
+
+    // Propagates to SizeSensitivityPoint and discloses FILLED_SLICE_ONLY on stressed net exit equity
+    const partialSnap = makeM1BCleanSnapshot({
+      bids: [[99, 500]],
+      asks: [[101, 500]],
+      best_bid: 99,
+      best_ask: 101,
+      mid_price: 100,
+      spread_bps: 200,
+    });
+    const partialEval = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      partialSnap,
+    );
+    const point1x = partialEval.size_sensitivity_curve.find(
+      (p) => p.multiplier === 1.0,
+    )!;
+    expect(point1x.effective_total_exit_friction_bps_vs_mid).toBe(103.47);
+    expect(point1x.is_book_exhausted).toBe(true);
+    expect(point1x.cost_basis_scope).toBe("FILLED_SLICE_ONLY");
+
+    const partialStress = partialEval.stress_scenarios[0]!;
+    expect(partialStress.stressed_cost_basis_scope).toBe("FILLED_SLICE_ONLY");
+    expect(partialStress.stressed_net_exit_equity_usd).not.toBeNull();
+    expect(partialStress.stressed_net_exit_equity_note).toContain(
+      "Filled-slice deduction only",
+    );
+    expect(partialStress.stressed_net_exit_equity_note).toContain(
+      "unfilled tail",
+    );
+  });
+
+  it("M-6, M-7a & M-9 Fixtures 8, 11 & 12: null net exit equity & effective friction on crossed/degraded/empty/overflow books, M-7a disclosure, and SQLite v3 round-trip", async () => {
+    // M-7a stress disclaimer preserves original opening verbatim and includes uniform-scaling + 10 bps liquidation-fee disclosures
+    expect(PERPS_STRESS_DISCLAIMER).toMatch(
+      /^Stress scenarios apply explicit hypothetical adverse price shocks \(-5%\/-12%\/-20% for longs; \+5%\/\+12%\/\+20% for shorts\) and hypothetical visible order-book depth haircuts \(-25%\/-50%\/-75%\)\. They are analytical estimates, not market forecasts\./,
+    );
+    expect(PERPS_STRESS_DISCLAIMER).toContain("uniform scaling");
+    expect(PERPS_STRESS_DISCLAIMER).toContain("depth haircut");
+    expect(PERPS_STRESS_DISCLAIMER).toContain("10 bps forced-liquidation fee");
+    expect(PERPS_STRESS_DISCLAIMER).toContain("guaranteed surviving equity");
+
+    // Crossed book -> effective friction & stressed_net_exit_equity_usd are null (never 0 or equal to MTM equity)
+    const crossedSnap = makeM1BCleanSnapshot({
+      bids: [[100.1, 2000]],
+      asks: [[100.05, 2000]],
+      best_bid: 100.1,
+      best_ask: 100.05,
+      mid_price: null,
+      spread_bps: null,
+      book_integrity_status: "CROSSED_OR_LOCKED",
+    });
+    const crossedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      crossedSnap,
+    );
+    expect(
+      crossedRes.exit_execution_estimate.effective_total_exit_friction_bps_vs_mid,
+    ).toBeNull();
+    expect(crossedRes.stress_scenarios[0]!.stressed_total_exit_friction_usd).toBeNull();
+    expect(crossedRes.stress_scenarios[0]!.stressed_net_exit_equity_usd).toBeNull();
+    expect(crossedRes.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      15_000,
+    );
+
+    // Degraded/sanitized book -> effective friction & stressed_net_exit_equity_usd are null
+    const degradedSnap = makeM1BCleanSnapshot({
+      bids: [
+        [-10, 100],
+        [99.95, 2000],
+      ] as unknown as [number, number][],
+    });
+    const degradedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      degradedSnap,
+    );
+    expect(
+      degradedRes.exit_execution_estimate.effective_total_exit_friction_bps_vs_mid,
+    ).toBeNull();
+    expect(degradedRes.stress_scenarios[0]!.stressed_net_exit_equity_usd).toBeNull();
+
+    // Missing midpoint / invalid mark / overflow -> strictly null, no NaN/Infinity
+    const noMidWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.95, 2000]],
+      targetBaseSize: 1000,
+      midPrice: null,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(noMidWalk.effective_total_exit_friction_bps_vs_mid).toBeNull();
+
+    const invalidMarkRes = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 120,
+        collateral_usd: 20_000,
+      },
+      makeM1BCleanSnapshot({ mark_price: Number.NaN }),
+    );
+    expect(invalidMarkRes.position.current_estimated_equity_usd).toBeNull();
+    expect(invalidMarkRes.position.baseline_illustrative_mm.status).toBe(
+      "UNAVAILABLE",
+    );
+    expect(
+      invalidMarkRes.exit_execution_estimate
+        .effective_total_exit_friction_bps_vs_mid,
+    ).toBeNull();
+    expect(
+      invalidMarkRes.stress_scenarios[0]!.stressed_net_exit_equity_usd,
+    ).toBeNull();
+    expect(invalidMarkRes.stress_scenarios[0]!.stressed_cost_basis_scope).toBe(
+      "UNAVAILABLE",
+    );
+
+    const overflowStressRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 100_000, leverage: 5 },
+      makeM1BCleanSnapshot({
+        mark_price: 1.75e308,
+        bids: [[1.7e308, 1]],
+        asks: [[1.75e308, 1]],
+      }),
+    );
+    expect(
+      overflowStressRes.stress_scenarios[0]!.stressed_measurement_reason,
+    ).toBe("STRESS_SCALING_OVERFLOW");
+    expect(
+      overflowStressRes.stress_scenarios[0]!.stressed_net_exit_equity_usd,
+    ).toBeNull();
+    expect(
+      overflowStressRes.stress_scenarios[0]!.stressed_cost_basis_scope,
+    ).toBe("UNAVAILABLE");
+    expect(JSON.stringify(overflowStressRes)).not.toContain("NaN");
+    expect(JSON.stringify(overflowStressRes)).not.toContain("Infinity");
+
+    // SQLite v3 round-trip preserves M1-B fields & user_version remains 3 + legacy payload remains readable
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-m1b-sqlite-"));
+    const dbPath = join(tmpDir, "m1b.sqlite");
+    const repo = new MvpAssessmentRepository(dbPath);
+    try {
+      expect(repo.getSchemaVersion()).toBe(3);
+      const assessment = evaluatePerpsExitResilience(
+        {
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          entry_price: 120,
+          leverage: 5,
+        },
+        makeM1BCleanSnapshot(),
+      );
+      const saved = repo.savePerpsAssessment(assessment);
+      const loaded = repo.getPerpsAssessmentById(saved.saved_id);
+      expect(loaded).not.toBeNull();
+      expect(loaded!.assessment.position.collateral_input_mode).toBe("leverage");
+      expect(loaded!.assessment.position.current_estimated_equity_usd).toBe(
+        20_000,
+      );
+      expect(loaded!.assessment.position.baseline_illustrative_mm.status).toBe(
+        "ABOVE_ILLUSTRATIVE_MM",
+      );
+      expect(
+        loaded!.assessment.stress_scenarios[0]!.stressed_net_exit_equity_usd,
+      ).toBe(14_919.27);
+      expect(
+        loaded!.assessment.exit_execution_estimate
+          .effective_total_exit_friction_bps_vs_mid,
+      ).toBe(8.5);
+
+      // Legacy pre-M1-B saved payload (lacking M1-B additive fields) remains readable from SQLite v3
+      const legacyPayload = JSON.parse(JSON.stringify(assessment)) as Record<
+        string,
+        unknown
+      >;
+      const legacyPos = legacyPayload.position as Record<string, unknown>;
+      delete legacyPos.collateral_input_mode;
+      delete legacyPos.current_estimated_equity_usd;
+      delete legacyPos.baseline_illustrative_mm;
+      const legacyWalk = legacyPayload.exit_execution_estimate as Record<
+        string,
+        unknown
+      >;
+      delete legacyWalk.effective_total_exit_friction_bps_vs_mid;
+      const legacyStress = (
+        legacyPayload.stress_scenarios as Array<Record<string, unknown>>
+      )[0]!;
+      delete legacyStress.stressed_incremental_pnl_usd;
+      delete legacyStress.stressed_cost_basis_scope;
+      delete legacyStress.stressed_net_exit_equity_usd;
+      delete legacyStress.stressed_net_exit_equity_note;
+
+      const rawDb = new DatabaseSync(dbPath);
+      try {
+        rawDb
+          .prepare(
+            `INSERT INTO perps_assessments (
+              saved_id, saved_at_utc, symbol, side, notional_usd, leverage,
+              mark_price, orderbook_slot, freshness_status, coverage_pct,
+              total_friction_bps, total_friction_usd, spread_bps,
+              top_3_share_pct, overall_verdict, full_payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            "11111111-1111-4111-8111-111111111111",
+            "2026-12-06T00:00:00.000Z",
+            "SOL",
+            "long",
+            100_000,
+            5,
+            100,
+            478289901,
+            "live",
+            100,
+            8.5,
+            84.98,
+            10,
+            100,
+            "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+            JSON.stringify(legacyPayload),
+          );
+      } finally {
+        rawDb.close();
+      }
+
+      const legacyLoaded = repo.getPerpsAssessmentById(
+        "11111111-1111-4111-8111-111111111111",
+      );
+      expect(legacyLoaded).not.toBeNull();
+      expect(legacyLoaded!.assessment.market_context.symbol).toBe("SOL");
+      expect(legacyLoaded!.assessment.position.collateral_usd).toBe(20_000);
+      expect(
+        legacyLoaded!.assessment.stress_scenarios[0]!
+          .stressed_estimated_equity_usd,
+      ).toBe(15_000);
+      expect(repo.getSchemaVersion()).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
+    } finally {
+      repo.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Defect 1 (M-9 small-notional precision): uses unrounded USD friction so $10 positions never collapse to 0 bps or distort", () => {
+    // Case A: notional = $10, mark = 100, mid = 100, bids = [[99.98, 10]], taker = 0.00035
+    // Unrounded: costVsMid = $0.002 + takerFee = $0.0034993 = $0.0054993 => 5.4993 bps -> 5.50 bps
+    const caseA = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.98, 10]],
+      targetBaseSize: 0.1,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(caseA.close_cost_vs_mid_bps).toBe(2);
+    expect(caseA.estimated_taker_fee_bps).toBe(3.5);
+    expect(caseA.total_estimated_exit_friction_bps).toBe(5.5);
+    expect(caseA.total_estimated_exit_friction_usd).toBe(0); // public USD display stays cent-rounded
+    expect(caseA.effective_total_exit_friction_bps_vs_mid).toBe(5.5);
+    expect(caseA.effective_total_exit_friction_bps_vs_mid).not.toBe(0);
+
+    // Case B: same inputs, bids = [[99.95, 10]]
+    // Unrounded: costVsMid = $0.005 + takerFee = $0.00349825 = $0.00849825 => 8.49825 bps -> 8.50 bps
+    const caseB = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.95, 10]],
+      targetBaseSize: 0.1,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(caseB.close_cost_vs_mid_bps).toBe(5);
+    expect(caseB.estimated_taker_fee_bps).toBe(3.5);
+    expect(caseB.total_estimated_exit_friction_bps).toBe(8.5);
+    // IEEE-754: 10 - (0.1 * 99.95) = 0.004999999999998998 -> cent-rounded USD is 0,
+    // which previously caused effective_total_exit_friction_bps_vs_mid to collapse to 0 bps!
+    expect(caseB.total_estimated_exit_friction_usd).toBe(0);
+    expect(caseB.effective_total_exit_friction_bps_vs_mid).toBe(8.5);
+    expect(caseB.effective_total_exit_friction_bps_vs_mid).not.toBe(0);
+    expect(caseB.effective_total_exit_friction_bps_vs_mid).not.toBe(10);
+
+    // Also verify through full evaluatePerpsExitResilience at $10 notional
+    const evalA = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10, leverage: 5 },
+      makeM1BCleanSnapshot({
+        bids: [[99.98, 10]],
+        asks: [[100.02, 10]],
+        best_bid: 99.98,
+        best_ask: 100.02,
+        mid_price: 100,
+        spread_bps: 4,
+      }),
+    );
+    expect(
+      evalA.exit_execution_estimate.effective_total_exit_friction_bps_vs_mid,
+    ).toBe(5.5);
+  });
+
+  it("Defect 2 (M-5 ultra-low-price stress precision): computes stress PnL from unrounded stressed mark and formats display mark with roundBaseMetric", () => {
+    // Case A: mark_price = 4e-7, notional = $100,000, leverage = 5, Long, -5% stress
+    const caseASnap = makeM1BCleanSnapshot({
+      mark_price: 4e-7,
+      best_bid: 3.99e-7,
+      best_ask: 4.01e-7,
+      mid_price: 4e-7,
+      spread_bps: 50,
+      bids: [[3.99e-7, 1e12]],
+      asks: [[4.01e-7, 1e12]],
+    });
+    const caseA = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      caseASnap,
+    );
+    const mildA = caseA.stress_scenarios[0]!;
+    expect(mildA.stressed_mark_price).toBeCloseTo(3.8e-7, 12);
+    expect(mildA.stressed_mark_price!).toBeGreaterThan(0);
+    expect(mildA.stressed_incremental_pnl_usd).toBe(-5_000);
+    expect(mildA.stressed_estimated_equity_usd).toBe(15_000);
+    expect(mildA.stressed_position_notional_usd).toBe(95_000);
+
+    // Case B: mark_price = 5e-6, same remaining inputs, -5% stress
+    const caseBSnap = makeM1BCleanSnapshot({
+      mark_price: 5e-6,
+      best_bid: 4.99e-6,
+      best_ask: 5.01e-6,
+      mid_price: 5e-6,
+      spread_bps: 40,
+      bids: [[4.99e-6, 1e11]],
+      asks: [[5.01e-6, 1e11]],
+    });
+    const caseB = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      caseBSnap,
+    );
+    const mildB = caseB.stress_scenarios[0]!;
+    expect(mildB.stressed_mark_price).toBeCloseTo(4.75e-6, 12);
+    expect(mildB.stressed_mark_price!).toBeGreaterThan(0);
+    expect(mildB.stressed_incremental_pnl_usd).toBe(-5_000);
+    expect(mildB.stressed_estimated_equity_usd).toBe(15_000);
+    expect(mildB.stressed_position_notional_usd).toBe(95_000);
+  });
+
+  it("M1-B boundary tests: E0 === MM0, explicit collateral with omitted entry_price, and overflowing U0", () => {
+    const snap = makeM1BCleanSnapshot();
+
+    // 1. Exact boundary: E0 === MM0 ($5,000 === $5,000) => BELOW_ILLUSTRATIVE_MM
+    const exactMm = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 115,
+        collateral_usd: 20_000,
+      },
+      snap,
+    );
+    expect(exactMm.position.current_unrealized_pnl_usd).toBe(-15_000);
+    expect(exactMm.position.current_estimated_equity_usd).toBe(5_000);
+    expect(exactMm.position.baseline_illustrative_mm).toEqual({
+      single_position_illustrative_only: true,
+      estimated_maintenance_margin_usd: 5_000,
+      current_estimated_equity_usd: 5_000,
+      estimated_buffer_above_maintenance_usd: 0,
+      estimated_buffer_pct_of_notional: 0,
+      status: "BELOW_ILLUSTRATIVE_MM",
+    });
+
+    // 2. Explicit collateral with omitted entry_price => U0 = 0, E0 = deposited collateral
+    const omittedEntry = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        collateral_usd: 20_000,
+      },
+      snap,
+    );
+    expect(omittedEntry.position.collateral_input_mode).toBe(
+      "explicit_collateral",
+    );
+    expect(omittedEntry.position.entry_price_assumed_mark).toBe(true);
+    expect(omittedEntry.position.current_unrealized_pnl_usd).toBe(0);
+    expect(omittedEntry.position.current_estimated_equity_usd).toBe(20_000);
+    expect(omittedEntry.position.baseline_illustrative_mm.status).toBe(
+      "ABOVE_ILLUSTRATIVE_MM",
+    );
+
+    // 3. Explicit collateral with overflowing U0 => current equity = null, baseline MM = UNAVAILABLE, no NaN/Infinity in JSON
+    const overflowU0 = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 500_000_000,
+        entry_price: 1e305,
+        collateral_usd: 20_000,
+      },
+      makeM1BCleanSnapshot({
+        mark_price: 1,
+        best_bid: 0.99,
+        best_ask: 1.01,
+        mid_price: 1,
+        bids: [[0.99, 100]],
+        asks: [[1.01, 100]],
+      }),
+    );
+    expect(overflowU0.position.current_unrealized_pnl_usd).toBeNull();
+    expect(overflowU0.position.current_estimated_equity_usd).toBeNull();
+    expect(overflowU0.position.baseline_illustrative_mm.status).toBe(
+      "UNAVAILABLE",
+    );
+    const serialized = JSON.stringify(overflowU0);
+    expect(serialized).not.toContain("NaN");
+    expect(serialized).not.toContain("Infinity");
+  });
+});
+
 describe("Perps frontend integration and read-only boundary checks", () => {
   it("contains Perps Exit UI hooks while preserving Spot v0.1 boundaries and zero execution code", () => {
     const html = readFileSync(resolve("public/index.html"), "utf-8");

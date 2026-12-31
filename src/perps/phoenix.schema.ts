@@ -183,6 +183,11 @@ export type PerpsExitAssessmentRequest = z.infer<
 
 export type PerpsFreshnessStatus = "live" | "stale" | "unavailable";
 
+export type PerpsCollateralInputMode =
+  | "explicit_collateral"
+  | "leverage"
+  | "default_1x";
+
 export type PerpsBookIntegrityStatus =
   | "NORMAL"
   | "DEGRADED_SANITIZED"
@@ -614,6 +619,8 @@ export interface PerpsMarketSnapshot {
     cancel_order_factor_bps: number | null;
     backstop_factor_bps: number | null;
     high_risk_factor_bps: number | null;
+    /** Positive uPnL credit factor in bps (`[0, 10_000]`); `null` / omitted when absent from upstream (defaults to `10_000` bps in explicit collateral mode). */
+    upnl_factor_bps?: number | null;
     taker_fee_rate: number;
     maker_fee_rate: number;
   };
@@ -634,4 +641,4 @@ export const PERPS_MARGIN_DISCLAIMER =
   "Illustrative single-position maintenance margin estimate derived from Phoenix's verified market maxLeverage and riskFactors.maintenanceBps assuming 100% USDC collateral, zero other positions, zero pending risk-increasing orders, and zero unsettled funding. Official Phoenix liquidations depend on unified cross-margin Account Health — do not treat this as an official liquidation price.";
 
 export const PERPS_STRESS_DISCLAIMER =
-  "Stress scenarios apply explicit hypothetical adverse price shocks (-5%/-12%/-20% for longs; +5%/+12%/+20% for shorts) and hypothetical visible order-book depth haircuts (-25%/-50%/-75%). They are analytical estimates, not market forecasts.";
+  "Stress scenarios apply explicit hypothetical adverse price shocks (-5%/-12%/-20% for longs; +5%/+12%/+20% for shorts) and hypothetical visible order-book depth haircuts (-25%/-50%/-75%). They are analytical estimates, not market forecasts. Because uniform scaling of mark, midpoint, and resting book prices leaves mid-relative slippage unchanged, changes in stressed mid-relative slippage are driven by the hypothetical depth haircut rather than the price-level shock alone. Stressed equity and exit-friction estimates exclude Phoenix's 10 bps forced-liquidation fee and do not represent a guaranteed liquidation price or guaranteed surviving equity.";

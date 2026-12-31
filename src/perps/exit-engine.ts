@@ -9,6 +9,7 @@ import {
   safeRoundFinite,
   type OrderbookSanitizationSummary,
   type PerpsBookIntegrityStatus,
+  type PerpsCollateralInputMode,
   type PerpsCostBasisScope,
   type PerpsCoverageStatus,
   type PerpsCoverageTrustStatus,
@@ -33,6 +34,30 @@ function fmtBaseOpt(val: number | null): string {
   return val !== null && Number.isFinite(val)
     ? String(val)
     : "unavailable (numeric overflow)";
+}
+
+/**
+ * Applies Phoenix's positive uPnL credit factor (`upnlBps / 10_000`) in
+ * explicit deposited-collateral mode.
+ *
+ * - Positive uPnL is scaled by `factor` (`[0, 1]`).
+ * - Zero or negative uPnL always counts at 100% (`1.0`).
+ * - If `factor` is `null` (upstream `upnl_factor_bps` was explicitly present
+ *   but invalid, non-finite, or outside `[0, 10_000]`), returns `null` so the
+ *   effective uPnL calculation is explicitly marked unavailable rather than
+ *   silently defaulting to 100%.
+ */
+function applyEffectiveUpnl(
+  rawUpnl: number | null,
+  factor: number | null,
+): number | null {
+  if (rawUpnl === null || !Number.isFinite(rawUpnl)) return null;
+  if (factor === null || !Number.isFinite(factor)) return null;
+  if (rawUpnl > 0) {
+    const scaled = rawUpnl * factor;
+    return Number.isFinite(scaled) ? scaled : null;
+  }
+  return rawUpnl;
 }
 
 /**
@@ -1104,6 +1129,8 @@ export interface BookWalkResult {
   estimated_taker_fee_bps: number | null;
   estimated_taker_fee_usd: number | null;
   total_estimated_exit_friction_bps: number | null;
+  /** Exact mid-denominated effective total exit friction: `(total_estimated_exit_friction_usd / (filled_base * mid_price)) * 10_000`, or `null` when unavailable/untrusted. */
+  effective_total_exit_friction_bps_vs_mid: number | null;
   total_estimated_exit_friction_usd: number | null;
 }
 
@@ -1157,8 +1184,22 @@ export interface SizeSensitivityPoint {
   vwap_close_price: number | null;
   close_cost_vs_mid_bps: number | null;
   total_estimated_exit_friction_bps: number | null;
+  effective_total_exit_friction_bps_vs_mid: number | null;
   total_estimated_exit_friction_usd: number | null;
   levels_consumed: number;
+}
+
+export interface BaselineIllustrativeMaintenanceMargin {
+  single_position_illustrative_only: true;
+  estimated_maintenance_margin_usd: number | null;
+  current_estimated_equity_usd: number | null;
+  estimated_buffer_above_maintenance_usd: number | null;
+  estimated_buffer_pct_of_notional: number | null;
+  status:
+    | "ABOVE_ILLUSTRATIVE_MM"
+    | "NEAR_ILLUSTRATIVE_MM"
+    | "BELOW_ILLUSTRATIVE_MM"
+    | "UNAVAILABLE";
 }
 
 export interface StressScenarioResult {
@@ -1172,16 +1213,24 @@ export interface StressScenarioResult {
   };
   stressed_mark_price: number | null;
   stressed_position_notional_usd: number | null;
+  /** Incremental mark-to-stress PnL (`signed_base_size * (stressed_mark - current_mark)`). */
+  stressed_incremental_pnl_usd: number | null;
+  /** Cumulative entry-to-stress unrealized PnL (`signed_base_size * (stressed_mark - entry_price)`). */
   stressed_unrealized_pnl_usd: number | null;
   stressed_coverage_pct: number | null;
   stressed_coverage_status: PerpsCoverageStatus;
   stressed_coverage_trust_status: PerpsCoverageTrustStatus;
   stressed_measurement_reason: PerpsMeasurementReasonCode;
+  stressed_cost_basis_scope: PerpsCostBasisScope;
   stressed_sufficient_visible_depth: boolean;
   stressed_vwap_close_price: number | null;
   stressed_close_cost_vs_mid_bps: number | null;
   stressed_total_exit_friction_usd: number | null;
   stressed_estimated_equity_usd: number | null;
+  /** Stressed mark-to-market equity minus estimated stressed exit friction (`null` whenever either operand is unavailable or non-finite; excludes Phoenix's 10 bps forced-liquidation fee). */
+  stressed_net_exit_equity_usd: number | null;
+  /** Clarifies deduction scope (especially `FILLED_SLICE_ONLY` partial-fill deductions and non-guarantee boundaries). */
+  stressed_net_exit_equity_note: string | null;
   /**
    * Illustrative single-position maintenance margin estimate computed ONLY from
    * Phoenix's verified market `maxLeverage` and `riskFactors.maintenanceBps`.
@@ -1248,12 +1297,17 @@ export interface PerpsExitAssessmentResult {
     /** User-provided entry price, or snapshot mark price when assumed — `null` if mark price was invalid/non-finite and no entry price was supplied. */
     entry_price: number | null;
     entry_price_assumed_mark: boolean;
+    collateral_input_mode: PerpsCollateralInputMode;
     collateral_usd: number;
+    /** Estimated current mark-to-market equity at `t=0` (`notional / leverage` in leverage mode, `notional` in `default_1x`, or `deposited_collateral + U_eff(U_0)` in `explicit_collateral`), or `null` when unavailable. */
+    current_estimated_equity_usd: number | null;
     /** Implied leverage (`notional_usd / collateral_usd`), or `null` when division overflows finite bounds (never substituted with `0`). */
     implied_leverage: number | null;
     implied_leverage_reason: "OK" | "IMPLIED_LEVERAGE_OVERFLOW";
     collateral_assumption_note: string;
     current_unrealized_pnl_usd: number | null;
+    /** Mandatory zero-shock (`t=0`) illustrative single-position maintenance-margin validation. */
+    baseline_illustrative_mm: BaselineIllustrativeMaintenanceMargin;
   };
   exit_execution_estimate: BookWalkResult;
   depth_ladder: DepthBandMetric[];
@@ -1414,6 +1468,7 @@ function walkNormalizedOrderBook(params: {
       estimated_taker_fee_bps: takerFeeBps,
       estimated_taker_fee_usd: null,
       total_estimated_exit_friction_bps: null,
+      effective_total_exit_friction_bps_vs_mid: null,
       total_estimated_exit_friction_usd: null,
     };
   }
@@ -1482,6 +1537,7 @@ function walkNormalizedOrderBook(params: {
       estimated_taker_fee_bps: takerFeeBps,
       estimated_taker_fee_usd: null,
       total_estimated_exit_friction_bps: null,
+      effective_total_exit_friction_bps_vs_mid: null,
       total_estimated_exit_friction_usd: null,
     };
   }
@@ -1559,15 +1615,18 @@ function walkNormalizedOrderBook(params: {
 
   const refMidNotional =
     effectiveMid !== null && filledBase > 0 ? filledBase * effectiveMid : null;
-  const costVsMidUsd =
+  const rawCostVsMidUsd =
     refMidNotional !== null && Number.isFinite(refMidNotional)
-      ? roundTo(
-          side === "long"
-            ? refMidNotional - filledUsd
-            : filledUsd - refMidNotional,
-          2,
-        )
+      ? side === "long"
+        ? refMidNotional - filledUsd
+        : filledUsd - refMidNotional
       : null;
+  const validRawCostVsMidUsd =
+    rawCostVsMidUsd !== null && Number.isFinite(rawCostVsMidUsd)
+      ? rawCostVsMidUsd
+      : null;
+  const costVsMidUsd =
+    validRawCostVsMidUsd !== null ? roundTo(validRawCostVsMidUsd, 2) : null;
 
   const refMarkNotional =
     validMarkInput !== null && filledBase > 0
@@ -1583,8 +1642,14 @@ function walkNormalizedOrderBook(params: {
         )
       : null;
 
+  const rawTakerFeeUsd =
+    validTakerFeeRate !== null ? filledUsd * validTakerFeeRate : null;
+  const validRawTakerFeeUsd =
+    rawTakerFeeUsd !== null && Number.isFinite(rawTakerFeeUsd)
+      ? rawTakerFeeUsd
+      : null;
   const takerFeeUsd =
-    validTakerFeeRate !== null ? roundTo(filledUsd * validTakerFeeRate, 2) : null;
+    validRawTakerFeeUsd !== null ? roundTo(validRawTakerFeeUsd, 2) : null;
   const totalFrictionBps =
     costVsMidBps !== null && takerFeeBps !== null
       ? roundTo(costVsMidBps + takerFeeBps, 2)
@@ -1593,6 +1658,32 @@ function walkNormalizedOrderBook(params: {
     costVsMidUsd !== null && takerFeeUsd !== null
       ? roundTo(costVsMidUsd + takerFeeUsd, 2)
       : null;
+  const rawTotalFrictionUsd =
+    validRawCostVsMidUsd !== null && validRawTakerFeeUsd !== null
+      ? validRawCostVsMidUsd + validRawTakerFeeUsd
+      : null;
+
+  // M-9: Exact mid-denominated effective total exit friction in bps computed
+  // from unrounded USD friction so small notionals never suffer cent-rounding collapse.
+  // Never substitute 0 when filledBase <= 0, midPrice is unavailable/invalid,
+  // book integrity is not NORMAL, friction is unavailable, or arithmetic overflows.
+  const effectiveTotalFrictionBpsVsMid = (() => {
+    if (
+      resolvedIntegrity !== "NORMAL" ||
+      filledBase <= 0 ||
+      effectiveMid === null ||
+      refMidNotional === null ||
+      !Number.isFinite(refMidNotional) ||
+      refMidNotional <= 0 ||
+      rawTotalFrictionUsd === null ||
+      !Number.isFinite(rawTotalFrictionUsd)
+    ) {
+      return null;
+    }
+    const rawRatio = rawTotalFrictionUsd / refMidNotional;
+    if (!Number.isFinite(rawRatio)) return null;
+    return roundTo(rawRatio * 10_000, 2);
+  })();
 
   const unfilledNotionalAtMark =
     unfilledBase === 0
@@ -1632,6 +1723,7 @@ function walkNormalizedOrderBook(params: {
     estimated_taker_fee_bps: takerFeeBps,
     estimated_taker_fee_usd: takerFeeUsd,
     total_estimated_exit_friction_bps: totalFrictionBps,
+    effective_total_exit_friction_bps_vs_mid: effectiveTotalFrictionBpsVsMid,
     total_estimated_exit_friction_usd: totalFrictionUsd,
   };
 }
@@ -1911,13 +2003,62 @@ export function evaluatePerpsExitResilience(
       ? "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW"
       : "OK";
 
-  // Resolve collateral & leverage cleanly with explicit assumption disclosure
+  // M-5: Validate positive uPnL credit factor (`upnl_factor_bps`) preserving
+  // strict distinction between genuinely absent (`undefined`/`null` -> 10,000 bps),
+  // valid in `[0, 10_000]`, and present-but-invalid (`null` -> unavailable).
+  const rawUpnlBps = snapshot.risk_parameters.upnl_factor_bps;
+  let upnlFactor: number | null;
+  let upnlFactorInvalid = false;
+  if (rawUpnlBps === undefined || rawUpnlBps === null) {
+    upnlFactor = 1.0;
+  } else if (
+    typeof rawUpnlBps === "number" &&
+    Number.isFinite(rawUpnlBps) &&
+    rawUpnlBps >= 0 &&
+    rawUpnlBps <= 10_000
+  ) {
+    upnlFactor = rawUpnlBps / 10_000;
+  } else {
+    upnlFactor = null;
+    upnlFactorInvalid = true;
+  }
+
+  const sanitizedRiskParameters: PerpsMarketSnapshot["risk_parameters"] =
+    rawUpnlBps !== undefined &&
+    rawUpnlBps !== null &&
+    (typeof rawUpnlBps !== "number" || !Number.isFinite(rawUpnlBps))
+      ? { ...snapshot.risk_parameters, upnl_factor_bps: null }
+      : snapshot.risk_parameters;
+
+  const rawPriceDiff =
+    validMarkPrice !== null && validEntryPrice !== null
+      ? req.side === "long"
+        ? validMarkPrice - validEntryPrice
+        : validEntryPrice - validMarkPrice
+      : Number.NaN;
+  const rawCurrentUnrealizedPnl =
+    !baseSizeOverflowed && Number.isFinite(rawPriceDiff)
+      ? rawPriceDiff * baseSize
+      : Number.NaN;
+  const validRawCurrentUnrealizedPnl = Number.isFinite(rawCurrentUnrealizedPnl)
+    ? rawCurrentUnrealizedPnl
+    : null;
+  const currentUnrealizedPnl =
+    validRawCurrentUnrealizedPnl !== null
+      ? roundTo(validRawCurrentUnrealizedPnl, 2)
+      : null;
+
+  // M-5: Resolve collateral input mode (`explicit_collateral` > `leverage` > `default_1x`),
+  // current mark-to-market equity (`E0`), and explicit assumption disclosure.
+  let collateralInputMode: PerpsCollateralInputMode;
   let collateralUsd: number;
+  let rawCurrentEquity: number | null;
   let impliedLeverage: number | null;
   let impliedLeverageReason: "OK" | "IMPLIED_LEVERAGE_OVERFLOW" = "OK";
   let collateralNote: string;
 
   if (req.collateral_usd !== undefined) {
+    collateralInputMode = "explicit_collateral";
     collateralUsd = req.collateral_usd;
     const rawImpliedLev = req.notional_usd / collateralUsd;
     const roundedLev =
@@ -1927,32 +2068,82 @@ export function evaluatePerpsExitResilience(
     if (roundedLev === null || roundedLev <= 0) {
       impliedLeverage = null;
       impliedLeverageReason = "IMPLIED_LEVERAGE_OVERFLOW";
-      collateralNote = `User-specified collateral (${fmtUsdOpt(roundTo(collateralUsd, 2))} USDC; implied leverage unavailable due to arithmetic overflow).`;
     } else {
       impliedLeverage = roundedLev;
-      collateralNote = `User-specified collateral (${fmtUsdOpt(roundTo(collateralUsd, 2))} USDC; implied ${impliedLeverage}x leverage).`;
+    }
+
+    const effU0 = applyEffectiveUpnl(validRawCurrentUnrealizedPnl, upnlFactor);
+    const candidateE0 = effU0 !== null ? collateralUsd + effU0 : Number.NaN;
+    rawCurrentEquity = Number.isFinite(candidateE0) ? candidateE0 : null;
+
+    if (upnlFactorInvalid) {
+      collateralNote = `User-specified deposited USDC collateral (${fmtUsdOpt(roundTo(collateralUsd, 2))} USDC, excluding uPnL); current and stressed effective uPnL equity unavailable because market upnl_factor_bps is invalid or out of [0, 10000].`;
+    } else if (impliedLeverage === null) {
+      collateralNote = `User-specified deposited USDC collateral (${fmtUsdOpt(roundTo(collateralUsd, 2))} USDC, excluding uPnL; implied leverage unavailable due to arithmetic overflow). Current equity reflects deposited collateral plus effective unrealized PnL.`;
+    } else {
+      collateralNote = `User-specified deposited USDC collateral (${fmtUsdOpt(roundTo(collateralUsd, 2))} USDC, excluding uPnL; implied ${impliedLeverage}x leverage). Current equity reflects deposited collateral plus effective unrealized PnL.`;
     }
   } else if (req.leverage !== undefined) {
+    collateralInputMode = "leverage";
     impliedLeverage = roundTo(req.leverage, 2) ?? req.leverage;
-    collateralUsd = roundTo(req.notional_usd / req.leverage, 2) ?? req.notional_usd;
-    collateralNote = `Derived from user-specified ${impliedLeverage}x leverage ($${collateralUsd.toLocaleString("en-US")} illustrative USDC collateral).`;
+    const rawEq = req.notional_usd / req.leverage;
+    rawCurrentEquity = Number.isFinite(rawEq) ? rawEq : null;
+    collateralUsd =
+      rawCurrentEquity !== null
+        ? (roundTo(rawCurrentEquity, 2) ?? req.notional_usd)
+        : req.notional_usd;
+    collateralNote = `Derived from user-specified ${impliedLeverage}x current effective leverage ($${collateralUsd.toLocaleString("en-US")} inferred current mark-to-market equity at current mark; stress shocks apply incrementally from current mark).`;
   } else {
+    collateralInputMode = "default_1x";
     impliedLeverage = 1;
+    rawCurrentEquity = Number.isFinite(req.notional_usd) ? req.notional_usd : null;
     collateralUsd = roundTo(req.notional_usd, 2) ?? req.notional_usd;
     collateralNote =
-      "No collateral or leverage supplied; defaulted to 1.0x fully collateralized hypothetical baseline.";
+      "No collateral or leverage supplied; defaulted to 1.0x current effective leverage baseline (stress shocks apply incrementally from current mark).";
   }
 
-  const rawPriceDiff =
-    validMarkPrice !== null && validEntryPrice !== null
-      ? req.side === "long"
-        ? validMarkPrice - validEntryPrice
-        : validEntryPrice - validMarkPrice
-      : Number.NaN;
-  const currentUnrealizedPnl =
-    !baseSizeOverflowed && Number.isFinite(rawPriceDiff)
-      ? roundTo(rawPriceDiff * baseSize, 2)
+  const currentEstimatedEquityUsd =
+    rawCurrentEquity !== null ? roundTo(rawCurrentEquity, 2) : null;
+
+  // Mandatory zero-shock (t=0) illustrative single-position maintenance-margin validation
+  const rawMmrPct = snapshot.risk_parameters.implied_single_position_mmr_pct;
+  const mmrFraction =
+    rawMmrPct !== null && Number.isFinite(rawMmrPct) && rawMmrPct >= 0
+      ? rawMmrPct / 100
       : null;
+  const baselineMmUsd =
+    mmrFraction !== null ? roundTo(req.notional_usd * mmrFraction, 2) : null;
+  const baselineBufferUsd =
+    currentEstimatedEquityUsd !== null && baselineMmUsd !== null
+      ? roundTo(currentEstimatedEquityUsd - baselineMmUsd, 2)
+      : null;
+  const baselineBufferPct =
+    baselineBufferUsd !== null && req.notional_usd > 0
+      ? roundTo((baselineBufferUsd / req.notional_usd) * 100, 2)
+      : null;
+  const baselineNearThreshold =
+    baselineMmUsd !== null ? baselineMmUsd * 1.5 : null;
+  const baselineMmStatus: BaselineIllustrativeMaintenanceMargin["status"] =
+    currentEstimatedEquityUsd === null ||
+    baselineMmUsd === null ||
+    baselineBufferUsd === null ||
+    baselineNearThreshold === null ||
+    !Number.isFinite(baselineNearThreshold)
+      ? "UNAVAILABLE"
+      : currentEstimatedEquityUsd <= baselineMmUsd
+        ? "BELOW_ILLUSTRATIVE_MM"
+        : currentEstimatedEquityUsd <= baselineNearThreshold
+          ? "NEAR_ILLUSTRATIVE_MM"
+          : "ABOVE_ILLUSTRATIVE_MM";
+
+  const baselineIllustrativeMm: BaselineIllustrativeMaintenanceMargin = {
+    single_position_illustrative_only: true,
+    estimated_maintenance_margin_usd: baselineMmUsd,
+    current_estimated_equity_usd: currentEstimatedEquityUsd,
+    estimated_buffer_above_maintenance_usd: baselineBufferUsd,
+    estimated_buffer_pct_of_notional: baselineBufferPct,
+    status: baselineMmStatus,
+  };
 
   // Defensive public-boundary normalization (performed ONCE per side),
   // propagating client-side sanitization diagnostics conservatively without
@@ -2149,6 +2340,8 @@ export function evaluatePerpsExitResilience(
         vwap_close_price: w.vwap_close_price,
         close_cost_vs_mid_bps: w.close_cost_vs_mid_bps,
         total_estimated_exit_friction_bps: w.total_estimated_exit_friction_bps,
+        effective_total_exit_friction_bps_vs_mid:
+          w.effective_total_exit_friction_bps_vs_mid,
         total_estimated_exit_friction_usd: w.total_estimated_exit_friction_usd,
         levels_consumed: w.levels_consumed,
       };
@@ -2183,10 +2376,6 @@ export function evaluatePerpsExitResilience(
     },
   ];
 
-  const rawMmrPct = snapshot.risk_parameters.implied_single_position_mmr_pct;
-  const mmrFraction =
-    rawMmrPct !== null && Number.isFinite(rawMmrPct) ? rawMmrPct / 100 : null;
-
   const stressScenarios: StressScenarioResult[] = stressSpecs.map((spec) => {
     const priceFactor =
       req.side === "long"
@@ -2198,9 +2387,11 @@ export function evaluatePerpsExitResilience(
       validMarkPrice !== null ? validMarkPrice * priceFactor : Number.NaN;
     const stressedMarkValid =
       Number.isFinite(rawStressedMark) && rawStressedMark > 0;
-    const stressedMark = stressedMarkValid
-      ? roundTo(rawStressedMark, 6)
-      : null;
+    const validRawStressedMark = stressedMarkValid ? rawStressedMark : null;
+    const displayStressedMark =
+      validRawStressedMark !== null
+        ? roundBaseMetric(validRawStressedMark)
+        : null;
     const rawStressedMid =
       rawMidPrice !== null ? rawMidPrice * priceFactor : null;
     const stressedMid =
@@ -2219,6 +2410,7 @@ export function evaluatePerpsExitResilience(
     let stressedCoverageStatus: PerpsCoverageStatus;
     let stressedCoverageTrustStatus: PerpsCoverageTrustStatus;
     let stressedMeasurementReason: PerpsMeasurementReasonCode;
+    let stressedCostBasisScope: PerpsCostBasisScope;
     let stressedSufficient: boolean;
     let stressedVwap: number | null;
     let stressedCloseCostVsMidBps: number | null;
@@ -2231,6 +2423,7 @@ export function evaluatePerpsExitResilience(
       stressedMeasurementReason = !markPriceValid
         ? "INVALID_MARK_PRICE"
         : "TARGET_SIZE_OVERFLOW_OR_UNDERFLOW";
+      stressedCostBasisScope = "UNAVAILABLE";
       stressedSufficient = false;
       stressedVwap = null;
       stressedCloseCostVsMidBps = null;
@@ -2240,14 +2433,15 @@ export function evaluatePerpsExitResilience(
       stressedCoverageStatus = "UNAVAILABLE_ARITHMETIC_OVERFLOW";
       stressedCoverageTrustStatus = "UNAVAILABLE";
       stressedMeasurementReason = "STRESS_SCALING_INVALID_INPUT";
+      stressedCostBasisScope = "UNAVAILABLE";
       stressedSufficient = false;
       stressedVwap = null;
       stressedCloseCostVsMidBps = null;
       stressedTotalFrictionUsd = null;
     } else if (
       scaledResult.scalingOverflowDetected ||
-      !stressedMarkValid ||
-      stressedMark === null
+      validRawStressedMark === null ||
+      displayStressedMark === null
     ) {
       // M1A-5: Stress price/size scaling overflow invalidates an authoritative
       // stressed walk — never drop overflowed levels and report genuine zero depth.
@@ -2255,6 +2449,7 @@ export function evaluatePerpsExitResilience(
       stressedCoverageStatus = "UNAVAILABLE_ARITHMETIC_OVERFLOW";
       stressedCoverageTrustStatus = "UNAVAILABLE";
       stressedMeasurementReason = "STRESS_SCALING_OVERFLOW";
+      stressedCostBasisScope = "UNAVAILABLE";
       stressedSufficient = false;
       stressedVwap = null;
       stressedCloseCostVsMidBps = null;
@@ -2265,7 +2460,7 @@ export function evaluatePerpsExitResilience(
         book: scaledResult.book,
         targetBaseSize: baseSize,
         midPrice: stressedMid,
-        markPrice: stressedMark,
+        markPrice: validRawStressedMark,
         takerFeeRate: snapshot.risk_parameters.taker_fee_rate,
         bookIntegrityStatus,
       });
@@ -2273,6 +2468,7 @@ export function evaluatePerpsExitResilience(
       stressedCoverageStatus = walk.coverage_status;
       stressedCoverageTrustStatus = walk.coverage_trust_status;
       stressedMeasurementReason = walk.measurement_reason;
+      stressedCostBasisScope = walk.cost_basis_scope;
       stressedSufficient = walk.sufficient_visible_depth;
       stressedVwap = walk.vwap_close_price;
       stressedCloseCostVsMidBps = walk.close_cost_vs_mid_bps;
@@ -2280,23 +2476,79 @@ export function evaluatePerpsExitResilience(
     }
 
     const stressedNotional =
-      !baseSizeOverflowed && stressedMark !== null
-        ? roundTo(baseSize * stressedMark, 2)
+      !baseSizeOverflowed && validRawStressedMark !== null
+        ? roundTo(baseSize * validRawStressedMark, 2)
         : null;
-    const rawStressedDiff =
-      stressedMark !== null && validEntryPrice !== null
+
+    // Incremental stress PnL measured from current mark (`deltaU_stress`) using unrounded stressed mark
+    const rawIncrementalDiff =
+      validRawStressedMark !== null && validMarkPrice !== null
         ? req.side === "long"
-          ? stressedMark - validEntryPrice
-          : validEntryPrice - stressedMark
+          ? validRawStressedMark - validMarkPrice
+          : validMarkPrice - validRawStressedMark
         : null;
-    const stressedPnl =
+    const rawIncrementalPnl =
+      !baseSizeOverflowed &&
+      rawIncrementalDiff !== null &&
+      Number.isFinite(rawIncrementalDiff)
+        ? rawIncrementalDiff * baseSize
+        : Number.NaN;
+    const validRawIncrementalPnl = Number.isFinite(rawIncrementalPnl)
+      ? rawIncrementalPnl
+      : null;
+    const stressedIncrementalPnl =
+      validRawIncrementalPnl !== null ? roundTo(validRawIncrementalPnl, 2) : null;
+
+    // Cumulative stress unrealized PnL measured from entry price (`U_stress`) using unrounded stressed mark
+    const rawStressedDiff =
+      validRawStressedMark !== null && validEntryPrice !== null
+        ? req.side === "long"
+          ? validRawStressedMark - validEntryPrice
+          : validEntryPrice - validRawStressedMark
+        : null;
+    const rawStressedPnl =
       !baseSizeOverflowed &&
       rawStressedDiff !== null &&
       Number.isFinite(rawStressedDiff)
-        ? roundTo(rawStressedDiff * baseSize, 2)
+        ? rawStressedDiff * baseSize
+        : Number.NaN;
+    const validRawStressedPnl = Number.isFinite(rawStressedPnl)
+      ? rawStressedPnl
+      : null;
+    const stressedPnl =
+      validRawStressedPnl !== null ? roundTo(validRawStressedPnl, 2) : null;
+
+    // M-5: Mode-consistent stressed mark-to-market equity
+    // - explicit_collateral: deposited USDC + U_eff(U_stress)
+    // - leverage / default_1x: E0 + incremental_stress_PnL (never double-count historical uPnL)
+    let stressedEquity: number | null;
+    if (collateralInputMode === "explicit_collateral") {
+      const effUStress = applyEffectiveUpnl(validRawStressedPnl, upnlFactor);
+      stressedEquity =
+        effUStress !== null ? roundTo(collateralUsd + effUStress, 2) : null;
+    } else {
+      stressedEquity =
+        rawCurrentEquity !== null && validRawIncrementalPnl !== null
+          ? roundTo(rawCurrentEquity + validRawIncrementalPnl, 2)
+          : null;
+    }
+
+    // M-6: Post-exit stressed net equity (deducting stressed exit friction; never substituting 0 for unavailable friction)
+    const stressedNetExitEquity =
+      stressedEquity !== null &&
+      stressedTotalFrictionUsd !== null &&
+      Number.isFinite(stressedEquity) &&
+      Number.isFinite(stressedTotalFrictionUsd)
+        ? roundTo(stressedEquity - stressedTotalFrictionUsd, 2)
         : null;
-    const stressedEquity =
-      stressedPnl !== null ? roundTo(collateralUsd + stressedPnl, 2) : null;
+
+    const stressedNetExitEquityNote =
+      stressedNetExitEquity === null
+        ? "Stressed net exit equity is unavailable because stressed mark-to-market equity or estimated stressed exit friction is unavailable (unavailable friction is never substituted with zero)."
+        : stressedCostBasisScope === "FILLED_SLICE_ONLY"
+          ? "Filled-slice deduction only: only estimated exit friction for the filled order-book slice was deducted from stressed mark-to-market equity; the unfilled tail's exit cost is excluded and this figure does not imply a fully closed position or guaranteed surviving account equity."
+          : "Analytical estimate deducting estimated stressed exit friction from stressed mark-to-market equity (excludes Phoenix's 10 bps forced-liquidation fee; not guaranteed surviving account equity).";
+
     const estMmUsd =
       stressedNotional !== null && mmrFraction !== null
         ? roundTo(stressedNotional * mmrFraction, 2)
@@ -2328,18 +2580,22 @@ export function evaluatePerpsExitResilience(
         adverse_price_move_pct: spec.priceShockPct,
         book_depth_haircut_pct: spec.depthHaircutPct,
       },
-      stressed_mark_price: stressedMark,
+      stressed_mark_price: displayStressedMark,
       stressed_position_notional_usd: stressedNotional,
+      stressed_incremental_pnl_usd: stressedIncrementalPnl,
       stressed_unrealized_pnl_usd: stressedPnl,
       stressed_coverage_pct: stressedCoveragePct,
       stressed_coverage_status: stressedCoverageStatus,
       stressed_coverage_trust_status: stressedCoverageTrustStatus,
       stressed_measurement_reason: stressedMeasurementReason,
+      stressed_cost_basis_scope: stressedCostBasisScope,
       stressed_sufficient_visible_depth: stressedSufficient,
       stressed_vwap_close_price: stressedVwap,
       stressed_close_cost_vs_mid_bps: stressedCloseCostVsMidBps,
       stressed_total_exit_friction_usd: stressedTotalFrictionUsd,
       stressed_estimated_equity_usd: stressedEquity,
+      stressed_net_exit_equity_usd: stressedNetExitEquity,
+      stressed_net_exit_equity_note: stressedNetExitEquityNote,
       illustrative_maintenance_margin: {
         single_position_illustrative_only: true,
         estimated_maintenance_margin_usd: estMmUsd,
@@ -2411,11 +2667,13 @@ export function evaluatePerpsExitResilience(
     sharpStress.stressed_coverage_status === "UNAVAILABLE_INVALID_TARGET" ||
     sharpStress.stressed_coverage_status === "UNAVAILABLE_ARITHMETIC_OVERFLOW";
   const stressStatus: ExitResilienceDimension["status"] =
+    baselineMmStatus === "BELOW_ILLUSTRATIVE_MM" ||
     sharpStressMmStatus === "BELOW_ILLUSTRATIVE_MM" ||
     (!sharpStressMeasurementUnavailable &&
       !sharpStress.stressed_sufficient_visible_depth)
       ? "CRITICAL_RISK"
-      : sharpStressMmStatus === "NEAR_ILLUSTRATIVE_MM" ||
+      : baselineMmStatus === "NEAR_ILLUSTRATIVE_MM" ||
+          sharpStressMmStatus === "NEAR_ILLUSTRATIVE_MM" ||
           sharpStressMmStatus === "UNAVAILABLE" ||
           (sharpStressCostAvailable && sharpStressCostBps > 50)
         ? "ELEVATED_RISK"
@@ -2577,6 +2835,16 @@ export function evaluatePerpsExitResilience(
       "Implied leverage unavailable (IMPLIED_LEVERAGE_OVERFLOW): notional_usd / collateral_usd overflowed finite bounds and is reported as null rather than 0x.",
     );
   }
+  if (collateralInputMode === "explicit_collateral" && upnlFactorInvalid) {
+    mainRisks.push(
+      "Invalid market uPnL credit factor: upnl_factor_bps is non-finite or outside [0, 10000]; effective unrealized PnL equity and baseline/stressed margin status are reported as unavailable (null) rather than silently defaulting to 100%.",
+    );
+  }
+  if (baselineMmStatus === "BELOW_ILLUSTRATIVE_MM") {
+    mainRisks.push(
+      `Baseline margin breach at current mark (t=0): illustrative current equity (${fmtUsdOpt(currentEstimatedEquityUsd)}) is at or below illustrative single-position maintenance margin (${fmtUsdOpt(baselineMmUsd)}) before any stress shock (illustrative only; not a guaranteed Phoenix cross-margin liquidation check).`,
+    );
+  }
   if (isCrossedOrLocked) {
     mainRisks.push(
       `Order-book integrity warning: snapshot is crossed or locked (best bid $${bestBid} >= best ask $${bestAsk}); mid-relative spread and exit-friction bps/USD are suppressed (mark-relative deviation reflects the independent mark feed only).`,
@@ -2697,7 +2965,7 @@ export function evaluatePerpsExitResilience(
       opposite_side_corrupted: oppositeSideCorrupted,
       orderbook_sanitization: orderbookSanitization,
       funding: snapshot.funding,
-      risk_parameters: snapshot.risk_parameters,
+      risk_parameters: sanitizedRiskParameters,
     },
     data_freshness: snapshot.data_freshness,
     position: {
@@ -2708,11 +2976,14 @@ export function evaluatePerpsExitResilience(
       base_size_reason: baseSizeReason,
       entry_price: roundedEntryPrice,
       entry_price_assumed_mark: entryAssumedMark,
+      collateral_input_mode: collateralInputMode,
       collateral_usd: roundTo(collateralUsd, 2) ?? collateralUsd,
+      current_estimated_equity_usd: currentEstimatedEquityUsd,
       implied_leverage: impliedLeverage,
       implied_leverage_reason: impliedLeverageReason,
       collateral_assumption_note: collateralNote,
       current_unrealized_pnl_usd: currentUnrealizedPnl,
+      baseline_illustrative_mm: baselineIllustrativeMm,
     },
     exit_execution_estimate: baseWalk,
     depth_ladder: depthLadder,
