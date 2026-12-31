@@ -22,6 +22,97 @@ export const PHOENIX_PERPS_DOCS_URL =
  */
 export const PERPS_ASSESSMENT_SCHEMA_VERSION = "1.1" as const;
 
+/**
+ * Maximum acceptable Solana slot delta between Phoenix orderbook and mark-price
+ * feeds before flagging cross-slot feed skew (`~10s` at ~400ms/slot).
+ */
+export const SLOT_SKEW_WARNING_THRESHOLD = 25;
+
+export interface SlotSkewDiagnostics {
+  slot_skew: number | null;
+  mixed_feed_freshness: boolean;
+  slot_skew_warning: string | null;
+}
+
+function isValidSolanaSlot(slot: unknown): slot is number {
+  return typeof slot === "number" && Number.isSafeInteger(slot) && slot >= 0;
+}
+
+function formatSlotForWarning(slot: unknown): string {
+  return isValidSolanaSlot(slot) ? `#${slot}` : "unavailable/invalid";
+}
+
+/**
+ * Computes deterministic cross-slot skew and mixed live/stale feed diagnostics
+ * between Phoenix orderbook and mark-price feeds.
+ *
+ * - Never fabricates `0` or returns `NaN` when either slot is missing/invalid.
+ * - Flags `slot_skew_warning` whenever `slot_skew > SLOT_SKEW_WARNING_THRESHOLD`
+ *   (strictly `> 25`; `25` is within threshold), when either slot is invalid, or
+ *   when `mixedFeedFreshness` is `true` (one feed live, one served from stale cache).
+ */
+export function computeSlotSkewDiagnostics(params: {
+  orderbookSlot: unknown;
+  markPriceSlot: unknown;
+  mixedFeedFreshness?: boolean;
+}): SlotSkewDiagnostics {
+  const mixed = params.mixedFeedFreshness === true;
+  const freshnessDetail = mixed
+    ? "mixed live/stale feed freshness (one feed live, one served from stale cache)"
+    : "consistent feed freshness";
+
+  if (
+    !isValidSolanaSlot(params.orderbookSlot) ||
+    !isValidSolanaSlot(params.markPriceSlot)
+  ) {
+    return {
+      slot_skew: null,
+      mixed_feed_freshness: mixed,
+      slot_skew_warning: `Cross-slot integrity unavailable: orderbook slot ${formatSlotForWarning(params.orderbookSlot)} vs mark-price slot ${formatSlotForWarning(params.markPriceSlot)} (slot skew: unavailable; ${freshnessDetail}).`,
+    };
+  }
+
+  const orderbookSlot = params.orderbookSlot;
+  const markPriceSlot = params.markPriceSlot;
+  const diff = Math.abs(orderbookSlot - markPriceSlot);
+  if (!Number.isSafeInteger(diff)) {
+    return {
+      slot_skew: null,
+      mixed_feed_freshness: mixed,
+      slot_skew_warning: `Cross-slot integrity unavailable: orderbook slot #${orderbookSlot} vs mark-price slot #${markPriceSlot} (slot skew: overflow/unavailable; ${freshnessDetail}).`,
+    };
+  }
+
+  const exceedsThreshold = diff > SLOT_SKEW_WARNING_THRESHOLD;
+  if (exceedsThreshold && mixed) {
+    return {
+      slot_skew: diff,
+      mixed_feed_freshness: true,
+      slot_skew_warning: `Cross-slot skew and mixed feed freshness detected: orderbook slot #${orderbookSlot} vs mark-price slot #${markPriceSlot} (skew: ${diff} slots > ${SLOT_SKEW_WARNING_THRESHOLD}-slot threshold; ${freshnessDetail}).`,
+    };
+  }
+  if (exceedsThreshold) {
+    return {
+      slot_skew: diff,
+      mixed_feed_freshness: false,
+      slot_skew_warning: `Cross-slot skew detected: orderbook slot #${orderbookSlot} vs mark-price slot #${markPriceSlot} (skew: ${diff} slots > ${SLOT_SKEW_WARNING_THRESHOLD}-slot threshold; ${freshnessDetail}).`,
+    };
+  }
+  if (mixed) {
+    return {
+      slot_skew: diff,
+      mixed_feed_freshness: true,
+      slot_skew_warning: `Mixed live/stale feed freshness detected: orderbook slot #${orderbookSlot} vs mark-price slot #${markPriceSlot} (skew: ${diff} slots; ${freshnessDetail}).`,
+    };
+  }
+
+  return {
+    slot_skew: diff,
+    mixed_feed_freshness: false,
+    slot_skew_warning: null,
+  };
+}
+
 export const PhoenixMarketSymbolSchema = z
   .string()
   .trim()
@@ -837,6 +928,12 @@ export interface PerpsMarketSnapshot {
     from_cache: boolean;
     upstream_warning: string | null;
     endpoints_queried: string[];
+    /** Absolute Solana slot delta `|orderbook_slot - mark_price_slot|`, or `null` when either slot is unavailable/invalid. */
+    slot_skew?: number | null;
+    /** True when orderbook and mark-price feeds mixed live and stale cached entries. */
+    mixed_feed_freshness?: boolean;
+    /** Explicit warning when `slot_skew > 25`, slot metadata is invalid, or feeds mixed live/stale caches. */
+    slot_skew_warning?: string | null;
   };
 }
 

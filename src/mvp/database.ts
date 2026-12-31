@@ -23,6 +23,272 @@ export const DEFAULT_MAX_STORED_ASSESSMENTS = 250;
 export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 3_000;
 export const CURRENT_SQLITE_SCHEMA_VERSION = 3;
 
+export class CorruptedPerpsSnapshotError extends Error {
+  public readonly savedId: string;
+
+  constructor(savedId: string, reason = "Stored Perps snapshot payload is corrupted or structurally invalid") {
+    super(reason);
+    this.name = "CorruptedPerpsSnapshotError";
+    this.savedId = savedId;
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNullableFiniteNumber(value: unknown): value is number | null {
+  return value === null || isFiniteNumber(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+const VALID_COLLATERAL_INPUT_MODES = new Set<string>([
+  "explicit_collateral",
+  "leverage",
+  "default_1x",
+]);
+
+const VALID_FRESHNESS_STATUSES = new Set<string>([
+  "live",
+  "stale",
+  "unavailable",
+]);
+
+/**
+ * Runtime structural validator for stored `PerpsExitAssessmentResult` JSON rows
+ * read from SQLite. Accepts both valid legacy v1.0 snapshots (which omit newer
+ * additive fields like `schema_version`, `collateral_input_mode`, `market_limits`,
+ * and `slot_skew`) and current v1.1 snapshots while rejecting truncated, malformed,
+ * or type-corrupted payloads before they can reach API callers or UI renderers.
+ */
+export function isValidStoredPerpsAssessment(
+  value: unknown,
+): value is PerpsExitAssessmentResult {
+  if (!isPlainRecord(value)) return false;
+  if (value.assessment_kind !== "PERPS_EXIT_INTELLIGENCE") return false;
+  if (value.source !== "PHOENIX_PERPS_PUBLIC_REST_API") return false;
+  if (value.read_only !== true) return false;
+  if (
+    value.schema_version !== undefined &&
+    !isNonEmptyString(value.schema_version)
+  ) {
+    return false;
+  }
+
+  const mc = value.market_context;
+  if (!isPlainRecord(mc)) return false;
+  if (!isNonEmptyString(mc.symbol)) return false;
+  if (
+    mc.mark_price !== null &&
+    !(isFiniteNumber(mc.mark_price) && mc.mark_price > 0)
+  ) {
+    return false;
+  }
+  if (!isNonNegativeSafeInteger(mc.orderbook_slot)) return false;
+  if (
+    mc.mark_price_slot !== null &&
+    !isNonNegativeSafeInteger(mc.mark_price_slot)
+  ) {
+    return false;
+  }
+  if (!isNullableFiniteNumber(mc.best_bid)) return false;
+  if (!isNullableFiniteNumber(mc.best_ask)) return false;
+  if (!isNullableFiniteNumber(mc.mid_price)) return false;
+  if (!isNullableFiniteNumber(mc.spread_bps)) return false;
+
+  const mkt = value.market;
+  if (!isPlainRecord(mkt)) return false;
+  if (!isNonEmptyString(mkt.symbol)) return false;
+  if (typeof mkt.name !== "string") return false;
+
+  const disc = value.disclaimers;
+  if (!isPlainRecord(disc)) return false;
+  if (typeof disc.execution !== "string") return false;
+  if (typeof disc.margin !== "string") return false;
+  if (typeof disc.stress !== "string") return false;
+
+  const pos = value.position;
+  if (!isPlainRecord(pos)) return false;
+  if (pos.side !== "long" && pos.side !== "short") return false;
+  if (
+    pos.closing_action !== "SELL_INTO_BIDS" &&
+    pos.closing_action !== "BUY_FROM_ASKS"
+  ) {
+    return false;
+  }
+  if (!(isFiniteNumber(pos.notional_usd) && pos.notional_usd > 0)) return false;
+  if (
+    pos.base_size !== null &&
+    !(isFiniteNumber(pos.base_size) && pos.base_size >= 0)
+  ) {
+    return false;
+  }
+  if (!(isFiniteNumber(pos.collateral_usd) && pos.collateral_usd >= 0)) {
+    return false;
+  }
+  if (
+    pos.implied_leverage !== null &&
+    !(isFiniteNumber(pos.implied_leverage) && pos.implied_leverage > 0)
+  ) {
+    return false;
+  }
+  if (
+    pos.collateral_input_mode !== undefined &&
+    (typeof pos.collateral_input_mode !== "string" ||
+      !VALID_COLLATERAL_INPUT_MODES.has(pos.collateral_input_mode))
+  ) {
+    return false;
+  }
+
+  const est = value.exit_execution_estimate;
+  if (!isPlainRecord(est)) return false;
+  if (!isNullableFiniteNumber(est.coverage_pct)) return false;
+  if (typeof est.sufficient_visible_depth !== "boolean") return false;
+  if (!isNullableFiniteNumber(est.vwap_close_price)) return false;
+  if (!isNullableFiniteNumber(est.total_estimated_exit_friction_bps)) {
+    return false;
+  }
+  if (!isNullableFiniteNumber(est.total_estimated_exit_friction_usd)) {
+    return false;
+  }
+
+  const conc = value.orderbook_concentration;
+  if (!isPlainRecord(conc)) return false;
+  if (conc.closing_side !== "bids" && conc.closing_side !== "asks") {
+    return false;
+  }
+  if (!isNonEmptyString(conc.classification)) return false;
+  if (!isNonNegativeSafeInteger(conc.visible_levels_count)) return false;
+  if (!isNullableFiniteNumber(conc.top_1_level_share_pct)) return false;
+  if (!isNullableFiniteNumber(conc.top_3_levels_share_pct)) return false;
+  if (!isNullableFiniteNumber(conc.top_5_levels_share_pct)) return false;
+  if (
+    conc.total_visible_closing_depth_usd !== undefined &&
+    !isNullableFiniteNumber(conc.total_visible_closing_depth_usd)
+  ) {
+    return false;
+  }
+
+  const ra = value.resilience_assessment;
+  if (!isPlainRecord(ra)) return false;
+  if (!isNonEmptyString(ra.overall_liquidity_verdict)) return false;
+  if (typeof ra.plain_language_summary !== "string") return false;
+  if (!Array.isArray(ra.dimensions)) return false;
+  for (const dim of ra.dimensions) {
+    if (
+      !isPlainRecord(dim) ||
+      !isNonEmptyString(dim.key) ||
+      !isNonEmptyString(dim.label) ||
+      !isNonEmptyString(dim.status) ||
+      typeof dim.headline_value !== "string" ||
+      typeof dim.explanation !== "string"
+    ) {
+      return false;
+    }
+  }
+  if (!Array.isArray(ra.main_risks)) return false;
+  for (const risk of ra.main_risks) {
+    if (typeof risk !== "string") return false;
+  }
+
+  const df = value.data_freshness;
+  if (!isPlainRecord(df)) return false;
+  if (!isNonEmptyString(df.fetched_at_utc)) return false;
+  if (!(isFiniteNumber(df.age_seconds) && df.age_seconds >= 0)) return false;
+  if (
+    typeof df.freshness_status !== "string" ||
+    !VALID_FRESHNESS_STATUSES.has(df.freshness_status)
+  ) {
+    return false;
+  }
+  if (typeof df.from_cache !== "boolean") return false;
+  if (
+    df.slot_skew !== undefined &&
+    df.slot_skew !== null &&
+    !isNonNegativeSafeInteger(df.slot_skew)
+  ) {
+    return false;
+  }
+  if (
+    df.mixed_feed_freshness !== undefined &&
+    typeof df.mixed_feed_freshness !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    df.slot_skew_warning !== undefined &&
+    df.slot_skew_warning !== null &&
+    typeof df.slot_skew_warning !== "string"
+  ) {
+    return false;
+  }
+
+  if (!Array.isArray(value.depth_ladder)) return false;
+  for (const band of value.depth_ladder) {
+    if (
+      !isPlainRecord(band) ||
+      typeof band.band_label !== "string" ||
+      !isNullableFiniteNumber(band.covers_position_pct) ||
+      !isNullableFiniteNumber(band.notional_usd) ||
+      !isNonNegativeSafeInteger(band.levels_count)
+    ) {
+      return false;
+    }
+  }
+
+  if (!Array.isArray(value.size_sensitivity_curve)) return false;
+  for (const pt of value.size_sensitivity_curve) {
+    if (
+      !isPlainRecord(pt) ||
+      !isFiniteNumber(pt.multiplier) ||
+      typeof pt.multiplier_label !== "string" ||
+      !isFiniteNumber(pt.notional_usd) ||
+      !isNullableFiniteNumber(pt.coverage_pct) ||
+      !isNullableFiniteNumber(pt.vwap_close_price) ||
+      !isNullableFiniteNumber(pt.total_estimated_exit_friction_bps) ||
+      !isNullableFiniteNumber(pt.total_estimated_exit_friction_usd) ||
+      typeof pt.sufficient_visible_depth !== "boolean"
+    ) {
+      return false;
+    }
+  }
+
+  if (!Array.isArray(value.stress_scenarios)) return false;
+  for (const scenario of value.stress_scenarios) {
+    if (!isPlainRecord(scenario)) return false;
+    if (typeof scenario.label !== "string") return false;
+    const assumptions = scenario.assumptions;
+    if (
+      !isPlainRecord(assumptions) ||
+      !isFiniteNumber(assumptions.adverse_price_move_pct) ||
+      !isFiniteNumber(assumptions.book_depth_haircut_pct)
+    ) {
+      return false;
+    }
+    const mm = scenario.illustrative_maintenance_margin;
+    if (
+      !isPlainRecord(mm) ||
+      typeof mm.status !== "string" ||
+      !isNullableFiniteNumber(mm.estimated_buffer_above_maintenance_usd)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 const PROTECTED_SPIKE_DATA_NAMES = new Set<string>([
   "quotes.json",
   "quotes.csv",
@@ -538,6 +804,16 @@ export class MvpAssessmentRepository {
         "Cannot persist Perps assessment with unavailable or non-finite mark_price",
       );
     }
+    const rawOrderbookSlot = assessment.market_context.orderbook_slot;
+    if (
+      rawOrderbookSlot === null ||
+      !Number.isSafeInteger(rawOrderbookSlot) ||
+      rawOrderbookSlot < 0
+    ) {
+      throw new RangeError(
+        "Cannot persist Perps assessment with unavailable or invalid orderbook_slot",
+      );
+    }
     const savedId = randomUUID();
     const savedAtUtc = new Date().toISOString();
     const stmt = this.db.prepare(`
@@ -571,7 +847,7 @@ export class MvpAssessmentRepository {
         assessment.position.notional_usd,
         assessment.position.implied_leverage,
         rawMarkPrice,
-        assessment.market_context.orderbook_slot,
+        rawOrderbookSlot,
         assessment.data_freshness.freshness_status,
         assessment.exit_execution_estimate.coverage_pct,
         assessment.exit_execution_estimate.total_estimated_exit_friction_bps,
@@ -609,7 +885,7 @@ export class MvpAssessmentRepository {
       notional_usd: assessment.position.notional_usd,
       leverage: assessment.position.implied_leverage,
       mark_price: rawMarkPrice,
-      orderbook_slot: assessment.market_context.orderbook_slot,
+      orderbook_slot: rawOrderbookSlot,
       freshness_status: assessment.data_freshness.freshness_status,
       coverage_pct: assessment.exit_execution_estimate.coverage_pct,
       total_friction_bps:
@@ -729,7 +1005,21 @@ export class MvpAssessmentRepository {
       return null;
     }
 
-    const parsed = JSON.parse(row.full_payload_json) as PerpsExitAssessmentResult;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.full_payload_json);
+    } catch {
+      throw new CorruptedPerpsSnapshotError(
+        String(row.saved_id),
+        "Stored Perps snapshot contains malformed JSON",
+      );
+    }
+    if (!isValidStoredPerpsAssessment(parsed)) {
+      throw new CorruptedPerpsSnapshotError(
+        String(row.saved_id),
+        "Stored Perps snapshot failed structural validation",
+      );
+    }
     return {
       schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
       saved_id: String(row.saved_id),

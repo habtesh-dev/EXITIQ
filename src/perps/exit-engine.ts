@@ -6,6 +6,7 @@ import {
   MAX_BASE_LOTS_DECIMALS_ABS,
   PerpsExitAssessmentRequestSchema,
   computeExactBaseLotsFromNotional,
+  computeSlotSkewDiagnostics,
   computeTopOfBookMetrics,
   convertLotsToBaseUnits,
   normalizeOrderbookLevelsWithDiagnostics,
@@ -1305,8 +1306,10 @@ export interface PerpsExitAssessmentResult {
     /** Snapshot mark price, or `null` when a direct caller supplied a non-finite or non-positive mark price. */
     mark_price: number | null;
     mark_price_reason: "OK" | "INVALID_MARK_PRICE";
-    mark_price_slot: number;
-    orderbook_slot: number;
+    /** Snapshot mark-price slot, or `null` when missing/invalid/non-finite/unsafe. */
+    mark_price_slot: number | null;
+    /** Snapshot orderbook slot, or `null` when missing/invalid/non-finite/unsafe. */
+    orderbook_slot: number | null;
     best_bid: number | null;
     best_ask: number | null;
     mid_price: number | null;
@@ -3087,6 +3090,55 @@ export function evaluatePerpsExitResilience(
         ? `sanitized-subset coverage is ${sharpStress.stressed_coverage_pct}% (unverified)`
         : `visible coverage is ${sharpStress.stressed_coverage_pct}%`;
 
+  const sanitizeSlot = (slot: unknown): number | null =>
+    typeof slot === "number" && Number.isSafeInteger(slot) && slot >= 0
+      ? slot
+      : null;
+  const validOrderbookSlot = sanitizeSlot(snapshot.orderbook_slot);
+  const validMarkPriceSlot = sanitizeSlot(snapshot.mark_price_slot);
+  const slotHeadlineLabel =
+    validOrderbookSlot !== null
+      ? `Slot ${validOrderbookSlot}`
+      : "Slot unavailable/invalid";
+  const slotSummaryPrefix =
+    validOrderbookSlot !== null
+      ? `At live Phoenix slot ${validOrderbookSlot}`
+      : "At Phoenix snapshot (slot unavailable/invalid)";
+
+  const slotSkewDiag = computeSlotSkewDiagnostics({
+    orderbookSlot: snapshot.orderbook_slot,
+    markPriceSlot: snapshot.mark_price_slot,
+    mixedFeedFreshness: snapshot.data_freshness.mixed_feed_freshness === true,
+  });
+  const effectiveSlotSkew = slotSkewDiag.slot_skew;
+  const effectiveMixedFeedFreshness = slotSkewDiag.mixed_feed_freshness;
+  const rawUpstreamSkewWarning =
+    typeof snapshot.data_freshness.slot_skew_warning === "string" &&
+    snapshot.data_freshness.slot_skew_warning.trim().length > 0
+      ? snapshot.data_freshness.slot_skew_warning.trim()
+      : null;
+  const effectiveSlotSkewWarning =
+    slotSkewDiag.slot_skew_warning ?? rawUpstreamSkewWarning;
+  const hasSlotSkewIssue = effectiveSlotSkewWarning !== null;
+  const mergedUpstreamWarning = (() => {
+    const existing = snapshot.data_freshness.upstream_warning;
+    if (!effectiveSlotSkewWarning) return existing;
+    if (!existing || existing.trim().length === 0) {
+      return effectiveSlotSkewWarning;
+    }
+    if (existing.includes(effectiveSlotSkewWarning)) {
+      return existing;
+    }
+    return `${existing} | ${effectiveSlotSkewWarning}`;
+  })();
+  const outputDataFreshness: PerpsMarketSnapshot["data_freshness"] = {
+    ...snapshot.data_freshness,
+    upstream_warning: mergedUpstreamWarning,
+    slot_skew: effectiveSlotSkew,
+    mixed_feed_freshness: effectiveMixedFeedFreshness,
+    slot_skew_warning: effectiveSlotSkewWarning,
+  };
+
   const dimensions: ExitResilienceDimension[] = [
     {
       key: "book_coverage",
@@ -3162,11 +3214,12 @@ export function evaluatePerpsExitResilience(
         orderbookSanitization.discarded_count_status === "OVERFLOW_OR_INVALID"
           ? "CRITICAL_RISK"
           : snapshot.data_freshness.freshness_status === "live" &&
-              !hasSanitizationIssues
+              !hasSanitizationIssues &&
+              !hasSlotSkewIssue
             ? "FAVORABLE"
             : "ELEVATED_RISK",
-      headline_value: `${snapshot.data_freshness.freshness_status.toUpperCase()} · Slot ${snapshot.orderbook_slot}${hasSanitizationIssues ? ` · ${orderbookSanitization.discarded_invalid_levels_count !== null ? `${orderbookSanitization.discarded_invalid_levels_count} Discarded` : "Discards Overflow/Unknown"}` : ""}`,
-      explanation: `Read-only Phoenix snapshot fetched ${snapshot.data_freshness.fetched_at_utc} (${snapshot.data_freshness.age_seconds}s ago).${snapshot.data_freshness.upstream_warning ? ` ${snapshot.data_freshness.upstream_warning}` : ""}${orderbookSanitization.duplicate_overflow_detected ? ` Duplicate-price aggregation overflow detected across ${overflowCountPhrase}; discarded ${discardedCountPhrase} corrupted/invalid level(s).` : hasSanitizationIssues && !snapshot.data_freshness.upstream_warning?.includes("sanitization") ? ` Discarded ${discardedCountPhrase} invalid/zero-size order-book level(s)${discardedSideBreakdownPhrase}.` : ""}`,
+      headline_value: `${snapshot.data_freshness.freshness_status.toUpperCase()} · ${slotHeadlineLabel}${hasSlotSkewIssue ? ` · ${effectiveSlotSkew !== null ? `Skew ${effectiveSlotSkew} slots` : "Slot Skew Unavailable"}` : ""}${hasSanitizationIssues ? ` · ${orderbookSanitization.discarded_invalid_levels_count !== null ? `${orderbookSanitization.discarded_invalid_levels_count} Discarded` : "Discards Overflow/Unknown"}` : ""}`,
+      explanation: `Read-only Phoenix snapshot fetched ${snapshot.data_freshness.fetched_at_utc} (${snapshot.data_freshness.age_seconds}s ago).${outputDataFreshness.upstream_warning ? ` ${outputDataFreshness.upstream_warning}` : ""}${orderbookSanitization.duplicate_overflow_detected ? ` Duplicate-price aggregation overflow detected across ${overflowCountPhrase}; discarded ${discardedCountPhrase} corrupted/invalid level(s).` : hasSanitizationIssues && !outputDataFreshness.upstream_warning?.includes("sanitization") ? ` Discarded ${discardedCountPhrase} invalid/zero-size order-book level(s)${discardedSideBreakdownPhrase}.` : ""}`,
     },
   ];
 
@@ -3303,6 +3356,9 @@ export function evaluatePerpsExitResilience(
       `Stale snapshot warning: data is served from cache (${snapshot.data_freshness.age_seconds}s old) due to upstream connectivity issues.`,
     );
   }
+  if (effectiveSlotSkewWarning !== null) {
+    mainRisks.push(effectiveSlotSkewWarning);
+  }
   mainRisks.push(
     "Displayed book depth is not a guaranteed fill: resting Phoenix limit orders can cancel or reprice before execution.",
   );
@@ -3317,18 +3373,18 @@ export function evaluatePerpsExitResilience(
 
   const summary =
     (baseWalkUnavailable
-      ? `At live Phoenix slot ${snapshot.orderbook_slot}, exit coverage and execution-cost estimates are unavailable (${baseWalk.measurement_reason}) because ${walkUnavailableReasonPhrase}. Visible ${concentration.closing_side} book depth (${depthSummaryPhrase} across ${closingLevels.length} level(s)) is not reported as zero depth or a partial fill.`
+      ? `${slotSummaryPrefix}, exit coverage and execution-cost estimates are unavailable (${baseWalk.measurement_reason}) because ${walkUnavailableReasonPhrase}. Visible ${concentration.closing_side} book depth (${depthSummaryPhrase} across ${closingLevels.length} level(s)) is not reported as zero depth or a partial fill.`
       : isCrossedOrLocked
-        ? `At live Phoenix slot ${snapshot.orderbook_slot}, the order book is crossed or locked (best bid $${bestBid} >= best ask $${bestAsk}); mid-relative spread and exit-friction metrics are suppressed. Visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close.`
+        ? `${slotSummaryPrefix}, the order book is crossed or locked (best bid $${bestBid} >= best ask $${bestAsk}); mid-relative spread and exit-friction metrics are suppressed. Visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close.`
         : closingSideCorrupted
-          ? `At live Phoenix slot ${snapshot.orderbook_slot}, order-book integrity is ${bookIntegrityStatus} because ${fmtCountOpt(closingBook.discardedInvalidCount)} invalid/overflow ${concentration.closing_side} level(s) were discarded; midpoint and spread-dependent costs are suppressed. Remaining sanitized ${concentration.closing_side} levels (${depthSummaryPhrase}) cover ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close (unverified sanitized subset only, not authoritative full-book coverage).`
+          ? `${slotSummaryPrefix}, order-book integrity is ${bookIntegrityStatus} because ${fmtCountOpt(closingBook.discardedInvalidCount)} invalid/overflow ${concentration.closing_side} level(s) were discarded; midpoint and spread-dependent costs are suppressed. Remaining sanitized ${concentration.closing_side} levels (${depthSummaryPhrase}) cover ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close (unverified sanitized subset only, not authoritative full-book coverage).`
           : oppositeSideCorrupted
-            ? `At live Phoenix slot ${snapshot.orderbook_slot}, closing-side ${concentration.closing_side} depth (${depthSummaryPhrase}) is uncorrupted and covers ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close (est. VWAP $${baseWalk.vwap_close_price ?? "N/A"}), but opposite-side ${oppositeBook.side} had ${fmtCountOpt(oppositeBook.discardedInvalidCount)} discarded/overflow level(s); whole-book integrity is ${bookIntegrityStatus} and midpoint/spread metrics are suppressed.`
+            ? `${slotSummaryPrefix}, closing-side ${concentration.closing_side} depth (${depthSummaryPhrase}) is uncorrupted and covers ${baseWalk.coverage_pct}% of the requested ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol} ${req.side.toUpperCase()} close (est. VWAP $${baseWalk.vwap_close_price ?? "N/A"}), but opposite-side ${oppositeBook.side} had ${fmtCountOpt(oppositeBook.discardedInvalidCount)} discarded/overflow level(s); whole-book integrity is ${bookIntegrityStatus} and midpoint/spread metrics are suppressed.`
             : baseWalk.sufficient_visible_depth
-              ? `At live Phoenix slot ${snapshot.orderbook_slot}, visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers 100% of a hypothetical $${req.notional_usd.toLocaleString("en-US")} (${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) ${req.side.toUpperCase()} close across ${baseWalk.levels_consumed} aggregated level(s), with an estimated VWAP close of $${baseWalk.vwap_close_price} and total estimated exit friction of ${baseWalk.total_estimated_exit_friction_bps ?? "N/A"} bps (${fmtUsdOpt(baseWalk.total_estimated_exit_friction_usd)}, including ${baseWalk.estimated_taker_fee_bps ?? "N/A"} bps taker fee). Displayed order-book depth does not guarantee realized fills.`
+              ? `${slotSummaryPrefix}, visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers 100% of a hypothetical $${req.notional_usd.toLocaleString("en-US")} (${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) ${req.side.toUpperCase()} close across ${baseWalk.levels_consumed} aggregated level(s), with an estimated VWAP close of $${baseWalk.vwap_close_price} and total estimated exit friction of ${baseWalk.total_estimated_exit_friction_bps ?? "N/A"} bps (${fmtUsdOpt(baseWalk.total_estimated_exit_friction_usd)}, including ${baseWalk.estimated_taker_fee_bps ?? "N/A"} bps taker fee). Displayed order-book depth does not guarantee realized fills.`
               : baseWalk.coverage_status === "ZERO_DEPTH"
-                ? `At live Phoenix slot ${snapshot.orderbook_slot}, visible ${concentration.closing_side} depth is empty (0% coverage) — 100% of the hypothetical $${req.notional_usd.toLocaleString("en-US")} (${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) ${req.side.toUpperCase()} close cannot be filled against resting levels.`
-                : `At live Phoenix slot ${snapshot.orderbook_slot}, visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers only ${baseWalk.coverage_pct}% (${fmtBaseOpt(baseWalk.filled_base_size)} of ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) of a hypothetical $${req.notional_usd.toLocaleString("en-US")} ${req.side.toUpperCase()} close — leaving ${baseWalk.unfilled_share_pct}% (~${fmtUsdOpt(baseWalk.unfilled_notional_usd_at_mark)} at mark) unfilled across all ${closingLevels.length} visible level(s). Reported VWAP ($${baseWalk.vwap_close_price}) and friction reflect the filled slice only.`) +
+                ? `${slotSummaryPrefix}, visible ${concentration.closing_side} depth is empty (0% coverage) — 100% of the hypothetical $${req.notional_usd.toLocaleString("en-US")} (${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) ${req.side.toUpperCase()} close cannot be filled against resting levels.`
+                : `${slotSummaryPrefix}, visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers only ${baseWalk.coverage_pct}% (${fmtBaseOpt(baseWalk.filled_base_size)} of ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) of a hypothetical $${req.notional_usd.toLocaleString("en-US")} ${req.side.toUpperCase()} close — leaving ${baseWalk.unfilled_share_pct}% (~${fmtUsdOpt(baseWalk.unfilled_notional_usd_at_mark)} at mark) unfilled across all ${closingLevels.length} visible level(s). Reported VWAP ($${baseWalk.vwap_close_price}) and friction reflect the filled slice only.`) +
     sanitizationNote;
 
   return {
@@ -3342,8 +3398,8 @@ export function evaluatePerpsExitResilience(
       symbol: snapshot.symbol,
       mark_price: validMarkPrice,
       mark_price_reason: markPriceReason,
-      mark_price_slot: snapshot.mark_price_slot,
-      orderbook_slot: snapshot.orderbook_slot,
+      mark_price_slot: validMarkPriceSlot,
+      orderbook_slot: validOrderbookSlot,
       best_bid: bestBid,
       best_ask: bestAsk,
       mid_price: guardedMidPrice,
@@ -3355,7 +3411,7 @@ export function evaluatePerpsExitResilience(
       funding: snapshot.funding,
       risk_parameters: sanitizedRiskParameters,
     },
-    data_freshness: snapshot.data_freshness,
+    data_freshness: outputDataFreshness,
     position: {
       side: req.side,
       closing_action: req.side === "long" ? "SELL_INTO_BIDS" : "BUY_FROM_ASKS",

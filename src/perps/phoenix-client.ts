@@ -7,12 +7,14 @@ import {
 import {
   PERPS_ASSESSMENT_SCHEMA_VERSION,
   PHOENIX_PERPS_BASE_URL,
+  SLOT_SKEW_WARNING_THRESHOLD,
   PhoenixFundingRatesResponseSchema,
   PhoenixMarkPriceResponseSchema,
   PhoenixMarketSymbolSchema,
   PhoenixMarketsResponseSchema,
   PhoenixOrderbookResponseSchema,
   computeAggregateDepthUsd,
+  computeSlotSkewDiagnostics,
   computeTopOfBookMetrics,
   normalizeOrderbookLevelsWithDiagnostics,
   parseOpenInterestCapBaseLots,
@@ -28,6 +30,8 @@ import {
   type PhoenixMarket,
   type PhoenixOrderbookResponse,
 } from "./phoenix.schema.js";
+
+export { SLOT_SKEW_WARNING_THRESHOLD };
 
 export const ALLOWED_PHOENIX_HOSTNAMES = new Set<string>([
   "perp-api.phoenix.trade",
@@ -534,8 +538,8 @@ export class PhoenixPerpsClient {
     const mpPath = `/v1/market/${canonicalSymbol}/mark-price`;
     const frPath = `/v1/funding/${canonicalSymbol}/rates`;
 
-    // 2. Fetch orderbook & mark price (required for exit assessment)
-    const obRes = await this.fetchWithCache({
+    // 2. Fetch orderbook, mark price, and non-fatal funding concurrently (R-1)
+    const orderbookPromise = this.fetchWithCache({
       cached: this.orderbookCache.get(canonicalSymbol),
       setCached: (entry) => this.orderbookCache.set(canonicalSymbol, entry),
       ttlMs: this.bookTtlMs,
@@ -543,7 +547,7 @@ export class PhoenixPerpsClient {
       parse: (raw) => PhoenixOrderbookResponseSchema.parse(raw),
     });
 
-    const mpRes = await this.fetchWithCache({
+    const markPricePromise = this.fetchWithCache({
       cached: this.markPriceCache.get(canonicalSymbol),
       setCached: (entry) => this.markPriceCache.set(canonicalSymbol, entry),
       ttlMs: this.bookTtlMs,
@@ -551,50 +555,58 @@ export class PhoenixPerpsClient {
       parse: (raw) => PhoenixMarkPriceResponseSchema.parse(raw),
     });
 
-    // 3. Fetch funding rates (non-fatal enrichment; clearly labeled if unavailable)
-    let funding: PerpsFundingSummary;
-    try {
-      const frRes = await this.fetchWithCache({
-        cached: this.fundingCache.get(canonicalSymbol),
-        setCached: (entry) => this.fundingCache.set(canonicalSymbol, entry),
-        ttlMs: this.fundingTtlMs,
-        path: frPath,
-        parse: (raw) => PhoenixFundingRatesResponseSchema.parse(raw),
-      });
-      const sortedRates = [...frRes.value.rates].sort(
-        (a, b) => a.timestamp - b.timestamp,
-      );
-      const latest = sortedRates[sortedRates.length - 1];
-      const latestPctNum = latest ? Number(latest.fundingRatePercentage) : NaN;
-      const intervalsPerYear =
-        (365 * 24 * 3600) / Math.max(1, marketObj.fundingIntervalSeconds);
-      const annualizedRate = latestPctNum * intervalsPerYear;
-      funding = {
-        available: Boolean(latest),
-        latest_rate_pct_per_interval: latest
-          ? latest.fundingRatePercentage
-          : null,
-        annualized_rate_pct_est: Number.isFinite(annualizedRate)
-          ? annualizedRate.toFixed(2)
-          : null,
-        latest_timestamp_utc: latest
-          ? new Date(latest.timestamp * 1_000).toISOString()
-          : null,
-        interval_seconds: marketObj.fundingIntervalSeconds,
-        sample_count: sortedRates.length,
-        warning: frRes.warning,
-      };
-    } catch (frErr) {
-      funding = {
-        available: false,
-        latest_rate_pct_per_interval: null,
-        annualized_rate_pct_est: null,
-        latest_timestamp_utc: null,
-        interval_seconds: marketObj.fundingIntervalSeconds,
-        sample_count: 0,
-        warning: `Funding rate feed unavailable: ${redactSecrets(frErr instanceof Error ? frErr.message : String(frErr))}`,
-      };
-    }
+    const fundingPromise: Promise<PerpsFundingSummary> = (async () => {
+      try {
+        const frRes = await this.fetchWithCache({
+          cached: this.fundingCache.get(canonicalSymbol),
+          setCached: (entry) => this.fundingCache.set(canonicalSymbol, entry),
+          ttlMs: this.fundingTtlMs,
+          path: frPath,
+          parse: (raw) => PhoenixFundingRatesResponseSchema.parse(raw),
+        });
+        const sortedRates = [...frRes.value.rates].sort(
+          (a, b) => a.timestamp - b.timestamp,
+        );
+        const latest = sortedRates[sortedRates.length - 1];
+        const latestPctNum = latest
+          ? Number(latest.fundingRatePercentage)
+          : NaN;
+        const intervalsPerYear =
+          (365 * 24 * 3600) / Math.max(1, marketObj.fundingIntervalSeconds);
+        const annualizedRate = latestPctNum * intervalsPerYear;
+        return {
+          available: Boolean(latest),
+          latest_rate_pct_per_interval: latest
+            ? latest.fundingRatePercentage
+            : null,
+          annualized_rate_pct_est: Number.isFinite(annualizedRate)
+            ? annualizedRate.toFixed(2)
+            : null,
+          latest_timestamp_utc: latest
+            ? new Date(latest.timestamp * 1_000).toISOString()
+            : null,
+          interval_seconds: marketObj.fundingIntervalSeconds,
+          sample_count: sortedRates.length,
+          warning: frRes.warning,
+        };
+      } catch (frErr) {
+        return {
+          available: false,
+          latest_rate_pct_per_interval: null,
+          annualized_rate_pct_est: null,
+          latest_timestamp_utc: null,
+          interval_seconds: marketObj.fundingIntervalSeconds,
+          sample_count: 0,
+          warning: `Funding rate feed unavailable: ${redactSecrets(frErr instanceof Error ? frErr.message : String(frErr))}`,
+        };
+      }
+    })();
+
+    const [obRes, mpRes, funding] = await Promise.all([
+      orderbookPromise,
+      markPricePromise,
+      fundingPromise,
+    ]);
 
     // Aggregate duplicate price tuples, drop invalid/overflow entries, and sort canonically
     const bidNorm = normalizeOrderbookLevelsWithDiagnostics(
@@ -671,6 +683,11 @@ export class PhoenixPerpsClient {
     const now = this.nowMs();
     const ageSeconds = Math.max(0, Math.floor((now - oldestFetchedMs) / 1_000));
     const anyStale = obRes.stale || mpRes.stale || marketsRes.stale;
+    const slotSkewDiag = computeSlotSkewDiagnostics({
+      orderbookSlot: obRes.value.slot,
+      markPriceSlot: mpRes.value.markPrice.slot,
+      mixedFeedFreshness: obRes.stale !== mpRes.stale,
+    });
     const sanitizationWarning =
       orderbookSanitization.duplicate_overflow_detected
         ? `Order-book data warning: duplicate-price aggregation overflow detected across ${orderbookSanitization.overflow_prices_count ?? "an unknown number of"} price level(s); discarded ${orderbookSanitization.discarded_invalid_levels_count ?? "an unknown number of"} invalid/overflow level(s).`
@@ -707,6 +724,7 @@ export class PhoenixPerpsClient {
           marketsRes.warning,
           obRes.warning,
           mpRes.warning,
+          slotSkewDiag.slot_skew_warning,
           sanitizationWarning,
           depthOverflowWarning,
           feeOrMarginOverflowWarning,
@@ -770,6 +788,9 @@ export class PhoenixPerpsClient {
           mpPath,
           frPath,
         ],
+        slot_skew: slotSkewDiag.slot_skew,
+        mixed_feed_freshness: slotSkewDiag.mixed_feed_freshness,
+        slot_skew_warning: slotSkewDiag.slot_skew_warning,
       },
     };
   }

@@ -7,7 +7,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { extname, normalize, resolve, sep } from "node:path";
-import { ZodError } from "zod";
+import { ZodError, z } from "zod";
 import { redactSecrets } from "../providers/jupiter.js";
 import {
   SPIKE02D_NEUTRAL_ACCOUNTING_STATEMENT,
@@ -18,6 +18,7 @@ import {
   runSimulatedMvpAssessment,
 } from "./assessment-service.js";
 import {
+  CorruptedPerpsSnapshotError,
   DEFAULT_MVP_DB_PATH,
   MvpAssessmentRepository,
   type MvpRepositoryOptions,
@@ -33,6 +34,7 @@ import {
 } from "./http-rate-limit.js";
 import {
   evaluatePerpsExitResilience,
+  type PerpsExitAssessmentResult,
 } from "../perps/exit-engine.js";
 import {
   PhoenixPerpsClient,
@@ -55,7 +57,12 @@ import {
 
 const MAX_REQUEST_BODY_BYTES = 65_536; // 64 KiB
 const UUID_V4_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const PERPS_SAVE_BY_ID_REGEX = /^\/api\/perps\/assessments\/([^/]*)\/save$/;
+const EmptySavePerpsBodySchema = z.object({}).strict();
+
+export const MAX_EPHEMERAL_PERPS_ASSESSMENTS = 100;
+export const EPHEMERAL_PERPS_ASSESSMENT_TTL_MS = 10 * 60 * 1000;
 
 export const DEFAULT_SERVER_REQUEST_TIMEOUT_MS = 10_000;
 export const DEFAULT_SERVER_HEADERS_TIMEOUT_MS = 5_000;
@@ -452,6 +459,13 @@ export interface CreateMvpServerOptions {
   onServerError?: (redactedMessage: string) => void;
   /** Optional injectable read-only Phoenix Perps client (for deterministic tests). */
   phoenixClient?: PhoenixPerpsClient;
+  /** Optional clock provider for deterministic ephemeral cache TTL tests. */
+  nowMs?: () => number;
+  /** Optional bounded ephemeral Perps assessment cache overrides (for tests). */
+  ephemeralPerpsCache?: {
+    maxEntries?: number;
+    ttlMs?: number;
+  };
 }
 
 export interface MvpServerBundle<
@@ -508,6 +522,60 @@ export function createMvpServer(
   const archiveLoader =
     options.archiveLoader ?? (() => loadHistoricalSpike02DArchive());
   const phoenixClient = options.phoenixClient ?? new PhoenixPerpsClient();
+  const serverNowMs = options.nowMs ?? (() => Date.now());
+  const ephemeralMaxEntries =
+    options.ephemeralPerpsCache?.maxEntries ?? MAX_EPHEMERAL_PERPS_ASSESSMENTS;
+  if (!Number.isInteger(ephemeralMaxEntries) || ephemeralMaxEntries < 1) {
+    throw new RangeError(
+      `ephemeralPerpsCache.maxEntries must be a positive integer (got ${String(ephemeralMaxEntries)})`,
+    );
+  }
+  const ephemeralTtlMs =
+    options.ephemeralPerpsCache?.ttlMs ?? EPHEMERAL_PERPS_ASSESSMENT_TTL_MS;
+  if (!Number.isInteger(ephemeralTtlMs) || ephemeralTtlMs < 1) {
+    throw new RangeError(
+      `ephemeralPerpsCache.ttlMs must be a positive integer (got ${String(ephemeralTtlMs)})`,
+    );
+  }
+
+  const ephemeralPerpsAssessments = new Map<
+    string,
+    { assessment: PerpsExitAssessmentResult; createdAtMs: number }
+  >();
+
+  const pruneExpiredEphemeralPerps = (now: number): void => {
+    for (const [id, entry] of ephemeralPerpsAssessments.entries()) {
+      if (now - entry.createdAtMs >= ephemeralTtlMs) {
+        ephemeralPerpsAssessments.delete(id);
+      }
+    }
+  };
+
+  const storeEphemeralPerpsAssessment = (
+    assessmentId: string,
+    assessment: PerpsExitAssessmentResult,
+  ): void => {
+    const now = serverNowMs();
+    pruneExpiredEphemeralPerps(now);
+    ephemeralPerpsAssessments.set(assessmentId, {
+      assessment: structuredClone(assessment),
+      createdAtMs: now,
+    });
+    while (ephemeralPerpsAssessments.size > ephemeralMaxEntries) {
+      const oldestKey = ephemeralPerpsAssessments.keys().next().value;
+      if (oldestKey === undefined) break;
+      ephemeralPerpsAssessments.delete(oldestKey);
+    }
+  };
+
+  const getEphemeralPerpsAssessment = (
+    assessmentId: string,
+  ): PerpsExitAssessmentResult | null => {
+    const now = serverNowMs();
+    pruneExpiredEphemeralPerps(now);
+    const entry = ephemeralPerpsAssessments.get(assessmentId);
+    return entry ? structuredClone(entry.assessment) : null;
+  };
   const onServerError =
     options.onServerError ??
     ((msg: string) => {
@@ -601,6 +669,11 @@ export function createMvpServer(
             is_simulated: true,
             live_api_enabled: false,
             perps_live_api_enabled: true,
+            modules: {
+              perps: "LIVE_PHOENIX_REST",
+              spot: "SIMULATED_MOCK_DATA",
+              historical: "IMMUTABLE_ARCHIVE_02D",
+            },
             rpc_enabled: false,
             wallet_enabled: false,
             execution_enabled: false,
@@ -994,7 +1067,24 @@ export function createMvpServer(
           );
           return;
         }
-        const record = repository.getPerpsAssessmentById(savedId);
+        let record;
+        try {
+          record = repository.getPerpsAssessmentById(savedId);
+        } catch (err) {
+          if (err instanceof CorruptedPerpsSnapshotError) {
+            sendJson(
+              res,
+              422,
+              {
+                error:
+                  "Stored Perps snapshot payload is corrupted or unreadable",
+              },
+              method === "HEAD",
+            );
+            return;
+          }
+          throw err;
+        }
         if (!record) {
           sendJson(
             res,
@@ -1005,6 +1095,107 @@ export function createMvpServer(
           return;
         }
         sendJson(res, 200, record, method === "HEAD");
+        return;
+      }
+
+      // 6d-save. POST /api/perps/assessments/:id/save (Exact-Slot Server-Cached Save)
+      const saveByIdMatch =
+        method === "POST" ? PERPS_SAVE_BY_ID_REGEX.exec(pathname) : null;
+      if (saveByIdMatch) {
+        if (!isJsonContentType(req.headers["content-type"])) {
+          sendJson(res, 415, {
+            error: "Content-Type must be application/json",
+          });
+          return;
+        }
+
+        if (!isAllowedPostOrigin(req, allowedOriginSet, trustVercelProxy)) {
+          sendJson(res, 403, {
+            error: "Cross-origin POST requests are forbidden",
+          });
+          return;
+        }
+
+        const assessmentId = saveByIdMatch[1] ?? "";
+        if (!UUID_V4_REGEX.test(assessmentId)) {
+          sendJson(res, 400, { error: "Invalid assessment_id format" });
+          return;
+        }
+
+        let rawBody: unknown;
+        try {
+          rawBody = await readBoundedJsonBody(req);
+        } catch (bodyErr) {
+          if (bodyErr instanceof ClientDisconnectedError) {
+            return;
+          }
+          if (bodyErr instanceof PayloadTooLargeError) {
+            res.setHeader("Connection", "close");
+            sendJson(res, 413, { error: bodyErr.message });
+            return;
+          }
+          sendJson(res, 400, {
+            error:
+              bodyErr instanceof Error ? bodyErr.message : "Invalid request body",
+          });
+          return;
+        }
+
+        try {
+          EmptySavePerpsBodySchema.parse(rawBody);
+        } catch (err) {
+          if (err instanceof ZodError) {
+            sendJson(res, 400, {
+              error:
+                "Save-by-ID request body must be an empty JSON object {}; client-supplied metrics are not accepted",
+              issues: err.issues.map((i) => ({
+                path: i.path.join("."),
+                message: i.message,
+              })),
+            });
+            return;
+          }
+          throw err;
+        }
+
+        if (!repository) {
+          sendJson(res, 409, {
+            error:
+              "Server-side Perps snapshot storage is disabled in stateless hosted mode; save snapshots in browser localStorage.",
+            storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+          });
+          return;
+        }
+
+        const cachedAssessment = getEphemeralPerpsAssessment(assessmentId);
+        if (!cachedAssessment) {
+          sendJson(res, 404, {
+            error:
+              "Perps assessment not found or expired in server session cache; re-run assessment before saving.",
+          });
+          return;
+        }
+
+        try {
+          const savedMeta = repository.savePerpsAssessment(cachedAssessment);
+          sendJson(res, 201, {
+            schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+            assessment_id: assessmentId,
+            saved_snapshot: {
+              saved_id: savedMeta.saved_id,
+              saved_at_utc: savedMeta.saved_at_utc,
+              storage_mode: savedMeta.storage_mode,
+            },
+          });
+        } catch (err) {
+          if (err instanceof RangeError) {
+            sendJson(res, 422, {
+              error: err.message,
+            });
+            return;
+          }
+          throw err;
+        }
         return;
       }
 
@@ -1049,12 +1240,28 @@ export function createMvpServer(
             parsedReq.symbol,
           );
           const result = evaluatePerpsExitResilience(parsedReq, snapshot);
+          const assessmentId = randomUUID();
+          if (repository) {
+            storeEphemeralPerpsAssessment(assessmentId, result);
+          }
           const saveFlag = parsed.searchParams.get("save");
           if (saveFlag === "1" || saveFlag === "true") {
             if (repository) {
-              const savedMeta = repository.savePerpsAssessment(result);
+              let savedMeta;
+              try {
+                savedMeta = repository.savePerpsAssessment(result);
+              } catch (saveErr) {
+                if (saveErr instanceof RangeError) {
+                  sendJson(res, 422, {
+                    error: saveErr.message,
+                  });
+                  return;
+                }
+                throw saveErr;
+              }
               sendJson(res, 200, {
                 ...result,
+                assessment_id: assessmentId,
                 saved_snapshot: {
                   saved_id: savedMeta.saved_id,
                   saved_at_utc: savedMeta.saved_at_utc,
@@ -1064,6 +1271,7 @@ export function createMvpServer(
             } else {
               sendJson(res, 200, {
                 ...result,
+                assessment_id: assessmentId,
                 saved_snapshot: {
                   saved_id: randomUUID(),
                   saved_at_utc: new Date().toISOString(),
@@ -1072,7 +1280,10 @@ export function createMvpServer(
               });
             }
           } else {
-            sendJson(res, 200, result);
+            sendJson(res, 200, {
+              ...result,
+              assessment_id: assessmentId,
+            });
           }
         } catch (err) {
           if (err instanceof ZodError) {

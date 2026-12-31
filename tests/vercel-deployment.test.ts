@@ -493,6 +493,11 @@ describe("EXITIQ — Vercel Serverless Adapter, Stateless Storage & Security Reg
       const sJson = JSON.parse(statelessHealth.bodyText);
       expect(sJson.status).toBe("ok");
       expect(sJson.perps_live_api_enabled).toBe(true);
+      expect(sJson.modules).toEqual({
+        perps: "LIVE_PHOENIX_REST",
+        spot: "SIMULATED_MOCK_DATA",
+        historical: "IMMUTABLE_ARCHIVE_02D",
+      });
       expect(sJson.live_api_enabled).toBe(false);
       expect(sJson.data_source_mode).toBe("SIMULATED_MOCK_DATA");
       expect(sJson.is_simulated).toBe(true);
@@ -501,6 +506,17 @@ describe("EXITIQ — Vercel Serverless Adapter, Stateless Storage & Security Reg
       expect(sJson.execution_enabled).toBe(false);
       expect(sJson.storage_mode).toBe("BROWSER_LOCAL_STORAGE_DEMO");
       expect(sJson.storage.disclosure).toBe(BROWSER_STORAGE_DISCLOSURE);
+
+      const statelessHead = await invokeHandler(statelessHandler, {
+        method: "HEAD",
+        url: "/api/health",
+        headers: { "x-vercel-forwarded-for": "198.51.100.77" },
+      });
+      expect(statelessHead.status).toBe(200);
+      expect(statelessHead.bodyText).toBe("");
+      expect(Number(statelessHead.headers["content-length"])).toBe(
+        Buffer.byteLength(statelessHealth.bodyText),
+      );
 
       const localHealth = await invokeHandler(localBundle.handleRequest, {
         method: "GET",
@@ -511,10 +527,63 @@ describe("EXITIQ — Vercel Serverless Adapter, Stateless Storage & Security Reg
       const lJson = JSON.parse(localHealth.bodyText);
       expect(lJson.status).toBe("ok");
       expect(lJson.perps_live_api_enabled).toBe(true);
+      expect(lJson.modules).toEqual({
+        perps: "LIVE_PHOENIX_REST",
+        spot: "SIMULATED_MOCK_DATA",
+        historical: "IMMUTABLE_ARCHIVE_02D",
+      });
       expect(lJson.live_api_enabled).toBe(false);
       expect(lJson.data_source_mode).toBe("SIMULATED_MOCK_DATA");
+      expect(lJson.is_simulated).toBe(true);
       expect(lJson.storage_mode).toBe("LOCAL_SQLITE_SNAPSHOTS");
       expect(lJson.storage.server_persistence_enabled).toBe(true);
+
+      const localHead = await invokeHandler(localBundle.handleRequest, {
+        method: "HEAD",
+        url: "/api/health",
+        remoteAddress: "127.0.0.1",
+      });
+      expect(localHead.status).toBe(200);
+      expect(localHead.bodyText).toBe("");
+      expect(Number(localHead.headers["content-length"])).toBe(
+        Buffer.byteLength(localHealth.bodyText),
+      );
+
+      // Stateless mode rejects POST /api/perps/assessments/:id/save with HTTP 409
+      const statelessEval = await invokeHandler(statelessHandler, {
+        method: "POST",
+        url: "/api/perps/assessments",
+        headers: {
+          "content-type": "application/json",
+          host: "exitiq-demo.vercel.app",
+          origin: "https://exitiq-demo.vercel.app",
+          "x-vercel-forwarded-for": "198.51.100.78",
+        },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 50000,
+          leverage: 5,
+        }),
+      });
+      expect(statelessEval.status).toBe(200);
+      const evalJson = JSON.parse(statelessEval.bodyText);
+      expect(evalJson.assessment_id).toMatch(/^[0-9a-f-]{36}$/i);
+
+      const statelessSaveById = await invokeHandler(statelessHandler, {
+        method: "POST",
+        url: `/api/perps/assessments/${evalJson.assessment_id}/save`,
+        headers: {
+          "content-type": "application/json",
+          host: "exitiq-demo.vercel.app",
+          origin: "https://exitiq-demo.vercel.app",
+          "x-vercel-forwarded-for": "198.51.100.78",
+        },
+        body: JSON.stringify({}),
+      });
+      expect(statelessSaveById.status).toBe(409);
+      const statelessSaveJson = JSON.parse(statelessSaveById.bodyText);
+      expect(statelessSaveJson.storage_mode).toBe("BROWSER_LOCAL_STORAGE_DEMO");
     } finally {
       await statelessBundle.close();
       await localBundle.close();

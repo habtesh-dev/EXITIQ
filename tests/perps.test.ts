@@ -6,9 +6,15 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import {
   CURRENT_SQLITE_SCHEMA_VERSION,
+  CorruptedPerpsSnapshotError,
   MvpAssessmentRepository,
+  isValidStoredPerpsAssessment,
 } from "../src/mvp/database.js";
-import { createMvpServer } from "../src/mvp/server.js";
+import {
+  EPHEMERAL_PERPS_ASSESSMENT_TTL_MS,
+  MAX_EPHEMERAL_PERPS_ASSESSMENTS,
+  createMvpServer,
+} from "../src/mvp/server.js";
 import {
   evaluatePerpsExitResilience,
   resolveOrderbookDiscardedLevels,
@@ -27,9 +33,11 @@ import {
   PERPS_EXECUTION_DISCLAIMER,
   PERPS_MARGIN_DISCLAIMER,
   PERPS_STRESS_DISCLAIMER,
+  SLOT_SKEW_WARNING_THRESHOLD,
   PerpsExitAssessmentRequestSchema,
   computeAggregateDepthUsd,
   computeExactBaseLotsFromNotional,
+  computeSlotSkewDiagnostics,
   computeTopOfBookMetrics,
   convertBaseUnitsToLots,
   convertLotsToBaseUnits,
@@ -6357,6 +6365,1309 @@ describe("Milestone M1-C (M-7b): Market-wide OI cap, maximum leverage, and dynam
       );
     } finally {
       repo.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Milestone M2-A: Parallel Phoenix fetches, cross-slot skew, ephemeral exact-slot save & defensive SQLite reads", () => {
+  it("R-1: executes orderbook, mark-price, and funding fetches concurrently via Promise.all and isolates funding HTTP 503", async () => {
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const startedPaths: string[] = [];
+    const gates: Array<() => void> = [];
+
+    const transport: PhoenixTransport = async (url) => {
+      const p = url.pathname;
+      if (p === "/v1/view/exchange/markets") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_MARKETS_PAYLOAD) };
+      }
+
+      startedPaths.push(p);
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+
+      // Hold all 3 per-symbol requests until all 3 have started concurrently
+      await new Promise<void>((resolveGate) => {
+        gates.push(resolveGate);
+        if (gates.length === 3) {
+          for (const release of gates) release();
+        }
+      });
+
+      inFlight -= 1;
+      if (p === "/v1/view/orderbook/SOL") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_SOL_ORDERBOOK) };
+      }
+      if (p === "/v1/market/SOL/mark-price") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_SOL_MARK) };
+      }
+      if (p === "/v1/funding/SOL/rates") {
+        return { status: 503, bodyText: JSON.stringify({ error: "funding down" }) };
+      }
+      return { status: 404, bodyText: JSON.stringify({ error: "not found" }) };
+    };
+
+    const client = new PhoenixPerpsClient({ transport, maxRetries: 0 });
+    const snap = await client.getMarketSnapshot("SOL");
+
+    expect(maxConcurrent).toBe(3);
+    expect(startedPaths).toEqual(
+      expect.arrayContaining([
+        "/v1/view/orderbook/SOL",
+        "/v1/market/SOL/mark-price",
+        "/v1/funding/SOL/rates",
+      ]),
+    );
+    expect(snap.symbol).toBe("SOL");
+    expect(snap.funding.available).toBe(false);
+    expect(snap.funding.warning).toContain("HTTP 503");
+    expect(snap.data_freshness.freshness_status).toBe("live");
+  });
+
+  it("R-1: enforces 25 vs 26 slot-skew threshold, mixed live/stale freshness, invalid slots, and CRITICAL_RISK precedence", async () => {
+    expect(SLOT_SKEW_WARNING_THRESHOLD).toBe(25);
+
+    const buildClientForSlots = (obSlot: number, mpSlot: number) =>
+      new PhoenixPerpsClient({
+        maxRetries: 0,
+        transport: async (url) => {
+          const p = url.pathname;
+          if (p === "/v1/view/exchange/markets") {
+            return { status: 200, bodyText: JSON.stringify(MOCK_MARKETS_PAYLOAD) };
+          }
+          if (p === "/v1/view/orderbook/SOL") {
+            return {
+              status: 200,
+              bodyText: JSON.stringify({ ...MOCK_SOL_ORDERBOOK, slot: obSlot }),
+            };
+          }
+          if (p === "/v1/market/SOL/mark-price") {
+            return {
+              status: 200,
+              bodyText: JSON.stringify({
+                ...MOCK_SOL_MARK,
+                slot: mpSlot,
+                markPrice: { ...MOCK_SOL_MARK.markPrice, slot: mpSlot },
+              }),
+            };
+          }
+          if (p === "/v1/funding/SOL/rates") {
+            return { status: 200, bodyText: JSON.stringify(MOCK_SOL_FUNDING) };
+          }
+          return { status: 404, bodyText: "{}" };
+        },
+      });
+
+    // 1. Exactly 25 slots -> no skew warning, FAVORABLE freshness
+    const snap25 = await buildClientForSlots(500_000, 500_025).getMarketSnapshot("SOL");
+    expect(snap25.data_freshness.slot_skew).toBe(25);
+    expect(snap25.data_freshness.mixed_feed_freshness).toBe(false);
+    expect(snap25.data_freshness.slot_skew_warning).toBeNull();
+    const res25 = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      snap25,
+    );
+    expect(
+      res25.resilience_assessment.dimensions.find((d) => d.key === "data_freshness")
+        ?.status,
+    ).toBe("FAVORABLE");
+    expect(res25.data_freshness.slot_skew).toBe(25);
+    expect(res25.data_freshness.slot_skew_warning).toBeNull();
+
+    // 2. 26 slots -> explicit skew warning referencing both slots + skew + freshness state, ELEVATED_RISK, main_risks
+    const snap26 = await buildClientForSlots(500_000, 500_026).getMarketSnapshot("SOL");
+    expect(snap26.data_freshness.slot_skew).toBe(26);
+    expect(snap26.data_freshness.mixed_feed_freshness).toBe(false);
+    expect(snap26.data_freshness.slot_skew_warning).toContain("#500000");
+    expect(snap26.data_freshness.slot_skew_warning).toContain("#500026");
+    expect(snap26.data_freshness.slot_skew_warning).toContain("26 slots");
+    expect(snap26.data_freshness.upstream_warning).toContain(
+      snap26.data_freshness.slot_skew_warning!,
+    );
+    const res26 = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      snap26,
+    );
+    expect(
+      res26.resilience_assessment.dimensions.find((d) => d.key === "data_freshness")
+        ?.status,
+    ).toBe("ELEVATED_RISK");
+    expect(res26.resilience_assessment.main_risks).toContain(
+      snap26.data_freshness.slot_skew_warning,
+    );
+    // Deduplication check: warning appears once in upstream_warning
+    expect(
+      res26.data_freshness.upstream_warning!.split(
+        snap26.data_freshness.slot_skew_warning!,
+      ).length - 1,
+    ).toBe(1);
+
+    // 3. Mixed live/stale feeds (orderbook live, mark-price stale) even with skew = 2 (<= 25)
+    let now = 1_750_000_000_000;
+    let failMarkPrice = false;
+    const mixedClient = new PhoenixPerpsClient({
+      nowMs: () => now,
+      bookTtlMs: 5_000,
+      maxRetries: 0,
+      transport: async (url) => {
+        const p = url.pathname;
+        if (p === "/v1/view/exchange/markets") {
+          return { status: 200, bodyText: JSON.stringify(MOCK_MARKETS_PAYLOAD) };
+        }
+        if (p === "/v1/view/orderbook/SOL") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              ...MOCK_SOL_ORDERBOOK,
+              slot: failMarkPrice ? 500_002 : 500_000,
+            }),
+          };
+        }
+        if (p === "/v1/market/SOL/mark-price") {
+          if (failMarkPrice) {
+            return { status: 503, bodyText: JSON.stringify({ error: "mark outage" }) };
+          }
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              ...MOCK_SOL_MARK,
+              slot: 500_000,
+              markPrice: { ...MOCK_SOL_MARK.markPrice, slot: 500_000 },
+            }),
+          };
+        }
+        if (p === "/v1/funding/SOL/rates") {
+          return { status: 200, bodyText: JSON.stringify(MOCK_SOL_FUNDING) };
+        }
+        return { status: 404, bodyText: "{}" };
+      },
+    });
+    await mixedClient.getMarketSnapshot("SOL");
+    now += 6_000; // Expire book/mark cache TTL
+    failMarkPrice = true;
+    const mixedSnap = await mixedClient.getMarketSnapshot("SOL");
+    expect(mixedSnap.data_freshness.slot_skew).toBe(2);
+    expect(mixedSnap.data_freshness.mixed_feed_freshness).toBe(true);
+    expect(mixedSnap.data_freshness.slot_skew_warning).toContain("#500002");
+    expect(mixedSnap.data_freshness.slot_skew_warning).toContain("#500000");
+    expect(mixedSnap.data_freshness.slot_skew_warning).toContain("mixed live/stale");
+    const mixedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      mixedSnap,
+    );
+    expect(
+      mixedRes.resilience_assessment.dimensions.find((d) => d.key === "data_freshness")
+        ?.status,
+    ).toBe("ELEVATED_RISK");
+    expect(
+      mixedRes.resilience_assessment.main_risks.some((r) =>
+        r.includes("mixed live/stale"),
+      ),
+    ).toBe(true);
+
+    // 4. Invalid slot variants (NaN, Infinity, -Infinity, negative, fractional, unsafe int, missing)
+    const invalidSlotVariants: Array<{ label: string; value: unknown }> = [
+      { label: "NaN", value: Number.NaN },
+      { label: "Infinity", value: Number.POSITIVE_INFINITY },
+      { label: "-Infinity", value: Number.NEGATIVE_INFINITY },
+      { label: "negative", value: -1 },
+      { label: "fractional", value: 500_000.5 },
+      { label: "unsafe integer", value: Number.MAX_SAFE_INTEGER + 2 },
+      { label: "missing/undefined", value: undefined },
+    ];
+
+    for (const variant of invalidSlotVariants) {
+      const badDiag = computeSlotSkewDiagnostics({
+        orderbookSlot: variant.value,
+        markPriceSlot: 500_000,
+      });
+      expect(badDiag.slot_skew, `diag ${variant.label}`).toBeNull();
+      expect(badDiag.slot_skew_warning, `warn ${variant.label}`).toContain(
+        "unavailable",
+      );
+
+      const invalidObSnap = {
+        ...snap25,
+        orderbook_slot: variant.value as number,
+        data_freshness: {
+          ...snap25.data_freshness,
+          slot_skew: variant.value as number,
+          slot_skew_warning: null,
+        },
+      } as PerpsMarketSnapshot;
+      const invalidObRes = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+        invalidObSnap,
+      );
+      expect(
+        invalidObRes.market_context.orderbook_slot,
+        `orderbook_slot ${variant.label}`,
+      ).toBeNull();
+      expect(invalidObRes.market_context.mark_price_slot).toBe(500_025);
+      expect(invalidObRes.data_freshness.slot_skew).toBeNull();
+      expect(invalidObRes.data_freshness.slot_skew_warning).toContain(
+        "unavailable",
+      );
+      const dfDim = invalidObRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "data_freshness",
+      );
+      expect(dfDim?.status).toBe("ELEVATED_RISK");
+      expect(dfDim?.headline_value).toContain("Slot unavailable/invalid");
+      for (const badToken of [
+        "Slot NaN",
+        "Slot Infinity",
+        "Slot -Infinity",
+        "Slot -1",
+        "Slot undefined",
+        "slot NaN",
+        "slot Infinity",
+        "slot -1",
+        "slot undefined",
+      ]) {
+        expect(dfDim?.headline_value).not.toContain(badToken);
+        expect(
+          invalidObRes.resilience_assessment.plain_language_summary,
+        ).not.toContain(badToken);
+      }
+      expect(
+        invalidObRes.resilience_assessment.plain_language_summary,
+      ).toContain("slot unavailable/invalid");
+
+      // Also verify invalid mark_price_slot sanitizes to null while preserving valid orderbook_slot
+      const invalidMpSnap = {
+        ...snap25,
+        mark_price_slot: variant.value as number,
+        data_freshness: {
+          ...snap25.data_freshness,
+          slot_skew: null,
+          slot_skew_warning: null,
+        },
+      } as PerpsMarketSnapshot;
+      const invalidMpRes = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+        invalidMpSnap,
+      );
+      expect(invalidMpRes.market_context.orderbook_slot).toBe(500_000);
+      expect(
+        invalidMpRes.market_context.mark_price_slot,
+        `mark_price_slot ${variant.label}`,
+      ).toBeNull();
+      expect(invalidMpRes.data_freshness.slot_skew).toBeNull();
+      expect(
+        invalidMpRes.resilience_assessment.dimensions.find(
+          (d) => d.key === "data_freshness",
+        )?.status,
+      ).toBe("ELEVATED_RISK");
+    }
+
+    // 5. Sanitization overflow CRITICAL_RISK precedence is preserved when slot_skew = 100
+    const overflowSkewSnap: PerpsMarketSnapshot = {
+      ...snap26,
+      orderbook_slot: 500_000,
+      mark_price_slot: 500_100,
+      bids: [
+        [60.0, 1e308],
+        [60.0, 1e308],
+        [59.5, 5_000],
+      ],
+      data_freshness: {
+        ...snap26.data_freshness,
+        slot_skew: 100,
+        slot_skew_warning: null,
+      },
+    };
+    const overflowSkewRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      overflowSkewSnap,
+    );
+    expect(
+      overflowSkewRes.resilience_assessment.dimensions.find(
+        (d) => d.key === "data_freshness",
+      )?.status,
+    ).toBe("CRITICAL_RISK");
+    expect(overflowSkewRes.data_freshness.slot_skew).toBe(100);
+    expect(overflowSkewRes.data_freshness.slot_skew_warning).toContain("100 slots");
+  });
+
+  it("F-1: saves exact server-computed assessment via POST /api/perps/assessments/:id/save with zero Phoenix re-fetches", async () => {
+    let phase = 1;
+    let upstreamCalls = 0;
+    const dynamicTransport: PhoenixTransport = async (url) => {
+      upstreamCalls += 1;
+      const p = url.pathname;
+      if (p === "/v1/view/exchange/markets") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_MARKETS_PAYLOAD) };
+      }
+      if (p === "/v1/view/orderbook/SOL") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify(
+            phase === 1
+              ? {
+                  slot: 510_000,
+                  symbol: "SOL",
+                  bids: [
+                    [100.0, 2000],
+                    [99.5, 5000],
+                  ],
+                  asks: [
+                    [100.2, 2000],
+                    [100.8, 5000],
+                  ],
+                }
+              : {
+                  slot: 599_999,
+                  symbol: "SOL",
+                  bids: [[40.0, 100]],
+                  asks: [[40.5, 100]],
+                },
+          ),
+        };
+      }
+      if (p === "/v1/market/SOL/mark-price") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify(
+            phase === 1
+              ? { slot: 510_001, symbol: "SOL", markPrice: { price: 100, slot: 510_001 } }
+              : { slot: 599_999, symbol: "SOL", markPrice: { price: 40.25, slot: 599_999 } },
+          ),
+        };
+      }
+      if (p === "/v1/funding/SOL/rates") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify(
+            phase === 1
+              ? {
+                  marketId: 1,
+                  symbol: "SOL",
+                  rates: [{ timestamp: 1796670000, fundingRatePercentage: "0.0025" }],
+                }
+              : {
+                  marketId: 1,
+                  symbol: "SOL",
+                  rates: [{ timestamp: 1796673600, fundingRatePercentage: "-0.0900" }],
+                },
+          ),
+        };
+      }
+      return { status: 404, bodyText: "{}" };
+    };
+
+    const client = new PhoenixPerpsClient({
+      transport: dynamicTransport,
+      bookTtlMs: 0,
+      fundingTtlMs: 0,
+      marketsTtlMs: 60_000,
+    });
+    const bundle = createMvpServer({
+      dbPath: ":memory:",
+      phoenixClient: client,
+    });
+    await new Promise<void>((r) => bundle.server.listen(0, "127.0.0.1", () => r()));
+    const addr = bundle.server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1. Run explicit-collateral assessment on slot #510000
+      const assessResp = await fetch(`${baseUrl}/api/perps/assessments`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          entry_price: 120,
+          collateral_usd: 20_000,
+        }),
+      });
+      expect(assessResp.status).toBe(200);
+      const assessEnvelope = (await assessResp.json()) as Record<string, unknown>;
+      const assessmentId = String(assessEnvelope.assessment_id ?? "");
+      expect(assessmentId).toMatch(/^[0-9a-f-]{36}$/i);
+      const { assessment_id: _omitted, ...originalAssessment } = assessEnvelope;
+
+      // 2. Advance mocked upstream to completely different slot, mark price, book, and funding
+      phase = 2;
+      const callsBeforeSave = upstreamCalls;
+
+      // 3. Save by server-issued assessment_id with empty {} body
+      const saveResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${assessmentId}/save`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: baseUrl,
+          },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(saveResp.status).toBe(201);
+      // Zero upstream Phoenix fetches during save!
+      expect(upstreamCalls).toBe(callsBeforeSave);
+
+      const saveJson = (await saveResp.json()) as {
+        schema_version: string;
+        assessment_id: string;
+        saved_snapshot: {
+          saved_id: string;
+          saved_at_utc: string;
+          storage_mode: string;
+        };
+      };
+      expect(saveJson.schema_version).toBe(PERPS_ASSESSMENT_SCHEMA_VERSION);
+      expect(saveJson.assessment_id).toBe(assessmentId);
+      expect(saveJson.saved_snapshot.storage_mode).toBe("LOCAL_SQLITE_SNAPSHOTS");
+      expect(saveJson.saved_snapshot.saved_id).toMatch(/^[0-9a-f-]{36}$/i);
+
+      // 4. Reload from SQLite and verify ENTIRE persisted assessment equals original server-computed object
+      const getResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${saveJson.saved_snapshot.saved_id}`,
+      );
+      expect(getResp.status).toBe(200);
+      const loaded = (await getResp.json()) as {
+        assessment: Record<string, unknown>;
+      };
+      expect(loaded.assessment).toEqual(originalAssessment);
+
+      // Explicit field-level verification of key M1-B / M2-A invariants
+      const mc = loaded.assessment.market_context as Record<string, unknown>;
+      const pos = loaded.assessment.position as Record<string, unknown>;
+      const est = loaded.assessment.exit_execution_estimate as Record<string, unknown>;
+      expect(mc.orderbook_slot).toBe(510_000);
+      expect(mc.mark_price).toBe(100);
+      expect(
+        (mc.funding as Record<string, unknown>).latest_rate_pct_per_interval,
+      ).toBe("0.0025");
+      expect(pos.collateral_input_mode).toBe("explicit_collateral");
+      expect(pos.collateral_usd).toBe(20_000);
+      expect(pos.current_estimated_equity_usd).toBe(0);
+      expect(est.coverage_pct).toBe(100);
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it("F-1: enforces cache bounds (100 FIFO, 10m TTL), security checks (400/403/404/409/415/422), and legacy ?save=1/true compatibility", async () => {
+    expect(MAX_EPHEMERAL_PERPS_ASSESSMENTS).toBe(100);
+    expect(EPHEMERAL_PERPS_ASSESSMENT_TTL_MS).toBe(10 * 60 * 1000);
+
+    let clockMs = 1_750_000_000_000;
+    const client = new PhoenixPerpsClient({ transport: createMockTransport() });
+    const bundle = createMvpServer({
+      dbPath: ":memory:",
+      phoenixClient: client,
+      nowMs: () => clockMs,
+      rateLimit: {
+        writeRule: { windowMs: 60_000, perIpMax: 500, globalMax: 1000 },
+        readRule: { windowMs: 60_000, perIpMax: 500, globalMax: 1000 },
+      },
+    });
+    await new Promise<void>((r) => bundle.server.listen(0, "127.0.0.1", () => r()));
+    const addr = bundle.server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const createAssess = async (query = "") => {
+        const resp = await fetch(`${baseUrl}/api/perps/assessments${query}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({
+            symbol: "SOL",
+            side: "long",
+            notional_usd: 100_000,
+            leverage: 5,
+          }),
+        });
+        return { resp, json: (await resp.json()) as Record<string, unknown> };
+      };
+
+      const { resp: initResp, json: initJson } = await createAssess();
+      expect(initResp.status).toBe(200);
+      const validId = String(initJson.assessment_id);
+
+      // 1. Forged non-empty body -> 400
+      const forgedResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${validId}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({ orderbook_slot: 1, vwap_close_price: 999 }),
+        },
+      );
+      expect(forgedResp.status).toBe(400);
+
+      // 2. Invalid UUID and non-v4 UUID -> 400
+      const badUuidResp = await fetch(
+        `${baseUrl}/api/perps/assessments/not-a-valid-uuid/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(badUuidResp.status).toBe(400);
+
+      const nonV4UuidResp = await fetch(
+        `${baseUrl}/api/perps/assessments/11111111-1111-1111-1111-111111111111/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(nonV4UuidResp.status).toBe(400);
+
+      // 3. Unknown valid UUID v4 -> 404
+      const unknownResp = await fetch(
+        `${baseUrl}/api/perps/assessments/11111111-1111-4111-8111-111111111111/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(unknownResp.status).toBe(404);
+
+      // 4. Cross-origin -> 403
+      const csrfResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${validId}/save`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://evil.example",
+          },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(csrfResp.status).toBe(403);
+
+      // 5. Non-JSON Content-Type -> 415
+      const nonJsonResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${validId}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "text/plain", Origin: baseUrl },
+          body: "{}",
+        },
+      );
+      expect(nonJsonResp.status).toBe(415);
+
+      // 5b. Oversized body (> 64 KiB) -> 413
+      const oversizedResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${validId}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({ pad: "x".repeat(70_000) }),
+        },
+      );
+      expect(oversizedResp.status).toBe(413);
+
+      // 6. Exact TTL boundary: TTL - 1 ms still succeeds (201), +1 ms expires (404)
+      clockMs += EPHEMERAL_PERPS_ASSESSMENT_TTL_MS - 1;
+      const beforeExpiryResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${validId}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(beforeExpiryResp.status).toBe(201);
+
+      clockMs += 1; // Exact TTL expiration boundary
+      const expiredResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${validId}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(expiredResp.status).toBe(404);
+
+      // 7. FIFO eviction beyond 100 entries: oldest evicted (404), second-oldest & newest remain saveable (201)
+      const ids: string[] = [];
+      for (let i = 0; i < MAX_EPHEMERAL_PERPS_ASSESSMENTS + 1; i++) {
+        const { resp, json } = await createAssess();
+        expect(resp.status).toBe(200);
+        ids.push(String(json.assessment_id));
+      }
+      const evictedResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${ids[0]}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(evictedResp.status).toBe(404);
+
+      const secondOldestResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${ids[1]}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(secondOldestResp.status).toBe(201);
+
+      const newestResp = await fetch(
+        `${baseUrl}/api/perps/assessments/${ids[ids.length - 1]}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(newestResp.status).toBe(201);
+
+      // 8. Legacy ?save=1 and ?save=true remain backward-compatible (HTTP 200)
+      const save1 = await createAssess("?save=1");
+      expect(save1.resp.status).toBe(200);
+      expect(save1.json.saved_snapshot).toBeTruthy();
+      expect(save1.json.assessment_id).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+
+      const saveTrue = await createAssess("?save=true");
+      expect(saveTrue.resp.status).toBe(200);
+      expect(saveTrue.json.saved_snapshot).toBeTruthy();
+      expect(saveTrue.json.assessment_id).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+    } finally {
+      await bundle.close();
+    }
+
+    // 8b. Write rate limiting (429) on POST /api/perps/assessments/:id/save
+    const rlBundle = createMvpServer({
+      dbPath: ":memory:",
+      phoenixClient: client,
+      rateLimit: {
+        writeRule: { windowMs: 60_000, perIpMax: 2, globalMax: 10 },
+        readRule: { windowMs: 60_000, perIpMax: 50, globalMax: 100 },
+      },
+    });
+    await new Promise<void>((r) =>
+      rlBundle.server.listen(0, "127.0.0.1", () => r()),
+    );
+    const rlAddr = rlBundle.server.address() as AddressInfo;
+    const rlUrl = `http://127.0.0.1:${rlAddr.port}`;
+    try {
+      const w1 = await fetch(`${rlUrl}/api/perps/assessments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: rlUrl },
+        body: JSON.stringify({ symbol: "SOL", side: "long", notional_usd: 50_000 }),
+      });
+      expect(w1.status).toBe(200);
+      const w1Json = (await w1.json()) as { assessment_id: string };
+
+      const w2 = await fetch(
+        `${rlUrl}/api/perps/assessments/${w1Json.assessment_id}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: rlUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(w2.status).toBe(201);
+
+      const w3 = await fetch(
+        `${rlUrl}/api/perps/assessments/${w1Json.assessment_id}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: rlUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(w3.status).toBe(429);
+    } finally {
+      await rlBundle.close();
+    }
+
+    // 8c. Cache retrieval isolation: mutating a retrieved cached object cannot mutate the stored cache entry
+    const isolationRepo = new MvpAssessmentRepository(":memory:");
+    const origSave = isolationRepo.savePerpsAssessment.bind(isolationRepo);
+    let saveCalls = 0;
+    const observedNotionals: number[] = [];
+    const observedSymbols: string[] = [];
+    isolationRepo.savePerpsAssessment = (assessment) => {
+      saveCalls += 1;
+      observedNotionals.push(assessment.position.notional_usd);
+      observedSymbols.push(assessment.market_context.symbol);
+      const saved = origSave(assessment);
+      // Adversarially mutate the retrieved cached object after first save
+      if (saveCalls === 1) {
+        (assessment.position as { notional_usd: number }).notional_usd =
+          999_999_999;
+        (assessment.market_context as { symbol: string }).symbol = "MUTATED";
+      }
+      return saved;
+    };
+    const isoBundle = createMvpServer({
+      repository: isolationRepo,
+      phoenixClient: client,
+    });
+    await new Promise<void>((r) =>
+      isoBundle.server.listen(0, "127.0.0.1", () => r()),
+    );
+    const isoAddr = isoBundle.server.address() as AddressInfo;
+    const isoUrl = `http://127.0.0.1:${isoAddr.port}`;
+    try {
+      const rEval = await fetch(`${isoUrl}/api/perps/assessments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: isoUrl },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          leverage: 5,
+        }),
+      });
+      expect(rEval.status).toBe(200);
+      const rEvalJson = (await rEval.json()) as { assessment_id: string };
+
+      const s1 = await fetch(
+        `${isoUrl}/api/perps/assessments/${rEvalJson.assessment_id}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: isoUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(s1.status).toBe(201);
+
+      const s2 = await fetch(
+        `${isoUrl}/api/perps/assessments/${rEvalJson.assessment_id}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: isoUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(s2.status).toBe(201);
+      expect(observedNotionals).toEqual([100_000, 100_000]);
+      expect(observedSymbols).toEqual(["SOL", "SOL"]);
+    } finally {
+      await isoBundle.close();
+    }
+
+    // 9. Relevant persistence RangeError -> 422 (both /:id/save and ?save=1),
+    //    while unrelated RangeError during computation -> 500 (never misclassified as 422)
+    const baseClient = new PhoenixPerpsClient({ transport: createMockTransport() });
+    const realSnap = await baseClient.getMarketSnapshot("SOL");
+    const invalidMarkClient = {
+      getMarketSnapshot: async () => ({
+        ...realSnap,
+        mark_price: Number.NaN,
+      }),
+    } as unknown as PhoenixPerpsClient;
+    const badMarkBundle = createMvpServer({
+      dbPath: ":memory:",
+      phoenixClient: invalidMarkClient,
+    });
+    await new Promise<void>((r) =>
+      badMarkBundle.server.listen(0, "127.0.0.1", () => r()),
+    );
+    const badAddr = badMarkBundle.server.address() as AddressInfo;
+    const badUrl = `http://127.0.0.1:${badAddr.port}`;
+    try {
+      const evalResp = await fetch(`${badUrl}/api/perps/assessments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: badUrl },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          leverage: 5,
+        }),
+      });
+      expect(evalResp.status).toBe(200);
+      const evalJson = (await evalResp.json()) as {
+        assessment_id: string;
+        market_context: { mark_price: number | null };
+      };
+      expect(evalJson.market_context.mark_price).toBeNull();
+
+      const save422Resp = await fetch(
+        `${badUrl}/api/perps/assessments/${evalJson.assessment_id}/save`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: badUrl },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(save422Resp.status).toBe(422);
+      const save422Json = (await save422Resp.json()) as { error: string };
+      expect(save422Json.error).toContain("mark_price");
+
+      const legacySave422 = await fetch(`${badUrl}/api/perps/assessments?save=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: badUrl },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          leverage: 5,
+        }),
+      });
+      expect(legacySave422.status).toBe(422);
+    } finally {
+      await badMarkBundle.close();
+    }
+
+    const unexpectedRangeErrClient = {
+      getMarketSnapshot: async () => {
+        throw new RangeError("Unexpected internal computation RangeError");
+      },
+    } as unknown as PhoenixPerpsClient;
+    const range500Bundle = createMvpServer({
+      dbPath: ":memory:",
+      phoenixClient: unexpectedRangeErrClient,
+      onServerError: () => {},
+    });
+    await new Promise<void>((r) =>
+      range500Bundle.server.listen(0, "127.0.0.1", () => r()),
+    );
+    const r500Addr = range500Bundle.server.address() as AddressInfo;
+    const r500Url = `http://127.0.0.1:${r500Addr.port}`;
+    try {
+      const resp500 = await fetch(`${r500Url}/api/perps/assessments?save=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: r500Url },
+        body: JSON.stringify({
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          leverage: 5,
+        }),
+      });
+      expect(resp500.status).toBe(500);
+    } finally {
+      await range500Bundle.close();
+    }
+  });
+
+  it("R-2: rejects malformed and structurally invalid nested SQLite JSON with HTTP 422, maps unrelated DB errors to 500, and reads genuine v1.0 & v1.1 snapshots cleanly", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-m2a-corrupt-"));
+    const dbPath = join(tmpDir, "corrupt.sqlite");
+    const client = new PhoenixPerpsClient({ transport: createMockTransport() });
+    const snap = await client.getMarketSnapshot("SOL");
+    const validV11 = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      snap,
+    );
+
+    // Construct genuine historical v1.0 snapshot (includes market, disclaimers, visible_levels_count,
+    // populated depth_ladder/size_sensitivity_curve/stress_scenarios; omits newer v1.1/M1-B/M1-C/M2-A optional fields)
+    const legacyV10: Record<string, unknown> = {
+      assessment_kind: "PERPS_EXIT_INTELLIGENCE",
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      read_only: true,
+      execution_verified: false,
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 25,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+        slot: 478289900,
+      },
+      market_context: {
+        symbol: "SOL",
+        mark_price: 53.96,
+        mark_price_slot: 478289901,
+        orderbook_slot: 478289900,
+        best_bid: 53.95,
+        best_ask: 53.97,
+        mid_price: 53.96,
+        spread_bps: 3.71,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-05T00:00:00.000Z",
+        age_seconds: 1,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: ["/v1/view/exchange/markets"],
+      },
+      position: {
+        side: "long",
+        closing_action: "SELL_INTO_BIDS",
+        notional_usd: 100_000,
+        base_size: 1853.224611,
+        entry_price: 53.96,
+        entry_price_assumed_mark: true,
+        collateral_usd: 20_000,
+        implied_leverage: 5,
+        current_unrealized_pnl_usd: 0,
+      },
+      exit_execution_estimate: {
+        coverage_pct: 100,
+        sufficient_visible_depth: true,
+        vwap_close_price: 53.92,
+        total_estimated_exit_friction_bps: 10.91,
+        total_estimated_exit_friction_usd: 109.1,
+      },
+      depth_ladder: [
+        {
+          band_bps: 25,
+          band_label: "Within 25 bps",
+          notional_usd: 120_000,
+          base_size: 2223.87,
+          levels_count: 5,
+          covers_position_pct: 100,
+        },
+      ],
+      orderbook_concentration: {
+        closing_side: "bids",
+        visible_levels_count: 15,
+        total_visible_closing_depth_usd: 450_000,
+        classification: "MODERATE_CONCENTRATION",
+        top_1_level_share_pct: 20,
+        top_3_levels_share_pct: 45,
+        top_5_levels_share_pct: 70,
+        rationale: "Legacy v1.0 concentration rationale.",
+      },
+      size_sensitivity_curve: [
+        {
+          multiplier: 1,
+          multiplier_label: "1x",
+          notional_usd: 100_000,
+          coverage_pct: 100,
+          vwap_close_price: 53.92,
+          total_estimated_exit_friction_bps: 10.91,
+          total_estimated_exit_friction_usd: 109.1,
+          sufficient_visible_depth: true,
+        },
+      ],
+      stress_scenarios: [
+        {
+          scenario_key: "mild_adverse",
+          label: "Mild Adverse Move",
+          assumptions: {
+            adverse_price_move_pct: 5,
+            book_depth_haircut_pct: 25,
+          },
+          stressed_mark_price: 51.262,
+          stressed_coverage_pct: 100,
+          stressed_close_cost_vs_mid_bps: 14.5,
+          stressed_unrealized_pnl_usd: -5000,
+          stressed_estimated_equity_usd: 15000,
+          illustrative_maintenance_margin: {
+            status: "ABOVE_ILLUSTRATIVE_MM",
+            estimated_maintenance_margin_usd: 1900,
+            estimated_buffer_above_maintenance_usd: 13100,
+          },
+        },
+      ],
+      resilience_assessment: {
+        overall_liquidity_verdict: "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+        plain_language_summary: "Legacy v1.0 saved snapshot.",
+        dimensions: [
+          {
+            key: "book_coverage",
+            label: "Visible Closing Book Coverage",
+            status: "FAVORABLE",
+            headline_value: "100%",
+            explanation: "Legacy summary",
+          },
+        ],
+        main_risks: ["Displayed book depth is not a guaranteed fill."],
+      },
+      disclaimers: {
+        execution: PERPS_EXECUTION_DISCLAIMER,
+        margin: PERPS_MARGIN_DISCLAIMER,
+        stress: PERPS_STRESS_DISCLAIMER,
+      },
+    };
+
+    expect(isValidStoredPerpsAssessment(legacyV10)).toBe(true);
+    expect(isValidStoredPerpsAssessment(validV11)).toBe(true);
+    expect(isValidStoredPerpsAssessment({})).toBe(false);
+    expect(isValidStoredPerpsAssessment(null)).toBe(false);
+
+    // Direct helper tests for raw NaN / Infinity in nested numeric fields
+    const nanMultiplier = structuredClone(legacyV10);
+    (nanMultiplier.size_sensitivity_curve as Array<Record<string, unknown>>)[0]!.multiplier =
+      Number.NaN;
+    expect(isValidStoredPerpsAssessment(nanMultiplier)).toBe(false);
+
+    const infStressMove = structuredClone(legacyV10);
+    (
+      (infStressMove.stress_scenarios as Array<Record<string, unknown>>)[0]!
+        .assumptions as Record<string, unknown>
+    ).adverse_price_move_pct = Number.POSITIVE_INFINITY;
+    expect(isValidStoredPerpsAssessment(infStressMove)).toBe(false);
+
+    const nanLadderPct = structuredClone(legacyV10);
+    (nanLadderPct.depth_ladder as Array<Record<string, unknown>>)[0]!.covers_position_pct =
+      Number.NaN;
+    expect(isValidStoredPerpsAssessment(nanLadderPct)).toBe(false);
+
+    // Direct helper checks for invalid position.closing_action types (empty, number, object, array)
+    for (const badClosingAction of ["", 123, {}, []]) {
+      const badActionClone = structuredClone(legacyV10);
+      (badActionClone.position as Record<string, unknown>).closing_action =
+        badClosingAction;
+      expect(isValidStoredPerpsAssessment(badActionClone)).toBe(false);
+    }
+
+    const repo = new MvpAssessmentRepository(dbPath);
+    const validV11Saved = repo.savePerpsAssessment(validV11);
+    repo.close();
+
+    const makeCorrupt = (mutate: (clone: Record<string, unknown>) => void) => {
+      const clone = structuredClone(legacyV10);
+      mutate(clone);
+      return JSON.stringify(clone);
+    };
+
+    const adversarialCases: Array<{ id: string; label: string; rawJson: string }> = [
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+        label: "malformed JSON syntax",
+        rawJson: "{not-valid-json",
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+        label: "empty object {}",
+        rawJson: "{}",
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4",
+        label: "disclaimers: null",
+        rawJson: makeCorrupt((c) => {
+          c.disclaimers = null;
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5",
+        label: "market: null",
+        rawJson: makeCorrupt((c) => {
+          c.market = null;
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6",
+        label: "visible_levels_count negative",
+        rawJson: makeCorrupt((c) => {
+          (c.orderbook_concentration as Record<string, unknown>).visible_levels_count =
+            -1;
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7",
+        label: "visible_levels_count wrong type",
+        rawJson: makeCorrupt((c) => {
+          (c.orderbook_concentration as Record<string, unknown>).visible_levels_count =
+            "5";
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa8",
+        label: "dimension missing headline_value",
+        rawJson: makeCorrupt((c) => {
+          delete (
+            (c.resilience_assessment as Record<string, unknown>)
+              .dimensions as Array<Record<string, unknown>>
+          )[0]!.headline_value;
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9",
+        label: "dimension missing explanation",
+        rawJson: makeCorrupt((c) => {
+          delete (
+            (c.resilience_assessment as Record<string, unknown>)
+              .dimensions as Array<Record<string, unknown>>
+          )[0]!.explanation;
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10",
+        label: "stress_scenarios: [null]",
+        rawJson: makeCorrupt((c) => {
+          c.stress_scenarios = [null];
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11",
+        label: "stress_scenarios: [{}]",
+        rawJson: makeCorrupt((c) => {
+          c.stress_scenarios = [{}];
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa12",
+        label: "size_sensitivity_curve: [null]",
+        rawJson: makeCorrupt((c) => {
+          c.size_sensitivity_curve = [null];
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa13",
+        label: "depth_ladder: [null]",
+        rawJson: makeCorrupt((c) => {
+          c.depth_ladder = [null];
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa14",
+        label: "nested invalid numeric value (string NaN)",
+        rawJson: makeCorrupt((c) => {
+          (
+            (c.stress_scenarios as Array<Record<string, unknown>>)[0]!
+              .assumptions as Record<string, unknown>
+          ).adverse_price_move_pct = "NaN";
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa15",
+        label: "position.closing_action: null",
+        rawJson: makeCorrupt((c) => {
+          (c.position as Record<string, unknown>).closing_action = null;
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa16",
+        label: "position.closing_action missing",
+        rawJson: makeCorrupt((c) => {
+          delete (c.position as Record<string, unknown>).closing_action;
+        }),
+      },
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa17",
+        label: "position.closing_action unsupported string",
+        rawJson: makeCorrupt((c) => {
+          (c.position as Record<string, unknown>).closing_action =
+            "UNSUPPORTED_CLOSE_ACTION";
+        }),
+      },
+    ];
+
+    const legacyV10Id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
+    const seedDb = new DatabaseSync(dbPath);
+    try {
+      const insert = seedDb.prepare(
+        `INSERT INTO perps_assessments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const tc of adversarialCases) {
+        insert.run(
+          tc.id,
+          "2026-12-06T00:00:00.000Z",
+          "SOL",
+          "long",
+          100_000,
+          5,
+          53.96,
+          478289900,
+          "live",
+          100,
+          10.91,
+          109.1,
+          3.71,
+          45,
+          "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+          tc.rawJson,
+        );
+      }
+      insert.run(
+        legacyV10Id,
+        "2026-12-05T00:00:00.000Z",
+        "SOL",
+        "long",
+        100_000,
+        5,
+        53.96,
+        478289900,
+        "live",
+        100,
+        10.91,
+        109.1,
+        3.71,
+        45,
+        "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+        JSON.stringify(legacyV10),
+      );
+    } finally {
+      seedDb.close();
+    }
+
+    const bundle = createMvpServer({
+      dbPath,
+      phoenixClient: client,
+      onServerError: () => {},
+    });
+    await new Promise<void>((r) => bundle.server.listen(0, "127.0.0.1", () => r()));
+    const addr = bundle.server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      for (const tc of adversarialCases) {
+        expect(
+          () => bundle.repository.getPerpsAssessmentById(tc.id),
+          `repo ${tc.label}`,
+        ).toThrow(CorruptedPerpsSnapshotError);
+
+        const resp = await fetch(`${baseUrl}/api/perps/assessments/${tc.id}`);
+        expect(resp.status, `HTTP ${tc.label}`).toBe(422);
+        const bodyText = await resp.text();
+        expect(bodyText).not.toContain("{not-valid-json");
+        expect(bodyText).not.toContain("UNSUPPORTED_CLOSE_ACTION");
+        expect(bodyText).not.toContain("closing_action");
+        expect(bodyText).not.toContain("at ");
+      }
+
+      // Valid legacy v1.0 and current v1.1 records load cleanly (HTTP 200)
+      const v10Resp = await fetch(
+        `${baseUrl}/api/perps/assessments/${legacyV10Id}`,
+      );
+      expect(v10Resp.status).toBe(200);
+      const v10Json = (await v10Resp.json()) as {
+        assessment: { market_context: { symbol: string }; market: { name: string } };
+      };
+      expect(v10Json.assessment.market_context.symbol).toBe("SOL");
+      expect(v10Json.assessment.market.name).toBe("Solana");
+
+      const v11Resp = await fetch(
+        `${baseUrl}/api/perps/assessments/${validV11Saved.saved_id}`,
+      );
+      expect(v11Resp.status).toBe(200);
+
+      // Unrelated SQLite read error must return HTTP 500 (never misclassified as 422)
+      const origGet = bundle.repository.getPerpsAssessmentById.bind(
+        bundle.repository,
+      );
+      bundle.repository.getPerpsAssessmentById = () => {
+        throw new Error("SQLITE_IOERR: simulated disk I/O failure");
+      };
+      try {
+        const ioErrResp = await fetch(
+          `${baseUrl}/api/perps/assessments/${legacyV10Id}`,
+        );
+        expect(ioErrResp.status).toBe(500);
+      } finally {
+        bundle.repository.getPerpsAssessmentById = origGet;
+      }
+    } finally {
+      await bundle.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
