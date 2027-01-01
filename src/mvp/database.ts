@@ -4,6 +4,7 @@ import { basename, dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { SecurityGuardrailError } from "../providers/jupiter.js";
 import type { PerpsExitAssessmentResult } from "../perps/exit-engine.js";
+import { MAX_FILLS_SUMMARY_BYTES } from "../perps/fills-analyzer.js";
 import { PERPS_ASSESSMENT_SCHEMA_VERSION } from "../perps/phoenix.schema.js";
 import {
   MvpAssessmentResultSchema,
@@ -64,6 +65,125 @@ const VALID_FRESHNESS_STATUSES = new Set<string>([
   "stale",
   "unavailable",
 ]);
+
+function isNullableNonNegativeFiniteNumber(value: unknown): value is number | null {
+  return value === null || (isFiniteNumber(value) && value >= 0);
+}
+
+function isNullablePositiveFiniteNumber(value: unknown): value is number | null {
+  return value === null || (isFiniteNumber(value) && value > 0);
+}
+
+function isNullableNonNegativeSafeInteger(value: unknown): value is number | null {
+  return value === null || isNonNegativeSafeInteger(value);
+}
+
+const DANGEROUS_OBJECT_KEYS = new Set<string>([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+const ALLOWED_MARKET_STATS_CONTEXT_KEYS = new Set<string>([
+  "available",
+  "status",
+  "freshness_status",
+  "fetched_at_utc",
+  "stats_timestamp_utc",
+  "oracle_price",
+  "open_interest_base",
+  "open_interest_usd",
+  "day_volume_base",
+  "day_volume_usd",
+  "position_pct_of_open_interest",
+  "position_pct_of_day_volume",
+  "current_market_oi_utilization_pct",
+  "remaining_market_oi_headroom_base",
+  "remaining_market_oi_headroom_usd",
+  "oi_headroom_scope_note",
+  "warning",
+]);
+
+const VALID_DIRECTION_INFERENCE_STATUSES = new Set<string>([
+  "EMPIRICAL_OPPOSITE_SIGN_INFERENCE",
+  "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION",
+  "NONE",
+]);
+
+const ALLOWED_RECENT_FILLS_CONTEXT_KEYS = new Set<string>([
+  "available",
+  "status",
+  "freshness_status",
+  "fetched_at_utc",
+  "sample_limit",
+  "has_more",
+  "raw_fills_count",
+  "discarded_rows_count",
+  "mixed_direction_tx_count",
+  "direction_inference_status",
+  "signed_direction_convention_observed",
+  "sign_convention_note",
+  "window_start_utc",
+  "window_end_utc",
+  "window_span_seconds",
+  "closing_direction_taker_side",
+  "closing_direction_order_count",
+  "opposite_direction_order_count",
+  "market_order_count",
+  "median_market_order_usd",
+  "max_market_order_usd",
+  "total_market_order_volume_usd",
+  "multi_level_sweep_count",
+  "max_observed_intra_tx_sweep_bps",
+  "uncross_crank_fills_count",
+  "uncross_crank_volume_usd",
+  "liquidation_fills_count",
+  "liquidation_volume_usd",
+  "other_instruction_fills_count",
+  "position_vs_max_recent_fill_multiple",
+  "position_vs_median_recent_fill_multiple",
+  "top_recent_sweeps",
+  "disclosure",
+  "warning",
+]);
+
+const ALLOWED_RECENT_FILL_SWEEP_KEYS = new Set<string>([
+  "transaction_signature",
+  "taker_side",
+  "notional_usd",
+  "base_size",
+  "vwap_price",
+  "touch_price",
+  "fill_count",
+  "distinct_price_levels",
+  "intra_tx_sweep_bps",
+  "timestamp_utc",
+]);
+
+function hasOnlyAllowedOwnKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): boolean {
+  const proto = Object.getPrototypeOf(obj);
+  if (proto !== Object.prototype) {
+    return false;
+  }
+  for (const dangerous of DANGEROUS_OBJECT_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(obj, dangerous)) {
+      return false;
+    }
+  }
+  for (const key of Reflect.ownKeys(obj)) {
+    if (
+      typeof key !== "string" ||
+      DANGEROUS_OBJECT_KEYS.has(key) ||
+      !allowed.has(key)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * Runtime structural validator for stored `PerpsExitAssessmentResult` JSON rows
@@ -281,6 +401,209 @@ export function isValidStoredPerpsAssessment(
       !isPlainRecord(mm) ||
       typeof mm.status !== "string" ||
       !isNullableFiniteNumber(mm.estimated_buffer_above_maintenance_usd)
+    ) {
+      return false;
+    }
+  }
+
+  // Optional additive M4 market_stats_context (omitted on v1.0/v1.1/M3 snapshots)
+  if (value.market_stats_context !== undefined) {
+    const msc = value.market_stats_context;
+    if (!isPlainRecord(msc)) return false;
+    if (!hasOnlyAllowedOwnKeys(msc, ALLOWED_MARKET_STATS_CONTEXT_KEYS)) {
+      return false;
+    }
+    if (typeof msc.available !== "boolean") return false;
+    if (msc.status !== "available" && msc.status !== "unavailable") {
+      return false;
+    }
+    if (
+      typeof msc.freshness_status !== "string" ||
+      !VALID_FRESHNESS_STATUSES.has(msc.freshness_status)
+    ) {
+      return false;
+    }
+    if (msc.fetched_at_utc !== null && typeof msc.fetched_at_utc !== "string") {
+      return false;
+    }
+    if (
+      msc.stats_timestamp_utc !== null &&
+      typeof msc.stats_timestamp_utc !== "string"
+    ) {
+      return false;
+    }
+    // Field-specific non-negative / positive numeric validation (M4A-02)
+    if (
+      !isNullablePositiveFiniteNumber(msc.oracle_price) ||
+      !isNullableNonNegativeFiniteNumber(msc.open_interest_base) ||
+      !isNullableNonNegativeFiniteNumber(msc.open_interest_usd) ||
+      !isNullableNonNegativeFiniteNumber(msc.day_volume_base) ||
+      !isNullableNonNegativeFiniteNumber(msc.day_volume_usd) ||
+      !isNullableNonNegativeFiniteNumber(msc.position_pct_of_open_interest) ||
+      !isNullableNonNegativeFiniteNumber(msc.position_pct_of_day_volume) ||
+      !isNullableNonNegativeFiniteNumber(msc.current_market_oi_utilization_pct) ||
+      !isNullableNonNegativeFiniteNumber(msc.remaining_market_oi_headroom_base) ||
+      !isNullableNonNegativeFiniteNumber(msc.remaining_market_oi_headroom_usd)
+    ) {
+      return false;
+    }
+    if (typeof msc.oi_headroom_scope_note !== "string") return false;
+    if (msc.warning !== null && typeof msc.warning !== "string") return false;
+  }
+
+  // Optional additive M4 recent_fills_context (omitted on v1.0/v1.1/M3 snapshots)
+  if (value.recent_fills_context !== undefined) {
+    const rfc = value.recent_fills_context;
+    if (!isPlainRecord(rfc)) return false;
+    // Strict own-key allowlist rejects raw_fills, rawFills, fills, data, __proto__, constructor, prototype, and any unexpected keys
+    if (!hasOnlyAllowedOwnKeys(rfc, ALLOWED_RECENT_FILLS_CONTEXT_KEYS)) {
+      return false;
+    }
+    if (typeof rfc.available !== "boolean") return false;
+    if (
+      rfc.status !== "available" &&
+      rfc.status !== "empty" &&
+      rfc.status !== "unavailable"
+    ) {
+      return false;
+    }
+    if (
+      typeof rfc.freshness_status !== "string" ||
+      !VALID_FRESHNESS_STATUSES.has(rfc.freshness_status)
+    ) {
+      return false;
+    }
+    if (rfc.fetched_at_utc !== null && typeof rfc.fetched_at_utc !== "string") {
+      return false;
+    }
+    if (rfc.sample_limit !== 200) return false;
+    if (rfc.has_more !== null && typeof rfc.has_more !== "boolean") {
+      return false;
+    }
+    if (
+      typeof rfc.direction_inference_status !== "string" ||
+      !VALID_DIRECTION_INFERENCE_STATUSES.has(rfc.direction_inference_status)
+    ) {
+      return false;
+    }
+    const isEmpiricalDirectionInference =
+      rfc.direction_inference_status === "EMPIRICAL_OPPOSITE_SIGN_INFERENCE";
+    if (
+      !isNonNegativeSafeInteger(rfc.raw_fills_count) ||
+      !isNonNegativeSafeInteger(rfc.discarded_rows_count) ||
+      !isNonNegativeSafeInteger(rfc.mixed_direction_tx_count) ||
+      !isNullableNonNegativeSafeInteger(rfc.closing_direction_order_count) ||
+      !isNullableNonNegativeSafeInteger(rfc.opposite_direction_order_count) ||
+      !isNonNegativeSafeInteger(rfc.market_order_count) ||
+      !isNonNegativeSafeInteger(rfc.multi_level_sweep_count) ||
+      !isNonNegativeSafeInteger(rfc.uncross_crank_fills_count) ||
+      !isNonNegativeSafeInteger(rfc.liquidation_fills_count) ||
+      !isNonNegativeSafeInteger(rfc.other_instruction_fills_count)
+    ) {
+      return false;
+    }
+    // Enforce consistency: when direction inference is unavailable/none, directional counts & max sweep bps MUST be null
+    if (
+      !isEmpiricalDirectionInference &&
+      (rfc.closing_direction_order_count !== null ||
+        rfc.opposite_direction_order_count !== null ||
+        rfc.max_observed_intra_tx_sweep_bps !== null)
+    ) {
+      return false;
+    }
+    if (
+      rfc.closing_direction_taker_side !== "taker_sell" &&
+      rfc.closing_direction_taker_side !== "taker_buy"
+    ) {
+      return false;
+    }
+    if (
+      rfc.signed_direction_convention_observed !== "BOTH_SIGNS_OBSERVED" &&
+      rfc.signed_direction_convention_observed !== "NEGATIVE_ONLY" &&
+      rfc.signed_direction_convention_observed !==
+        "POSITIVE_ONLY_UNVERIFIED_SIGN_CONVENTION" &&
+      rfc.signed_direction_convention_observed !== "NONE"
+    ) {
+      return false;
+    }
+    if (typeof rfc.sign_convention_note !== "string") return false;
+    if (
+      (rfc.window_start_utc !== null &&
+        typeof rfc.window_start_utc !== "string") ||
+      (rfc.window_end_utc !== null && typeof rfc.window_end_utc !== "string")
+    ) {
+      return false;
+    }
+    if (
+      rfc.window_span_seconds !== null &&
+      !isNonNegativeSafeInteger(rfc.window_span_seconds)
+    ) {
+      return false;
+    }
+    // Field-specific non-negative validation for volume/sweep/multiple metrics
+    if (
+      !isNullableNonNegativeFiniteNumber(rfc.median_market_order_usd) ||
+      !isNullableNonNegativeFiniteNumber(rfc.max_market_order_usd) ||
+      !isNullableNonNegativeFiniteNumber(rfc.total_market_order_volume_usd) ||
+      !isNullableNonNegativeFiniteNumber(rfc.max_observed_intra_tx_sweep_bps) ||
+      !isNullableNonNegativeFiniteNumber(rfc.uncross_crank_volume_usd) ||
+      !isNullableNonNegativeFiniteNumber(rfc.liquidation_volume_usd) ||
+      !isNullableNonNegativeFiniteNumber(
+        rfc.position_vs_max_recent_fill_multiple,
+      ) ||
+      !isNullableNonNegativeFiniteNumber(
+        rfc.position_vs_median_recent_fill_multiple,
+      )
+    ) {
+      return false;
+    }
+    if (!Array.isArray(rfc.top_recent_sweeps) || rfc.top_recent_sweeps.length > 5) {
+      return false;
+    }
+    for (const sweep of rfc.top_recent_sweeps) {
+      if (
+        !isPlainRecord(sweep) ||
+        !hasOnlyAllowedOwnKeys(sweep, ALLOWED_RECENT_FILL_SWEEP_KEYS) ||
+        !isNonEmptyString(sweep.transaction_signature) ||
+        (sweep.taker_side !== "taker_sell" &&
+          sweep.taker_side !== "taker_buy" &&
+          sweep.taker_side !== "unknown") ||
+        !(isFiniteNumber(sweep.notional_usd) && sweep.notional_usd > 0) ||
+        !(isFiniteNumber(sweep.base_size) && sweep.base_size > 0) ||
+        !(isFiniteNumber(sweep.vwap_price) && sweep.vwap_price > 0) ||
+        !isNullablePositiveFiniteNumber(sweep.touch_price) ||
+        !(isNonNegativeSafeInteger(sweep.fill_count) && sweep.fill_count >= 1) ||
+        !(
+          isNonNegativeSafeInteger(sweep.distinct_price_levels) &&
+          sweep.distinct_price_levels >= 1
+        ) ||
+        !isNullableNonNegativeFiniteNumber(sweep.intra_tx_sweep_bps) ||
+        !isNonEmptyString(sweep.timestamp_utc)
+      ) {
+        return false;
+      }
+      if (
+        !isEmpiricalDirectionInference &&
+        (sweep.taker_side !== "unknown" ||
+          sweep.touch_price !== null ||
+          sweep.intra_tx_sweep_bps !== null)
+      ) {
+        return false;
+      }
+    }
+    if (typeof rfc.disclosure !== "string") return false;
+    if (rfc.warning !== null && typeof rfc.warning !== "string") return false;
+
+    // Enforce strict < 3,072 UTF-8 byte persistence ceiling (M4A-02A)
+    let serializedRfc: string;
+    try {
+      serializedRfc = JSON.stringify(rfc);
+    } catch {
+      return false;
+    }
+    if (
+      typeof serializedRfc !== "string" ||
+      Buffer.byteLength(serializedRfc, "utf-8") >= MAX_FILLS_SUMMARY_BYTES
     ) {
       return false;
     }

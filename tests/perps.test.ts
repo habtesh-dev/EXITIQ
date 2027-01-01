@@ -25,16 +25,30 @@ import {
   PhoenixUpstreamError,
   assertReadOnlyPhoenixEndpoint,
   mapPhoenixMarketToListItem,
+  matchesCanonicalPhoenixSymbol,
   type PhoenixTransport,
 } from "../src/perps/phoenix-client.js";
+import {
+  MAX_FILLS_SUMMARY_BYTES,
+  MAX_TOP_RECENT_SWEEPS,
+  enforceRecentFillsSummaryByteBudget,
+  parseStrictFillDecimal,
+  parseStrictFillTimestampMs,
+  summarizeRecentPhoenixFills,
+  truncateUtf8Safe,
+} from "../src/perps/fills-analyzer.js";
 import {
   MAX_OI_CAP_STRING_LENGTH,
   PERPS_ASSESSMENT_SCHEMA_VERSION,
   PERPS_EXECUTION_DISCLAIMER,
   PERPS_MARGIN_DISCLAIMER,
+  PERPS_OI_HEADROOM_SCOPE_NOTE,
+  PERPS_RECENT_FILLS_DISCLOSURE,
   PERPS_STRESS_DISCLAIMER,
   SLOT_SKEW_WARNING_THRESHOLD,
   PerpsExitAssessmentRequestSchema,
+  PhoenixFillsResponseSchema,
+  PhoenixLatestMarketStatsResponseSchema,
   PhoenixOrderbookResponseSchema,
   computeAggregateDepthUsd,
   computeExactBaseLotsFromNotional,
@@ -45,6 +59,7 @@ import {
   detectOrderbookIntegrity,
   normalizeOrderbookLevels,
   normalizeOrderbookLevelsWithDiagnostics,
+  parseJsSafeUint64TimestampMs,
   parseOpenInterestCapBaseLots,
   roundSchemaMetric,
   safeRoundFinite,
@@ -6388,10 +6403,10 @@ describe("Milestone M2-A: Parallel Phoenix fetches, cross-slot skew, ephemeral e
       inFlight += 1;
       maxConcurrent = Math.max(maxConcurrent, inFlight);
 
-      // Hold all 3 per-symbol requests until all 3 have started concurrently
+      // Hold all 5 per-symbol requests until all 5 have started concurrently
       await new Promise<void>((resolveGate) => {
         gates.push(resolveGate);
-        if (gates.length === 3) {
+        if (gates.length === 5) {
           for (const release of gates) release();
         }
       });
@@ -6412,12 +6427,14 @@ describe("Milestone M2-A: Parallel Phoenix fetches, cross-slot skew, ephemeral e
     const client = new PhoenixPerpsClient({ transport, maxRetries: 0 });
     const snap = await client.getMarketSnapshot("SOL");
 
-    expect(maxConcurrent).toBe(3);
+    expect(maxConcurrent).toBe(5);
     expect(startedPaths).toEqual(
       expect.arrayContaining([
         "/v1/view/orderbook/SOL",
         "/v1/market/SOL/mark-price",
         "/v1/funding/SOL/rates",
+        "/v1/market/SOL/stats/latest",
+        "/v1/trades/SOL/fills",
       ]),
     );
     expect(snap.symbol).toBe("SOL");
@@ -8746,5 +8763,2048 @@ describe("Milestone M3-A: Four-component cost attribution, uniform 1-tick grid d
       repo.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Milestone M4-A: Query-Safe Transport, Live Market Stats & Recent Fills Analysis", () => {
+  const MOCK_M4_MARKETS = [
+    {
+      symbol: "SOL",
+      assetId: 1,
+      marketStatus: "active",
+      metadata: { name: "Solana", assetClass: "crypto" },
+      tickSize: 0.01,
+      baseLotsDecimals: 2,
+      takerFee: 0.00035,
+      makerFee: 0.0001,
+      leverageTiers: [{ maxLeverage: 20, maxSizeBaseLots: 50_000_000 }],
+      riskFactors: {
+        maintenance: 0.5,
+        maintenanceBps: 5000,
+        backstop: 0.25,
+        backstopBps: 2500,
+        highRisk: 0.75,
+        highRiskBps: 7500,
+        upnlBps: 10000,
+      },
+      fundingIntervalSeconds: 3600,
+      fundingPeriodSeconds: 28800,
+      openInterestCapBaseLots: "5000000", // 50,000 SOL (5,000,000 / 10^2)
+    },
+    {
+      symbol: "JUP",
+      assetId: 2,
+      marketStatus: "active",
+      metadata: { name: "Jupiter", assetClass: "crypto" },
+      tickSize: 0.0001,
+      baseLotsDecimals: 0,
+      takerFee: 0.00035,
+      makerFee: 0.0001,
+      leverageTiers: [{ maxLeverage: 10, maxSizeBaseLots: 6_572_030 }],
+      riskFactors: {
+        maintenance: 0.5,
+        maintenanceBps: 5000,
+        backstop: 0.25,
+        backstopBps: 2500,
+        highRisk: 0.75,
+        highRiskBps: 7500,
+        upnlBps: 10000,
+      },
+      fundingIntervalSeconds: 3600,
+      fundingPeriodSeconds: 28800,
+      openInterestCapBaseLots: "6572030", // 6,572,030 JUP (dec=0)
+    },
+    {
+      symbol: "kBONK",
+      assetId: 3,
+      marketStatus: "active",
+      metadata: { name: "1000BONK", assetClass: "crypto" },
+      tickSize: 0.00001,
+      baseLotsDecimals: -2,
+      takerFee: 0.00035,
+      makerFee: 0.0001,
+      leverageTiers: [{ maxLeverage: 10, maxSizeBaseLots: 14_349_261 }],
+      riskFactors: {
+        maintenance: 0.5,
+        maintenanceBps: 5000,
+        backstop: 0.25,
+        backstopBps: 2500,
+        highRisk: 0.75,
+        highRiskBps: 7500,
+        upnlBps: 10000,
+      },
+      fundingIntervalSeconds: 3600,
+      fundingPeriodSeconds: 28800,
+      openInterestCapBaseLots: "14349261", // 1,434,926,100 kBONK (dec=-2)
+    },
+  ];
+
+  const MOCK_SOL_STATS_PAYLOAD = {
+    symbol: "SOL-PERP",
+    timestamp_ms: "1735747200000",
+    mark_price: 100.0,
+    oracle_price: 99.95,
+    prev_day_mark_price: 96.0,
+    open_interest: 12500.5, // human SOL units (NOT scaled by baseLotsDecimals=2!)
+    day_volume_usd: 25_000_000.0,
+    day_volume_base: 250_000.0,
+    current_funding_rate: 0.0000125,
+    eight_hour_funding_rate: 0.0001,
+    annualized_funding_rate: 0.1095,
+    circulating_supply: 480_000_000,
+    market_cap: null,
+  };
+
+  const MOCK_JUP_STATS_PAYLOAD = {
+    symbol: "JUP",
+    timestamp_ms: "1735747205000",
+    mark_price: 0.5,
+    oracle_price: 0.4998,
+    prev_day_mark_price: 0.48,
+    open_interest: 1_314_406, // 20% of 6,572,030 JUP cap
+    day_volume_usd: 1_000_000,
+    day_volume_base: 2_000_000,
+    current_funding_rate: 0.00002,
+    eight_hour_funding_rate: 0.00016,
+    annualized_funding_rate: 0.1752,
+  };
+
+  const MOCK_SOL_FILLS_PAYLOAD = {
+    data: [
+      // Multi-fill taker sell (long close) across 2 prices in txSigSell1:
+      // 100 SOL @ 100.00 ($10,000) + 100 SOL @ 99.80 ($9,980) -> total 200 SOL, $19,980, VWAP = 99.90
+      // touch = max(100, 99.8) = 100.00 -> sweep = (100 - 99.9)/100 * 10000 = 10.00 bps
+      {
+        marketSymbol: "SOL-PERP",
+        baseQty: "-100.0",
+        quoteQty: "9980.0",
+        price: "99.80",
+        timestamp: "2026-12-31T12:05:00Z",
+        transactionSignature: "txSigSell1",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL-PERP",
+        baseQty: "-100.0",
+        quoteQty: "10000.0",
+        price: "100.00",
+        timestamp: "2026-12-31T12:05:00Z",
+        transactionSignature: "txSigSell1",
+        instructionType: "PlaceMarketOrder",
+      },
+      // Multi-fill taker buy (short cover) across 2 prices in txSigBuy1:
+      // 50 SOL @ 100.10 ($5,005) + 50 SOL @ 100.30 ($5,015) -> total 100 SOL, $10,020, VWAP = 100.20
+      // touch = min(100.10, 100.30) = 100.10 -> sweep = (100.20 - 100.10)/100.10 * 10000 = 9.99 bps
+      {
+        marketSymbol: "SOL-PERP",
+        baseQty: "50.0",
+        quoteQty: "-5015.0",
+        price: "100.30",
+        timestamp: "2026-12-31T12:03:00Z",
+        transactionSignature: "txSigBuy1",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL-PERP",
+        baseQty: "50.0",
+        quoteQty: "-5005.0",
+        price: "100.10",
+        timestamp: "2026-12-31T12:03:00Z",
+        transactionSignature: "txSigBuy1",
+        instructionType: "PlaceMarketOrder",
+      },
+      // Segregated non-PlaceMarketOrder instructions
+      {
+        marketSymbol: "SOL-PERP",
+        baseQty: "-500.0",
+        quoteQty: "50000.0",
+        price: "100.00",
+        timestamp: "2026-12-31T12:02:00Z",
+        transactionSignature: "txSigCrank1",
+        instructionType: "UncrossCrank",
+      },
+      {
+        marketSymbol: "SOL-PERP",
+        baseQty: "-1000.0",
+        quoteQty: "99500.0",
+        price: "99.50",
+        timestamp: "2026-12-31T12:01:00Z",
+        transactionSignature: "txSigLiq1",
+        instructionType: "LiquidateViaMarketOrder",
+      },
+      {
+        marketSymbol: "SOL-PERP",
+        baseQty: "20.0",
+        quoteQty: "-2000.0",
+        price: "100.00",
+        timestamp: "2026-12-31T12:00:00Z",
+        transactionSignature: "txSigUnknown1",
+        instructionType: "ExecuteConditionalOrders",
+      },
+    ],
+    hasMore: true,
+    nextCursor: "eyJzbG90IjozODI5MTA0NDV9",
+    prevCursor: null,
+  };
+
+  it("validates official OpenAPI REST schemas for stats/latest and trades/fills + timestamp boundaries", () => {
+    const parsedSol = PhoenixLatestMarketStatsResponseSchema.parse(
+      MOCK_SOL_STATS_PAYLOAD,
+    );
+    expect(parsedSol.open_interest).toBe(12500.5);
+    expect(parsedSol.circulating_supply).toBe(480_000_000);
+    expect(parsedSol.market_cap).toBeNull();
+
+    const parsedJup = PhoenixLatestMarketStatsResponseSchema.parse(
+      MOCK_JUP_STATS_PAYLOAD,
+    );
+    expect(parsedJup.circulating_supply).toBeUndefined();
+    expect(parsedJup.market_cap).toBeUndefined();
+
+    // Reject camelCase or stringified numbers on stats/latest
+    expect(() =>
+      PhoenixLatestMarketStatsResponseSchema.parse({
+        ...MOCK_SOL_STATS_PAYLOAD,
+        open_interest: "12500.5",
+      }),
+    ).toThrow();
+    expect(() =>
+      PhoenixLatestMarketStatsResponseSchema.parse({
+        ...MOCK_SOL_STATS_PAYLOAD,
+        timestamp_ms: 1735747200000,
+      }),
+    ).toThrow();
+
+    // JsSafeU64 timestamp boundaries
+    expect(parseJsSafeUint64TimestampMs("0")).toEqual({
+      timestamp_ms: 0,
+      timestamp_utc: "1970-01-01T00:00:00.000Z",
+    });
+    expect(parseJsSafeUint64TimestampMs("1735747200000")).toEqual({
+      timestamp_ms: 1735747200000,
+      timestamp_utc: "2025-01-01T16:00:00.000Z",
+    });
+    expect(parseJsSafeUint64TimestampMs("18446744073709551615")).toBeNull(); // exceeds Date/MAX_SAFE_INTEGER
+    expect(parseJsSafeUint64TimestampMs("8640000000000001")).toBeNull(); // exceeds JS Date max
+    expect(parseJsSafeUint64TimestampMs("-100")).toBeNull();
+    expect(parseJsSafeUint64TimestampMs("")).toBeNull();
+
+    // FillsResponse exact envelope and open-ended instructionType
+    const parsedFills = PhoenixFillsResponseSchema.parse(MOCK_SOL_FILLS_PAYLOAD);
+    expect(parsedFills.data).toHaveLength(7);
+    expect(parsedFills.hasMore).toBe(true);
+    expect(parsedFills.nextCursor).toBe("eyJzbG90IjozODI5MTA0NDV9");
+    expect(parsedFills.prevCursor).toBeNull();
+
+    // Reject WebSocket-style { fills: [...] } envelope
+    expect(() =>
+      PhoenixFillsResponseSchema.parse({
+        symbol: "SOL",
+        fills: MOCK_SOL_FILLS_PAYLOAD.data,
+      }),
+    ).toThrow();
+  });
+
+  it("fills-analyzer: strict decimal/timestamp parsing, tx grouping, order-independence, mixed-sign safety, segregation, 5-sweep cap, and <3KB budget", () => {
+    // 1. Strict decimal and timestamp parser rejections
+    for (const badDec of [
+      "",
+      " ",
+      " 10.5",
+      "10.5 ",
+      "NaN",
+      "Infinity",
+      "-Infinity",
+      "0x10",
+      "1_000",
+      "abc",
+      null,
+      undefined,
+      true,
+      false,
+      123,
+      {},
+      [],
+    ]) {
+      expect(parseStrictFillDecimal(badDec)).toBeNull();
+    }
+    expect(parseStrictFillDecimal("-12.345")).toBe(-12.345);
+    expect(parseStrictFillDecimal("1.5e-6")).toBe(1.5e-6);
+
+    expect(parseStrictFillTimestampMs("2026-12-31T12:05:00Z")).not.toBeNull();
+    expect(parseStrictFillTimestampMs("2026-02-30T00:00:00Z")).toBeNull(); // invalid calendar date
+    expect(parseStrictFillTimestampMs("2026-12-31 12:05:00")).toBeNull();
+    expect(parseStrictFillTimestampMs("1735747200000")).toBeNull();
+    expect(parseStrictFillTimestampMs("")).toBeNull();
+
+    // 2. Order independence: newest-first vs oldest-first produce identical analytics
+    const summaryDesc = summarizeRecentPhoenixFills(MOCK_SOL_FILLS_PAYLOAD.data, {
+      hasMore: true,
+    });
+    const summaryAsc = summarizeRecentPhoenixFills(
+      [...MOCK_SOL_FILLS_PAYLOAD.data].reverse(),
+      { hasMore: true },
+    );
+
+    expect(summaryDesc).toEqual(summaryAsc);
+    expect(summaryDesc.available).toBe(true);
+    expect(summaryDesc.status).toBe("available");
+    expect(summaryDesc.raw_fills_count).toBe(7);
+    expect(summaryDesc.discarded_rows_count).toBe(0);
+    expect(summaryDesc.mixed_direction_tx_count).toBe(0);
+    expect(summaryDesc.signed_direction_convention_observed).toBe(
+      "BOTH_SIGNS_OBSERVED",
+    );
+    expect(summaryDesc.window_start_utc).toBe("2026-12-31T12:00:00.000Z");
+    expect(summaryDesc.window_end_utc).toBe("2026-12-31T12:05:00.000Z");
+    expect(summaryDesc.window_span_seconds).toBe(300);
+
+    // PlaceMarketOrder aggregates strictly exclude UncrossCrank ($50k) & Liquidation ($99.5k)
+    expect(summaryDesc.market_order_count).toBe(2);
+    expect(summaryDesc.taker_sell_order_count).toBe(1);
+    expect(summaryDesc.taker_buy_order_count).toBe(1);
+    expect(summaryDesc.max_market_order_usd).toBe(19980);
+    expect(summaryDesc.median_market_order_usd).toBe(15000); // (10020 + 19980) / 2
+    expect(summaryDesc.total_market_order_volume_usd).toBe(30000);
+    expect(summaryDesc.multi_level_sweep_count).toBe(2);
+    expect(summaryDesc.max_observed_intra_tx_sweep_bps).toBe(10);
+
+    // Exact VWAP and touch price checks
+    const sellSweep = summaryDesc.top_recent_sweeps[0]!;
+    expect(sellSweep.transaction_signature).toBe("txSigSell1");
+    expect(sellSweep.taker_side).toBe("taker_sell");
+    expect(sellSweep.vwap_price).toBe(99.9);
+    expect(sellSweep.touch_price).toBe(100);
+    expect(sellSweep.intra_tx_sweep_bps).toBe(10);
+    expect(sellSweep.fill_count).toBe(2);
+    expect(sellSweep.distinct_price_levels).toBe(2);
+
+    const buySweep = summaryDesc.top_recent_sweeps[1]!;
+    expect(buySweep.transaction_signature).toBe("txSigBuy1");
+    expect(buySweep.taker_side).toBe("taker_buy");
+    expect(buySweep.vwap_price).toBe(100.2);
+    expect(buySweep.touch_price).toBe(100.1);
+    expect(buySweep.intra_tx_sweep_bps).toBe(9.99);
+
+    // Segregated counts & volumes
+    expect(summaryDesc.uncross_crank_fills_count).toBe(1);
+    expect(summaryDesc.uncross_crank_volume_usd).toBe(50000);
+    expect(summaryDesc.liquidation_fills_count).toBe(1);
+    expect(summaryDesc.liquidation_volume_usd).toBe(99500);
+    expect(summaryDesc.other_instruction_fills_count).toBe(1);
+    expect(summaryDesc.disclosure).toBe(PERPS_RECENT_FILLS_DISCLOSURE);
+
+    // 3. Opposite directions inside one transactionSignature are NEVER netted together
+    const mixedSummary = summarizeRecentPhoenixFills([
+      {
+        marketSymbol: "SOL",
+        baseQty: "-10",
+        quoteQty: "1000",
+        price: "100",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "txMixed1",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "10",
+        quoteQty: "-1020",
+        price: "102",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "txMixed1",
+        instructionType: "PlaceMarketOrder",
+      },
+    ]);
+    expect(mixedSummary.mixed_direction_tx_count).toBe(1);
+    expect(mixedSummary.market_order_count).toBe(2);
+    expect(mixedSummary.taker_sell_order_count).toBe(1);
+    expect(mixedSummary.taker_buy_order_count).toBe(1);
+    expect(mixedSummary.total_market_order_volume_usd).toBe(2020);
+    expect(mixedSummary.max_market_order_usd).toBe(1020);
+
+    // 4. Positive-only (unsigned or buy-only) sample explicitly flags unverified sign convention
+    const positiveOnly = summarizeRecentPhoenixFills([
+      {
+        marketSymbol: "SOL",
+        baseQty: "10",
+        quoteQty: "1000",
+        price: "100",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "txPos1",
+        instructionType: "PlaceMarketOrder",
+      },
+    ]);
+    expect(positiveOnly.signed_direction_convention_observed).toBe(
+      "POSITIVE_ONLY_UNVERIFIED_SIGN_CONVENTION",
+    );
+    expect(positiveOnly.sign_convention_note).toContain("OpenAPI");
+
+    // 5. Malformed rows are discarded cleanly
+    const withMalformed = summarizeRecentPhoenixFills([
+      {
+        marketSymbol: "SOL",
+        baseQty: "0",
+        quoteQty: "100",
+        price: "100",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "badZeroBase",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "10",
+        quoteQty: "0",
+        price: "100",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "badZeroQuote",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "10",
+        quoteQty: "1000",
+        price: "-5",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "badNegPrice",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "10",
+        quoteQty: "1000",
+        price: "100",
+        timestamp: "2026-02-30T12:10:00Z",
+        transactionSignature: "badDate",
+        instructionType: "PlaceMarketOrder",
+      },
+      null,
+    ]);
+    expect(withMalformed.discarded_rows_count).toBe(5);
+    expect(withMalformed.status).toBe("empty");
+    expect(withMalformed.market_order_count).toBe(0);
+    expect(withMalformed.median_market_order_usd).toBeNull();
+
+    // 6. Empty feed returns available=true, status="empty"
+    const emptySummary = summarizeRecentPhoenixFills([], { hasMore: false });
+    expect(emptySummary.available).toBe(true);
+    expect(emptySummary.status).toBe("empty");
+    expect(emptySummary.market_order_count).toBe(0);
+    expect(emptySummary.median_market_order_usd).toBeNull();
+    expect(emptySummary.max_market_order_usd).toBeNull();
+    expect(emptySummary.top_recent_sweeps).toEqual([]);
+
+    // 7. 200 raw fills with 20 distinct multi-level sweeps -> capped at 5 sweeps and < 3 KB
+    const bulkFills = [];
+    for (let i = 0; i < 100; i++) {
+      const sig = `${"5".repeat(60)}${String(i).padStart(4, "0")}`;
+      const ts = new Date(Date.UTC(2026, 11, 31, 12, 0, i % 60)).toISOString();
+      bulkFills.push(
+        {
+          marketSymbol: "SOL-PERP",
+          baseQty: "-10",
+          quoteQty: "1000",
+          price: "100.00",
+          timestamp: ts,
+          transactionSignature: sig,
+          instructionType: "PlaceMarketOrder",
+        },
+        {
+          marketSymbol: "SOL-PERP",
+          baseQty: "-10",
+          quoteQty: "995",
+          price: "99.50",
+          timestamp: ts,
+          transactionSignature: sig,
+          instructionType: "PlaceMarketOrder",
+        },
+      );
+    }
+    const bulkSummary = summarizeRecentPhoenixFills(bulkFills, {
+      hasMore: true,
+    });
+    expect(bulkSummary.raw_fills_count).toBe(200);
+    expect(bulkSummary.multi_level_sweep_count).toBe(100);
+    expect(bulkSummary.top_recent_sweeps.length).toBeLessThanOrEqual(
+      MAX_TOP_RECENT_SWEEPS,
+    );
+    const serialized = JSON.stringify(bulkSummary);
+    expect(Buffer.byteLength(serialized, "utf-8")).toBeLessThan(
+      MAX_FILLS_SUMMARY_BYTES,
+    );
+    expect("data" in bulkSummary).toBe(false);
+    expect("raw_fills" in bulkSummary).toBe(false);
+  });
+
+  it("integrates 5-way concurrent fetch, SOL/JUP/kBONK human base-unit OI math, non-fatal 404/503 degradation, warm stale fallback, and bounded symbol-only caches", async () => {
+    let clock = 1_735_747_200_000;
+    let statsBehavior: "ok" | "404" | "503" | "mismatch" | "overflow" | "zero" =
+      "ok";
+    let fillsBehavior: "ok" | "503" | "empty" = "ok";
+    const capturedQueries: string[] = [];
+
+    const transport: PhoenixTransport = async (url) => {
+      capturedQueries.push(`${url.pathname}${url.search}`);
+      const p = url.pathname;
+      if (p === "/v1/view/exchange/markets") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_M4_MARKETS) };
+      }
+      if (p === "/v1/view/orderbook/SOL") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_000,
+            symbol: "SOL",
+            bids: [[99.95, 500], [99.9, 1000]],
+            asks: [[100.05, 500], [100.1, 1000]],
+          }),
+        };
+      }
+      if (p === "/v1/market/SOL/mark-price") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_002,
+            symbol: "SOL",
+            markPrice: { price: 100.0, slot: 400_000_002 },
+          }),
+        };
+      }
+      if (p === "/v1/funding/SOL/rates") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            symbol: "SOL",
+            rates: [{ timestamp: 1735747000, fundingRatePercentage: "0.0012" }],
+          }),
+        };
+      }
+      if (p === "/v1/market/SOL/stats/latest") {
+        if (statsBehavior === "404") {
+          return { status: 404, bodyText: JSON.stringify({ error: "not ready" }) };
+        }
+        if (statsBehavior === "503") {
+          return {
+            status: 503,
+            bodyText: JSON.stringify({ error: "stats unavailable" }),
+          };
+        }
+        if (statsBehavior === "mismatch") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              ...MOCK_SOL_STATS_PAYLOAD,
+              symbol: "BTC-PERP",
+            }),
+          };
+        }
+        if (statsBehavior === "zero") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              ...MOCK_SOL_STATS_PAYLOAD,
+              open_interest: 0,
+              day_volume_usd: 0,
+            }),
+          };
+        }
+        if (statsBehavior === "overflow") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              ...MOCK_SOL_STATS_PAYLOAD,
+              open_interest: 1e308,
+            }),
+          };
+        }
+        return { status: 200, bodyText: JSON.stringify(MOCK_SOL_STATS_PAYLOAD) };
+      }
+      if (p === "/v1/trades/SOL/fills") {
+        expect(url.search).toBe("?limit=200");
+        if (fillsBehavior === "503") {
+          return { status: 503, bodyText: JSON.stringify({ error: "fills down" }) };
+        }
+        if (fillsBehavior === "empty") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({ data: [], hasMore: false }),
+          };
+        }
+        return { status: 200, bodyText: JSON.stringify(MOCK_SOL_FILLS_PAYLOAD) };
+      }
+      if (p === "/v1/view/orderbook/JUP") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_010,
+            symbol: "JUP",
+            bids: [[0.4995, 200_000]],
+            asks: [[0.5005, 200_000]],
+          }),
+        };
+      }
+      if (p === "/v1/market/JUP/mark-price") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_010,
+            symbol: "JUP",
+            markPrice: { price: 0.5, slot: 400_000_010 },
+          }),
+        };
+      }
+      if (p === "/v1/funding/JUP/rates") {
+        return { status: 200, bodyText: JSON.stringify({ symbol: "JUP", rates: [] }) };
+      }
+      if (p === "/v1/market/JUP/stats/latest") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_JUP_STATS_PAYLOAD) };
+      }
+      if (p === "/v1/trades/JUP/fills") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({ data: [], hasMore: false }),
+        };
+      }
+      if (p === "/v1/view/orderbook/kBONK") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_020,
+            symbol: "kBONK",
+            bids: [[0.01, 50_000_000]],
+            asks: [[0.0101, 50_000_000]],
+          }),
+        };
+      }
+      if (p === "/v1/market/kBONK/mark-price") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_020,
+            symbol: "kBONK",
+            markPrice: { price: 0.01, slot: 400_000_020 },
+          }),
+        };
+      }
+      if (p === "/v1/funding/kBONK/rates") {
+        return { status: 200, bodyText: JSON.stringify({ symbol: "kBONK", rates: [] }) };
+      }
+      if (p === "/v1/market/kBONK/stats/latest") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            ...MOCK_JUP_STATS_PAYLOAD,
+            symbol: "kBONK",
+            mark_price: 0.01,
+            oracle_price: 0.01,
+            open_interest: 2_000_000_000, // exceeds 1,434,926,100 kBONK cap -> headroom clamps to 0
+          }),
+        };
+      }
+      if (p === "/v1/trades/kBONK/fills") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({ data: [], hasMore: false }),
+        };
+      }
+      return { status: 404, bodyText: JSON.stringify({ error: "not found" }) };
+    };
+
+    const client = new PhoenixPerpsClient({
+      transport,
+      nowMs: () => clock,
+      maxRetries: 0,
+      maxSymbolCacheEntries: 2, // test bounded FIFO eviction
+    });
+
+    // 1. SOL live stats ("SOL-PERP" matches "SOL") + fills + engine context
+    const solSnap = await client.getMarketSnapshot("SOL");
+    expect(solSnap.data_freshness.slot_skew).toBe(2); // strictly orderbook vs mark-price only
+    expect(solSnap.data_freshness.endpoints_queried).toEqual([
+      "/v1/view/exchange/markets",
+      "/v1/view/orderbook/SOL",
+      "/v1/market/SOL/mark-price",
+      "/v1/funding/SOL/rates",
+      "/v1/market/SOL/stats/latest",
+      "/v1/trades/SOL/fills?limit=200",
+    ]);
+    expect(solSnap.market_stats?.available).toBe(true);
+    expect(solSnap.market_stats?.open_interest_base).toBe(12500.5); // human SOL, NOT 125.005
+    expect(solSnap.market_stats?.open_interest_usd).toBe(1_250_050);
+
+    const solAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      solSnap,
+    );
+    const msc = solAssess.market_stats_context!;
+    expect(msc.available).toBe(true);
+    expect(msc.oracle_price).toBe(99.95);
+    expect(msc.open_interest_base).toBe(12500.5);
+    expect(msc.open_interest_usd).toBe(1_250_050);
+    // Position is 1,000 SOL vs 12,500.5 SOL OI -> 8.00%
+    expect(msc.position_pct_of_open_interest).toBe(8);
+    // $100k vs $25M 24h volume -> 0.4%
+    expect(msc.position_pct_of_day_volume).toBe(0.4);
+    // Cap is 5,000,000 lots @ dec=2 = 50,000 SOL -> utilization = 12500.5 / 50000 = 25.00%
+    expect(msc.current_market_oi_utilization_pct).toBe(25);
+    // Remaining market-wide headroom = 50,000 - 12,500.5 = 37,499.5 SOL ($3,749,950)
+    expect(msc.remaining_market_oi_headroom_base).toBe(37499.5);
+    expect(msc.remaining_market_oi_headroom_usd).toBe(3_749_950);
+    expect(msc.oi_headroom_scope_note).toBe(PERPS_OI_HEADROOM_SCOPE_NOTE);
+
+    const rfc = solAssess.recent_fills_context!;
+    expect(rfc.available).toBe(true);
+    expect(rfc.status).toBe("available");
+    expect(rfc.closing_direction_taker_side).toBe("taker_sell");
+    expect(rfc.closing_direction_order_count).toBe(1);
+    expect(rfc.opposite_direction_order_count).toBe(1);
+    expect(rfc.position_vs_max_recent_fill_multiple).toBe(5.01); // 100000 / 19980
+    expect(rfc.position_vs_median_recent_fill_multiple).toBe(6.67); // 100000 / 15000
+    expect(rfc.disclosure).toBe(PERPS_RECENT_FILLS_DISCLOSURE);
+
+    // 2. Warm stale-cache fallback when stats and fills fail after TTL expiry
+    clock += 20_000; // past 15s stats/fills TTL
+    statsBehavior = "503";
+    fillsBehavior = "503";
+    const staleSnap = await client.getMarketSnapshot("SOL");
+    expect(staleSnap.market_stats?.available).toBe(true);
+    expect(staleSnap.market_stats?.freshness_status).toBe("stale");
+    expect(staleSnap.market_stats?.warning).toContain("stale");
+    expect(staleSnap.recent_fills?.available).toBe(true);
+    expect(staleSnap.recent_fills?.freshness_status).toBe("stale");
+    expect(staleSnap.recent_fills?.warning).toContain("stale");
+    // Core snapshot freshness & slot_skew remain unaffected by optional feed staleness
+    expect(staleSnap.data_freshness.freshness_status).toBe("live");
+    expect(staleSnap.data_freshness.slot_skew).toBe(2);
+
+    // 3. JUP & kBONK verify human base units, negative decimals, clamped headroom, and bounded cache cardinality (max=2)
+    const jupSnap = await client.getMarketSnapshot("JUP");
+    const jupAssess = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "short", notional_usd: 50_000, leverage: 5 },
+      jupSnap,
+    );
+    expect(jupAssess.market_stats_context?.current_market_oi_utilization_pct).toBe(20);
+    expect(jupAssess.market_stats_context?.remaining_market_oi_headroom_base).toBe(
+      5_257_624,
+    );
+    expect(jupAssess.recent_fills_context?.status).toBe("empty");
+    expect(jupAssess.recent_fills_context?.position_vs_max_recent_fill_multiple).toBeNull();
+
+    const bonkSnap = await client.getMarketSnapshot("kBONK");
+    const bonkAssess = evaluatePerpsExitResilience(
+      { symbol: "kBONK", side: "long", notional_usd: 10_000, leverage: 2 },
+      bonkSnap,
+    );
+    // open_interest (2B kBONK) > cap (1.4349261B kBONK) -> remaining headroom clamped to 0
+    expect(bonkAssess.market_stats_context?.remaining_market_oi_headroom_base).toBe(0);
+    expect(bonkAssess.market_stats_context?.remaining_market_oi_headroom_usd).toBe(0);
+
+    const cacheDiag = client.getCacheDiagnostics();
+    expect(cacheDiag.statsSize).toBe(2); // SOL evicted FIFO when kBONK entered
+    expect(cacheDiag.fillsSize).toBe(2);
+    expect(cacheDiag.statsKeys).toEqual(["JUP", "kBONK"]);
+    expect(cacheDiag.fillsKeys).toEqual(["JUP", "kBONK"]);
+    for (const k of [...cacheDiag.statsKeys, ...cacheDiag.fillsKeys]) {
+      expect(k).not.toContain("?");
+      expect(k).not.toContain("/");
+    }
+
+    // 4. Cold 404, symbol mismatch, zero denominators, and overflow safety
+    const coldClient = new PhoenixPerpsClient({
+      transport,
+      nowMs: () => clock,
+      maxRetries: 0,
+    });
+    statsBehavior = "404";
+    fillsBehavior = "503";
+    const coldFailSnap = await coldClient.getMarketSnapshot("SOL");
+    expect(coldFailSnap.market_stats?.available).toBe(false);
+    expect(coldFailSnap.market_stats?.status).toBe("unavailable");
+    expect(coldFailSnap.recent_fills?.available).toBe(false);
+    expect(coldFailSnap.recent_fills?.status).toBe("unavailable");
+
+    const mismatchClient = new PhoenixPerpsClient({ transport, maxRetries: 0 });
+    statsBehavior = "mismatch";
+    fillsBehavior = "empty";
+    const mismatchSnap = await mismatchClient.getMarketSnapshot("SOL");
+    expect(mismatchSnap.market_stats?.available).toBe(false);
+    expect(mismatchSnap.market_stats?.warning).toContain("mismatch");
+
+    const zeroClient = new PhoenixPerpsClient({ transport, maxRetries: 0 });
+    statsBehavior = "zero";
+    const zeroSnap = await zeroClient.getMarketSnapshot("SOL");
+    const zeroAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 2 },
+      zeroSnap,
+    );
+    expect(zeroAssess.market_stats_context?.open_interest_base).toBe(0);
+    expect(zeroAssess.market_stats_context?.position_pct_of_open_interest).toBeNull();
+    expect(zeroAssess.market_stats_context?.position_pct_of_day_volume).toBeNull();
+
+    const overflowClient = new PhoenixPerpsClient({ transport, maxRetries: 0 });
+    statsBehavior = "overflow";
+    const overflowSnap = await overflowClient.getMarketSnapshot("SOL");
+    expect(overflowSnap.market_stats?.open_interest_usd).toBeNull();
+    const overflowAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 2 },
+      overflowSnap,
+    );
+    expect(overflowAssess.market_stats_context?.open_interest_usd).toBeNull();
+    expect(
+      overflowAssess.market_stats_context?.remaining_market_oi_headroom_base,
+    ).toBe(0);
+    expect(capturedQueries).toContain("/v1/trades/SOL/fills?limit=200");
+  });
+
+  it("preserves SQLite schema v3 backward compatibility and rejects malformed optional M4 assessment sub-objects", () => {
+    expect(CURRENT_SQLITE_SCHEMA_VERSION).toBe(3);
+
+    // Pre-M4 snapshot (no market_stats / recent_fills) must NOT fabricate M4 context fields
+    const preM4Snap: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 20,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 1,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        tick_size: 0.01,
+        market_pubkey: null,
+        slot: 400_000_000,
+      },
+      mark_price: 100,
+      mark_price_slot: 400_000_000,
+      orderbook_slot: 400_000_000,
+      best_bid: 99.95,
+      best_ask: 100.05,
+      mid_price: 100,
+      spread_bps: 10,
+      bids: [[99.95, 500]],
+      asks: [[100.05, 500]],
+      total_bid_depth_usd: 49975,
+      total_ask_depth_usd: 50025,
+      bid_levels_count: 1,
+      ask_levels_count: 1,
+      funding: {
+        available: false,
+        latest_rate_pct_per_interval: null,
+        annualized_rate_pct_est: null,
+        latest_timestamp_utc: null,
+        interval_seconds: 3600,
+        sample_count: 0,
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: 20,
+        initial_margin_rate_pct: 5,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 2.5,
+        cancel_order_factor_bps: null,
+        backstop_factor_bps: null,
+        high_risk_factor_bps: null,
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.0001,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-31T12:00:00.000Z",
+        age_seconds: 0,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [],
+      },
+    };
+
+    const preM4Assess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      preM4Snap,
+    );
+    expect(preM4Assess.market_stats_context).toBeUndefined();
+    expect(preM4Assess.recent_fills_context).toBeUndefined();
+    expect(isValidStoredPerpsAssessment(preM4Assess)).toBe(true);
+
+    // M4 assessment round-trips cleanly through SQLite v3
+    const m4Snap: PerpsMarketSnapshot = {
+      ...preM4Snap,
+      market_stats: {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+        fetched_at_utc: "2026-12-31T12:05:00.000Z",
+        stats_timestamp_ms: 1735747200000,
+        stats_timestamp_utc: "2025-01-01T16:00:00.000Z",
+        upstream_symbol: "SOL-PERP",
+        mark_price: 100,
+        oracle_price: 99.95,
+        prev_day_mark_price: 96,
+        open_interest_base: 12500.5,
+        open_interest_usd: 1250050,
+        day_volume_base: 250000,
+        day_volume_usd: 25000000,
+        current_funding_rate: 0.0000125,
+        eight_hour_funding_rate: 0.0001,
+        annualized_funding_rate: 0.1095,
+        circulating_supply: null,
+        market_cap: null,
+        warning: null,
+      },
+      recent_fills: summarizeRecentPhoenixFills(MOCK_SOL_FILLS_PAYLOAD.data, {
+        hasMore: true,
+        fetchedAtUtc: "2026-12-31T12:05:00.000Z",
+      }),
+    };
+    const m4Assess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      m4Snap,
+    );
+    expect(isValidStoredPerpsAssessment(m4Assess)).toBe(true);
+
+    // Reject malformed optional M4 sub-objects
+    expect(
+      isValidStoredPerpsAssessment({
+        ...m4Assess,
+        market_stats_context: {
+          ...m4Assess.market_stats_context!,
+          open_interest_base: Number.NaN,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...m4Assess,
+        market_stats_context: "corrupt",
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...m4Assess,
+        recent_fills_context: {
+          ...m4Assess.recent_fills_context!,
+          raw_fills: MOCK_SOL_FILLS_PAYLOAD.data,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...m4Assess,
+        recent_fills_context: {
+          ...m4Assess.recent_fills_context!,
+          top_recent_sweeps: new Array(6).fill(
+            m4Assess.recent_fills_context!.top_recent_sweeps[0],
+          ),
+        },
+      }),
+    ).toBe(false);
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-m4a-sqlite-"));
+    const dbPath = join(tmpDir, "m4a.sqlite");
+    const repo = new MvpAssessmentRepository(dbPath);
+    try {
+      const savedPre = repo.savePerpsAssessment(preM4Assess);
+      const loadedPre = repo.getPerpsAssessmentById(savedPre.saved_id);
+      expect(loadedPre?.assessment.market_stats_context).toBeUndefined();
+
+      const savedM4 = repo.savePerpsAssessment(m4Assess);
+      const loadedM4 = repo.getPerpsAssessmentById(savedM4.saved_id);
+      expect(loadedM4?.assessment.market_stats_context?.open_interest_base).toBe(
+        12500.5,
+      );
+      expect(loadedM4?.assessment.recent_fills_context?.market_order_count).toBe(
+        2,
+      );
+    } finally {
+      repo.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("M4A-01 / ACC-01: uses explicit non-overclaiming direction_inference_status and preserves null/unknown direction across engine and SQLite persistence", () => {
+    // 1. Positive-only unsigned multi-level sweep feed
+    const positiveOnlyFills = [
+      {
+        marketSymbol: "SOL",
+        baseQty: "100",
+        quoteQty: "10000",
+        price: "100.00",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "txPosSweep1",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "100",
+        quoteQty: "10040",
+        price: "100.40",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "txPosSweep1",
+        instructionType: "PlaceMarketOrder",
+      },
+    ];
+    const posSummary = summarizeRecentPhoenixFills(positiveOnlyFills);
+    expect("direction_attribution_verified" in posSummary).toBe(false);
+    expect(posSummary.signed_direction_convention_observed).toBe(
+      "POSITIVE_ONLY_UNVERIFIED_SIGN_CONVENTION",
+    );
+    expect(posSummary.direction_inference_status).toBe(
+      "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION",
+    );
+    expect(posSummary.taker_sell_order_count).toBeNull();
+    expect(posSummary.taker_buy_order_count).toBeNull();
+    expect(posSummary.max_observed_intra_tx_sweep_bps).toBeNull();
+    // Direction-independent aggregates remain exact
+    expect(posSummary.market_order_count).toBe(1);
+    expect(posSummary.total_market_order_volume_usd).toBe(20040);
+    expect(posSummary.median_market_order_usd).toBe(20040);
+    expect(posSummary.max_market_order_usd).toBe(20040);
+    expect(posSummary.multi_level_sweep_count).toBe(1);
+    expect(posSummary.top_recent_sweeps[0]?.taker_side).toBe("unknown");
+    expect(posSummary.top_recent_sweeps[0]?.touch_price).toBeNull();
+    expect(posSummary.top_recent_sweeps[0]?.intra_tx_sweep_bps).toBeNull();
+    expect(posSummary.top_recent_sweeps[0]?.vwap_price).toBe(100.2);
+
+    // 2. Both Long and Short positions must receive null directional counts (never 0 or N)
+    const baseSnap: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 20,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 1,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        tick_size: 0.01,
+        market_pubkey: null,
+        slot: 400_000_000,
+      },
+      mark_price: 100,
+      mark_price_slot: 400_000_000,
+      orderbook_slot: 400_000_000,
+      best_bid: 99.95,
+      best_ask: 100.05,
+      mid_price: 100,
+      spread_bps: 10,
+      bids: [[99.95, 500]],
+      asks: [[100.05, 500]],
+      total_bid_depth_usd: 49975,
+      total_ask_depth_usd: 50025,
+      bid_levels_count: 1,
+      ask_levels_count: 1,
+      funding: {
+        available: false,
+        latest_rate_pct_per_interval: null,
+        annualized_rate_pct_est: null,
+        latest_timestamp_utc: null,
+        interval_seconds: 3600,
+        sample_count: 0,
+        warning: null,
+      },
+      recent_fills: posSummary,
+      risk_parameters: {
+        max_leverage: 20,
+        initial_margin_rate_pct: 5,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 2.5,
+        cancel_order_factor_bps: null,
+        backstop_factor_bps: null,
+        high_risk_factor_bps: null,
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.0001,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-31T12:10:00.000Z",
+        age_seconds: 0,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [],
+      },
+    };
+
+    const longUnverified = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      baseSnap,
+    );
+    expect(
+      "direction_attribution_verified" in longUnverified.recent_fills_context!,
+    ).toBe(false);
+    expect(
+      longUnverified.recent_fills_context?.direction_inference_status,
+    ).toBe("UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION");
+    expect(longUnverified.recent_fills_context?.closing_direction_order_count).toBeNull();
+    expect(longUnverified.recent_fills_context?.opposite_direction_order_count).toBeNull();
+    expect(longUnverified.recent_fills_context?.top_recent_sweeps[0]?.taker_side).toBe("unknown");
+    expect(isValidStoredPerpsAssessment(longUnverified)).toBe(true);
+
+    const shortUnverified = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 10_000, leverage: 5 },
+      baseSnap,
+    );
+    expect(
+      shortUnverified.recent_fills_context?.direction_inference_status,
+    ).toBe("UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION");
+    expect(shortUnverified.recent_fills_context?.closing_direction_order_count).toBeNull();
+    expect(shortUnverified.recent_fills_context?.opposite_direction_order_count).toBeNull();
+    expect(isValidStoredPerpsAssessment(shortUnverified)).toBe(true);
+
+    // 3. Negative-only feed with opposite-sign quoteQty > 0 -> EMPIRICAL_OPPOSITE_SIGN_INFERENCE (not "verified")
+    const negConsistent = summarizeRecentPhoenixFills([
+      {
+        marketSymbol: "SOL",
+        baseQty: "-50",
+        quoteQty: "5000",
+        price: "100",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "txNeg1",
+        instructionType: "PlaceMarketOrder",
+      },
+    ]);
+    expect(negConsistent.signed_direction_convention_observed).toBe("NEGATIVE_ONLY");
+    expect(negConsistent.direction_inference_status).toBe(
+      "EMPIRICAL_OPPOSITE_SIGN_INFERENCE",
+    );
+    expect(negConsistent.taker_sell_order_count).toBe(1);
+    expect(negConsistent.taker_buy_order_count).toBe(0);
+
+    // 4. Negative-only feed with contradictory quoteQty < 0 -> UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION
+    const negContradictory = summarizeRecentPhoenixFills([
+      {
+        marketSymbol: "SOL",
+        baseQty: "-50",
+        quoteQty: "-5000",
+        price: "100",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "txNegBad1",
+        instructionType: "PlaceMarketOrder",
+      },
+    ]);
+    expect(negContradictory.direction_inference_status).toBe(
+      "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION",
+    );
+    expect(negContradictory.taker_sell_order_count).toBeNull();
+    expect(negContradictory.taker_buy_order_count).toBeNull();
+
+    // 5. Mixed-sign batch where one row violates opposite-sign base/quote consistency -> UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION
+    const mixedInconsistent = summarizeRecentPhoenixFills([
+      {
+        marketSymbol: "SOL",
+        baseQty: "-50",
+        quoteQty: "5000",
+        price: "100",
+        timestamp: "2026-12-31T12:10:00Z",
+        transactionSignature: "txMixA",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "50",
+        quoteQty: "5000", // same-sign positive -> contradicts opposite-sign pattern!
+        price: "100",
+        timestamp: "2026-12-31T12:11:00Z",
+        transactionSignature: "txMixB",
+        instructionType: "PlaceMarketOrder",
+      },
+    ]);
+    expect(mixedInconsistent.signed_direction_convention_observed).toBe(
+      "BOTH_SIGNS_OBSERVED",
+    );
+    expect(mixedInconsistent.direction_inference_status).toBe(
+      "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION",
+    );
+    expect(mixedInconsistent.taker_sell_order_count).toBeNull();
+    expect(mixedInconsistent.taker_buy_order_count).toBeNull();
+    expect(mixedInconsistent.market_order_count).toBe(2);
+    expect(mixedInconsistent.total_market_order_volume_usd).toBe(10000);
+
+    // 6. Empty feed -> direction_inference_status === "NONE"
+    const emptyRes = summarizeRecentPhoenixFills([]);
+    expect(emptyRes.direction_inference_status).toBe("NONE");
+    expect(emptyRes.taker_sell_order_count).toBeNull();
+    expect(emptyRes.taker_buy_order_count).toBeNull();
+
+    // 7. Persistence rejects legacy direction_attribution_verified key and contradictory status/counts,
+    //    and preserves exact direction_inference_status + null counts across SQLite round-trip
+    expect(
+      isValidStoredPerpsAssessment({
+        ...longUnverified,
+        recent_fills_context: {
+          ...longUnverified.recent_fills_context!,
+          direction_attribution_verified: true,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...longUnverified,
+        recent_fills_context: {
+          ...longUnverified.recent_fills_context!,
+          closing_direction_order_count: 0,
+        },
+      }),
+    ).toBe(false);
+
+    const empiricalSnap: PerpsMarketSnapshot = {
+      ...baseSnap,
+      recent_fills: summarizeRecentPhoenixFills(MOCK_SOL_FILLS_PAYLOAD.data),
+    };
+    const empiricalAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      empiricalSnap,
+    );
+    const noneSnap: PerpsMarketSnapshot = {
+      ...baseSnap,
+      recent_fills: emptyRes,
+    };
+    const noneAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      noneSnap,
+    );
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-acc01-sqlite-"));
+    const dbPath = join(tmpDir, "acc01.sqlite");
+    const repo = new MvpAssessmentRepository(dbPath);
+    try {
+      const sUnv = repo.savePerpsAssessment(longUnverified);
+      const lUnv = repo.getPerpsAssessmentById(sUnv.saved_id);
+      expect(lUnv?.assessment.recent_fills_context?.direction_inference_status).toBe(
+        "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION",
+      );
+      expect(lUnv?.assessment.recent_fills_context?.closing_direction_order_count).toBeNull();
+      expect(lUnv?.assessment.recent_fills_context?.opposite_direction_order_count).toBeNull();
+
+      const sEmp = repo.savePerpsAssessment(empiricalAssess);
+      const lEmp = repo.getPerpsAssessmentById(sEmp.saved_id);
+      expect(lEmp?.assessment.recent_fills_context?.direction_inference_status).toBe(
+        "EMPIRICAL_OPPOSITE_SIGN_INFERENCE",
+      );
+      expect(lEmp?.assessment.recent_fills_context?.closing_direction_order_count).toBe(1);
+
+      const sNone = repo.savePerpsAssessment(noneAssess);
+      const lNone = repo.getPerpsAssessmentById(sNone.saved_id);
+      expect(lNone?.assessment.recent_fills_context?.direction_inference_status).toBe(
+        "NONE",
+      );
+      expect(lNone?.assessment.recent_fills_context?.closing_direction_order_count).toBeNull();
+    } finally {
+      repo.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("M4A-02: enforces strict <3072 UTF-8 byte persistence limit, non-negative field checks, strict own-key allowlists, and dangerous-key rejection", () => {
+    const baseSnap: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 20,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 1,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        tick_size: 0.01,
+        market_pubkey: null,
+        slot: 400_000_000,
+      },
+      mark_price: 100,
+      mark_price_slot: 400_000_000,
+      orderbook_slot: 400_000_000,
+      best_bid: 99.95,
+      best_ask: 100.05,
+      mid_price: 100,
+      spread_bps: 10,
+      bids: [[99.95, 500]],
+      asks: [[100.05, 500]],
+      total_bid_depth_usd: 49975,
+      total_ask_depth_usd: 50025,
+      bid_levels_count: 1,
+      ask_levels_count: 1,
+      funding: {
+        available: false,
+        latest_rate_pct_per_interval: null,
+        annualized_rate_pct_est: null,
+        latest_timestamp_utc: null,
+        interval_seconds: 3600,
+        sample_count: 0,
+        warning: null,
+      },
+      market_stats: {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+        fetched_at_utc: "2026-12-31T12:05:00.000Z",
+        stats_timestamp_ms: 1735747200000,
+        stats_timestamp_utc: "2025-01-01T16:00:00.000Z",
+        upstream_symbol: "SOL-PERP",
+        mark_price: 100,
+        oracle_price: 99.95,
+        prev_day_mark_price: 96,
+        open_interest_base: 12500.5,
+        open_interest_usd: 1250050,
+        day_volume_base: 250000,
+        day_volume_usd: 25000000,
+        current_funding_rate: 0.0000125,
+        eight_hour_funding_rate: 0.0001,
+        annualized_funding_rate: 0.1095,
+        circulating_supply: null,
+        market_cap: null,
+        warning: null,
+      },
+      recent_fills: summarizeRecentPhoenixFills(MOCK_SOL_FILLS_PAYLOAD.data, {
+        hasMore: true,
+        fetchedAtUtc: "2026-12-31T12:05:00.000Z",
+      }),
+      risk_parameters: {
+        max_leverage: 20,
+        initial_margin_rate_pct: 5,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 2.5,
+        cancel_order_factor_bps: null,
+        backstop_factor_bps: null,
+        high_risk_factor_bps: null,
+        base_lots_decimals: 2,
+        open_interest_cap_base_lots: 5_000_000,
+        open_interest_cap_status: "VALID",
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.0001,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-31T12:05:00.000Z",
+        age_seconds: 0,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [],
+      },
+    };
+
+    // Valid M4 assessment with legitimate negative signed metrics (e.g. underwater entry_price)
+    const validAssess = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 10_000,
+        entry_price: 120,
+        collateral_usd: 2_000,
+      },
+      baseSnap,
+    );
+    expect(validAssess.position.current_unrealized_pnl_usd).toBeLessThan(0);
+    expect(isValidStoredPerpsAssessment(validAssess)).toBe(true);
+
+    // A. Exact UTF-8 byte boundary: 3,071 accepted, 3,072 rejected (ASCII and multi-byte UTF-8)
+    const baseRfc = { ...validAssess.recent_fills_context!, warning: "" };
+    const baseBytes = Buffer.byteLength(JSON.stringify(baseRfc), "utf-8");
+    const padTo3071 = MAX_FILLS_SUMMARY_BYTES - 1 - baseBytes;
+    const rfc3071 = { ...baseRfc, warning: "a".repeat(padTo3071) };
+    expect(Buffer.byteLength(JSON.stringify(rfc3071), "utf-8")).toBe(3071);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        recent_fills_context: rfc3071,
+      }),
+    ).toBe(true);
+
+    const rfc3072 = { ...baseRfc, warning: "a".repeat(padTo3071 + 1) };
+    expect(Buffer.byteLength(JSON.stringify(rfc3072), "utf-8")).toBe(3072);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        recent_fills_context: rfc3072,
+      }),
+    ).toBe(false);
+
+    // Multi-byte UTF-8 (4-byte emoji) where JS string length < 3072 but UTF-8 bytes === 3072
+    const emojiCount = Math.floor((padTo3071 + 1) / 4);
+    const remAscii = padTo3071 + 1 - emojiCount * 4;
+    const multiByte3072 = {
+      ...baseRfc,
+      warning: "🔥".repeat(emojiCount) + "x".repeat(remAscii),
+    };
+    expect(JSON.stringify(multiByte3072).length).toBeLessThan(3072);
+    expect(Buffer.byteLength(JSON.stringify(multiByte3072), "utf-8")).toBe(3072);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        recent_fills_context: multiByte3072,
+      }),
+    ).toBe(false);
+
+    // B. Negative values rejected on every non-negative metric family
+    const nonNegativeStatsKeys = [
+      "oracle_price",
+      "open_interest_base",
+      "open_interest_usd",
+      "day_volume_base",
+      "day_volume_usd",
+      "position_pct_of_open_interest",
+      "position_pct_of_day_volume",
+      "current_market_oi_utilization_pct",
+      "remaining_market_oi_headroom_base",
+      "remaining_market_oi_headroom_usd",
+    ] as const;
+    for (const k of nonNegativeStatsKeys) {
+      expect(
+        isValidStoredPerpsAssessment({
+          ...validAssess,
+          market_stats_context: { ...validAssess.market_stats_context!, [k]: -1 },
+        }),
+        `market_stats_context.${k} = -1`,
+      ).toBe(false);
+    }
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        market_stats_context: {
+          ...validAssess.market_stats_context!,
+          oracle_price: 0,
+        },
+      }),
+    ).toBe(false);
+
+    const nonNegativeFillsKeys = [
+      "median_market_order_usd",
+      "max_market_order_usd",
+      "total_market_order_volume_usd",
+      "max_observed_intra_tx_sweep_bps",
+      "uncross_crank_volume_usd",
+      "liquidation_volume_usd",
+      "position_vs_max_recent_fill_multiple",
+      "position_vs_median_recent_fill_multiple",
+    ] as const;
+    for (const k of nonNegativeFillsKeys) {
+      expect(
+        isValidStoredPerpsAssessment({
+          ...validAssess,
+          recent_fills_context: { ...validAssess.recent_fills_context!, [k]: -0.01 },
+        }),
+        `recent_fills_context.${k} = -0.01`,
+      ).toBe(false);
+    }
+
+    const sweep = validAssess.recent_fills_context!.top_recent_sweeps[0]!;
+    for (const sk of [
+      "notional_usd",
+      "base_size",
+      "vwap_price",
+      "touch_price",
+      "intra_tx_sweep_bps",
+    ] as const) {
+      expect(
+        isValidStoredPerpsAssessment({
+          ...validAssess,
+          recent_fills_context: {
+            ...validAssess.recent_fills_context!,
+            top_recent_sweeps: [{ ...sweep, [sk]: -1 }],
+          },
+        }),
+        `sweep.${sk} = -1`,
+      ).toBe(false);
+    }
+
+    // C. Strict own-key allowlist & dangerous keys (__proto__, constructor, prototype, rawFills)
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        market_stats_context: {
+          ...validAssess.market_stats_context!,
+          extraKey: 1,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        recent_fills_context: {
+          ...validAssess.recent_fills_context!,
+          rawFills: [],
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        recent_fills_context: {
+          ...validAssess.recent_fills_context!,
+          top_recent_sweeps: [{ ...sweep, extraSweepKey: true }],
+        },
+      }),
+    ).toBe(false);
+
+    // JSON.parse creates own "__proto__" key
+    const protoRfc = JSON.parse(
+      JSON.stringify(validAssess.recent_fills_context!).replace(
+        /\}$/,
+        ',"__proto__":{"polluted":true}}',
+      ),
+    );
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        recent_fills_context: protoRfc,
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        market_stats_context: {
+          ...validAssess.market_stats_context!,
+          constructor: "bad",
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        market_stats_context: {
+          ...validAssess.market_stats_context!,
+          prototype: {},
+        },
+      }),
+    ).toBe(false);
+    // Array/object confusion
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        market_stats_context: [],
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...validAssess,
+        recent_fills_context: [],
+      }),
+    ).toBe(false);
+  });
+
+  it("M4A-03 & M4A-06B: blocks cross-symbol fills, prevents out-of-order stale cache overwrites, eliminates raw fills from cache, and rejects non-positive stats prices", async () => {
+    // Explicit canonical alias tests
+    expect(matchesCanonicalPhoenixSymbol("SOL", "SOL")).toBe(true);
+    expect(matchesCanonicalPhoenixSymbol("SOL-PERP", "SOL")).toBe(true);
+    expect(matchesCanonicalPhoenixSymbol("sol-perp", "SOL")).toBe(true);
+    expect(matchesCanonicalPhoenixSymbol("BTC-PERP", "SOL")).toBe(false);
+    expect(matchesCanonicalPhoenixSymbol("SOL-PERP-PERP", "SOL")).toBe(false);
+    expect(matchesCanonicalPhoenixSymbol("SOLUSD", "SOL")).toBe(false);
+
+    // 1. Cross-symbol fills rejection (entire batch + single bad row in valid batch)
+    let fillsMode: "btcOnly" | "oneBadRow" | "validAlias" = "btcOnly";
+    let statsPriceMode: "ok" | "zeroMark" | "negOracle" | "zeroPrev" = "ok";
+
+    const buildBaseTransport = (): PhoenixTransport => async (url) => {
+      const p = url.pathname;
+      if (p === "/v1/view/exchange/markets") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_M4_MARKETS) };
+      }
+      if (p === "/v1/view/orderbook/SOL") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_000,
+            symbol: "SOL",
+            bids: [[99.95, 500]],
+            asks: [[100.05, 500]],
+          }),
+        };
+      }
+      if (p === "/v1/market/SOL/mark-price") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_000,
+            symbol: "SOL",
+            markPrice: { price: 100, slot: 400_000_000 },
+          }),
+        };
+      }
+      if (p === "/v1/funding/SOL/rates") {
+        return { status: 200, bodyText: JSON.stringify({ symbol: "SOL", rates: [] }) };
+      }
+      if (p === "/v1/market/SOL/stats/latest") {
+        const payload =
+          statsPriceMode === "zeroMark"
+            ? { ...MOCK_SOL_STATS_PAYLOAD, mark_price: 0 }
+            : statsPriceMode === "negOracle"
+              ? { ...MOCK_SOL_STATS_PAYLOAD, oracle_price: -1 }
+              : statsPriceMode === "zeroPrev"
+                ? { ...MOCK_SOL_STATS_PAYLOAD, prev_day_mark_price: 0 }
+                : MOCK_SOL_STATS_PAYLOAD;
+        return { status: 200, bodyText: JSON.stringify(payload) };
+      }
+      if (p === "/v1/trades/SOL/fills") {
+        if (fillsMode === "btcOnly") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              data: [{ ...MOCK_SOL_FILLS_PAYLOAD.data[0]!, marketSymbol: "BTC-PERP" }],
+              hasMore: false,
+            }),
+          };
+        }
+        if (fillsMode === "oneBadRow") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              data: [
+                MOCK_SOL_FILLS_PAYLOAD.data[0]!,
+                { ...MOCK_SOL_FILLS_PAYLOAD.data[1]!, marketSymbol: "ETH-PERP" },
+              ],
+              hasMore: false,
+            }),
+          };
+        }
+        return { status: 200, bodyText: JSON.stringify(MOCK_SOL_FILLS_PAYLOAD) };
+      }
+      return { status: 404, bodyText: JSON.stringify({ error: "not found" }) };
+    };
+
+    // BTC fills on SOL request -> unavailable, core snapshot succeeds
+    const c1 = new PhoenixPerpsClient({ transport: buildBaseTransport(), maxRetries: 0 });
+    const sBtc = await c1.getMarketSnapshot("SOL");
+    expect(sBtc.symbol).toBe("SOL");
+    expect(sBtc.recent_fills?.available).toBe(false);
+    expect(sBtc.recent_fills?.warning).toContain("cross-symbol mismatch");
+
+    // Single mismatched ETH-PERP row in SOL batch -> entire batch rejected (zero partial aggregation)
+    fillsMode = "oneBadRow";
+    const c2 = new PhoenixPerpsClient({ transport: buildBaseTransport(), maxRetries: 0 });
+    const sOneBad = await c2.getMarketSnapshot("SOL");
+    expect(sOneBad.recent_fills?.available).toBe(false);
+    expect(sOneBad.recent_fills?.market_order_count).toBe(0);
+
+    // Valid SOL-PERP alias accepted & raw fills NOT retained in cache
+    fillsMode = "validAlias";
+    const c3 = new PhoenixPerpsClient({ transport: buildBaseTransport(), maxRetries: 0 });
+    const sValid = await c3.getMarketSnapshot("SOL");
+    expect(sValid.recent_fills?.available).toBe(true);
+    const diag3 = c3.getCacheDiagnostics();
+    expect(diag3.fillsCacheContainsRawArrays).toBe(false);
+    expect(diag3.fillsCacheMaxSerializedBytes).toBeLessThan(MAX_FILLS_SUMMARY_BYTES);
+    expect(diag3.statsInFlightCount).toBe(0);
+    expect(diag3.fillsInFlightCount).toBe(0);
+
+    // Non-positive stats prices (zero mark, negative oracle, zero prev_day_mark) degrade stats non-fatally
+    for (const mode of ["zeroMark", "negOracle", "zeroPrev"] as const) {
+      statsPriceMode = mode;
+      const cPrice = new PhoenixPerpsClient({ transport: buildBaseTransport(), maxRetries: 0 });
+      const snapPrice = await cPrice.getMarketSnapshot("SOL");
+      expect(snapPrice.symbol).toBe("SOL");
+      expect(snapPrice.market_stats?.available).toBe(false);
+      expect(snapPrice.market_stats?.status).toBe("unavailable");
+    }
+    statsPriceMode = "ok";
+
+    // 2. Out-of-order concurrent refresh cannot overwrite fresher stats cache entry
+    let clock = 1_735_747_200_000;
+    let statsCallIdx = 0;
+    let releaseSlowFirst!: () => void;
+    const slowFirstPromise = new Promise<void>((r) => {
+      releaseSlowFirst = r;
+    });
+
+    const raceTransport: PhoenixTransport = async (url) => {
+      const p = url.pathname;
+      if (p === "/v1/view/exchange/markets") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_M4_MARKETS) };
+      }
+      if (p === "/v1/view/orderbook/SOL") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_000,
+            symbol: "SOL",
+            bids: [[99.95, 500]],
+            asks: [[100.05, 500]],
+          }),
+        };
+      }
+      if (p === "/v1/market/SOL/mark-price") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_000,
+            symbol: "SOL",
+            markPrice: { price: 100, slot: 400_000_000 },
+          }),
+        };
+      }
+      if (p === "/v1/funding/SOL/rates") {
+        return { status: 200, bodyText: JSON.stringify({ symbol: "SOL", rates: [] }) };
+      }
+      if (p === "/v1/trades/SOL/fills") {
+        return { status: 200, bodyText: JSON.stringify({ data: [], hasMore: false }) };
+      }
+      if (p === "/v1/market/SOL/stats/latest") {
+        statsCallIdx += 1;
+        if (statsCallIdx === 1) {
+          // Slow older refresh: stalls until after refresh #2 commits
+          await slowFirstPromise;
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              ...MOCK_SOL_STATS_PAYLOAD,
+              timestamp_ms: "1735747200000",
+              open_interest: 1000,
+            }),
+          };
+        }
+        // Fast newer refresh commits open_interest = 9999 with newer timestamp
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            ...MOCK_SOL_STATS_PAYLOAD,
+            timestamp_ms: "1735747225000",
+            open_interest: 9999,
+          }),
+        };
+      }
+      return { status: 404, bodyText: JSON.stringify({ error: "not found" }) };
+    };
+
+    const raceClient = new PhoenixPerpsClient({
+      transport: raceTransport,
+      nowMs: () => clock,
+      maxRetries: 0,
+    });
+    const slowReq = raceClient.getMarketSnapshot("SOL");
+    // Advance clock past 15s TTL so a second newer refresh starts while first is still stalled
+    await new Promise((r) => setTimeout(r, 20));
+    clock += 20_000;
+    const fastSnap = await raceClient.getMarketSnapshot("SOL");
+    expect(fastSnap.market_stats?.open_interest_base).toBe(9999);
+
+    // Release slow older refresh; it must NOT overwrite fresher 9999 cache entry
+    releaseSlowFirst();
+    const slowSnap = await slowReq;
+    expect(slowSnap.market_stats?.open_interest_base).toBe(9999);
+
+    // Subsequent cache hit still returns fresher 9999
+    const afterSnap = await raceClient.getMarketSnapshot("SOL");
+    expect(afterSnap.market_stats?.open_interest_base).toBe(9999);
+    expect(afterSnap.market_stats?.from_cache).toBe(true);
+  });
+
+  it("M4A-04: reports explicit unavailable status when all fill groups overflow and enforces deterministic UTF-8-safe <3072 byte budget", () => {
+    // 1. All valid PlaceMarketOrder rows overflow during group aggregation
+    const allOverflow = summarizeRecentPhoenixFills([
+      {
+        marketSymbol: "SOL",
+        baseQty: "-1e308",
+        quoteQty: "1e308",
+        price: "100",
+        timestamp: "2026-12-31T12:00:00Z",
+        transactionSignature: "txOv1",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "-1e308",
+        quoteQty: "1e308",
+        price: "100",
+        timestamp: "2026-12-31T12:01:00Z",
+        transactionSignature: "txOv1",
+        instructionType: "PlaceMarketOrder",
+      },
+    ]);
+    expect(allOverflow.available).toBe(false);
+    expect(allOverflow.status).toBe("unavailable");
+    expect(allOverflow.discarded_rows_count).toBe(2);
+    expect(allOverflow.market_order_count).toBe(0);
+    expect(allOverflow.total_market_order_volume_usd).toBeNull();
+    expect(allOverflow.window_start_utc).toBeNull();
+    expect(allOverflow.window_end_utc).toBeNull();
+    expect(allOverflow.warning).toContain("overflowed");
+
+    // 2. Partial overflow: usable group survives and window reflects ONLY usable group
+    const partialOverflow = summarizeRecentPhoenixFills([
+      {
+        marketSymbol: "SOL",
+        baseQty: "-1e308",
+        quoteQty: "1e308",
+        price: "100",
+        timestamp: "2026-12-31T11:00:00Z", // excluded because group overflowed
+        transactionSignature: "txOv2",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "-1e308",
+        quoteQty: "1e308",
+        price: "100",
+        timestamp: "2026-12-31T11:01:00Z",
+        transactionSignature: "txOv2",
+        instructionType: "PlaceMarketOrder",
+      },
+      {
+        marketSymbol: "SOL",
+        baseQty: "-10",
+        quoteQty: "1000",
+        price: "100",
+        timestamp: "2026-12-31T12:30:00Z",
+        transactionSignature: "txGood1",
+        instructionType: "PlaceMarketOrder",
+      },
+    ]);
+    expect(partialOverflow.available).toBe(true);
+    expect(partialOverflow.status).toBe("available");
+    expect(partialOverflow.market_order_count).toBe(1);
+    expect(partialOverflow.discarded_rows_count).toBe(2);
+    expect(partialOverflow.window_start_utc).toBe("2026-12-31T12:30:00.000Z");
+    expect(partialOverflow.window_end_utc).toBe("2026-12-31T12:30:00.000Z");
+
+    // 3. Multi-byte UTF-8 warning + oversized fetchedAtUtc stay strictly < 3072 UTF-8 bytes with valid Unicode & deterministic output
+    const hugeWarning = "🔥⚠️".repeat(1200);
+    const hugeFetchedAt = "x".repeat(5000);
+    const bounded1 = summarizeRecentPhoenixFills(MOCK_SOL_FILLS_PAYLOAD.data, {
+      hasMore: true,
+      warning: hugeWarning,
+      fetchedAtUtc: hugeFetchedAt,
+    });
+    const bounded2 = summarizeRecentPhoenixFills(MOCK_SOL_FILLS_PAYLOAD.data, {
+      hasMore: true,
+      warning: hugeWarning,
+      fetchedAtUtc: hugeFetchedAt,
+    });
+    expect(bounded1).toEqual(bounded2); // deterministic
+    const serialized = JSON.stringify(bounded1);
+    expect(Buffer.byteLength(serialized, "utf-8")).toBeLessThan(
+      MAX_FILLS_SUMMARY_BYTES,
+    );
+    expect(bounded1.fetched_at_utc).toBeNull();
+    // Verify no broken UTF-16 surrogate pairs
+    expect(Buffer.from(serialized, "utf-8").toString("utf-8")).toBe(serialized);
+    expect(truncateUtf8Safe("🔥".repeat(10), 10)).toBe("🔥…");
+
+    // 4. Exact 3072-byte input gets reduced strictly below 3072 by enforceRecentFillsSummaryByteBudget
+    const baseSummary = summarizeRecentPhoenixFills(MOCK_SOL_FILLS_PAYLOAD.data, {
+      warning: "",
+    });
+    const pad =
+      MAX_FILLS_SUMMARY_BYTES -
+      Buffer.byteLength(JSON.stringify(baseSummary), "utf-8");
+    const exact3072Input = { ...baseSummary, warning: "w".repeat(pad) };
+    expect(Buffer.byteLength(JSON.stringify(exact3072Input), "utf-8")).toBe(
+      3072,
+    );
+    const enforced = enforceRecentFillsSummaryByteBudget(exact3072Input);
+    expect(Buffer.byteLength(JSON.stringify(enforced), "utf-8")).toBeLessThan(
+      3072,
+    );
+  });
+
+  it("ACC-02: computes stale freshness strictly from cached fetchedAtMs vs TTL on supersededByNewerSourceTs, updates on newer timestamps, and isolates concurrent symbols", async () => {
+    // 1. Expired cached entry + older upstream source timestamp -> MUST return stale: true with explicit warning (never "live")
+    let clock = 1_735_747_200_000;
+    let solStatsResponse = {
+      ...MOCK_SOL_STATS_PAYLOAD,
+      timestamp_ms: "1735747250000",
+      open_interest: 5000,
+    };
+    let solStatsFail = false;
+
+    const buildStatsTransport = (): PhoenixTransport => async (url) => {
+      const p = url.pathname;
+      if (p === "/v1/view/exchange/markets") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_M4_MARKETS) };
+      }
+      if (p === "/v1/view/orderbook/SOL") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_000,
+            symbol: "SOL",
+            bids: [[99.95, 500]],
+            asks: [[100.05, 500]],
+          }),
+        };
+      }
+      if (p === "/v1/market/SOL/mark-price") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_000,
+            symbol: "SOL",
+            markPrice: { price: 100, slot: 400_000_000 },
+          }),
+        };
+      }
+      if (p === "/v1/funding/SOL/rates") {
+        return { status: 200, bodyText: JSON.stringify({ symbol: "SOL", rates: [] }) };
+      }
+      if (p === "/v1/trades/SOL/fills") {
+        return { status: 200, bodyText: JSON.stringify({ data: [], hasMore: false }) };
+      }
+      if (p === "/v1/market/SOL/stats/latest") {
+        if (solStatsFail) {
+          return { status: 503, bodyText: JSON.stringify({ error: "stats down" }) };
+        }
+        return { status: 200, bodyText: JSON.stringify(solStatsResponse) };
+      }
+      if (p === "/v1/view/orderbook/JUP") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_010,
+            symbol: "JUP",
+            bids: [[0.4995, 200_000]],
+            asks: [[0.5005, 200_000]],
+          }),
+        };
+      }
+      if (p === "/v1/market/JUP/mark-price") {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 400_000_010,
+            symbol: "JUP",
+            markPrice: { price: 0.5, slot: 400_000_010 },
+          }),
+        };
+      }
+      if (p === "/v1/funding/JUP/rates") {
+        return { status: 200, bodyText: JSON.stringify({ symbol: "JUP", rates: [] }) };
+      }
+      if (p === "/v1/trades/JUP/fills") {
+        return { status: 200, bodyText: JSON.stringify({ data: [], hasMore: false }) };
+      }
+      if (p === "/v1/market/JUP/stats/latest") {
+        return { status: 200, bodyText: JSON.stringify(MOCK_JUP_STATS_PAYLOAD) };
+      }
+      return { status: 404, bodyText: JSON.stringify({ error: "not found" }) };
+    };
+
+    const client = new PhoenixPerpsClient({
+      transport: buildStatsTransport(),
+      nowMs: () => clock,
+      maxRetries: 0,
+    });
+
+    // Seed cache at t=0 with OI=5000, ts=1735747250000
+    const s1 = await client.getMarketSnapshot("SOL");
+    expect(s1.market_stats?.open_interest_base).toBe(5000);
+    expect(s1.market_stats?.freshness_status).toBe("live");
+    expect(s1.market_stats?.from_cache).toBe(false);
+
+    // Case 1: Advance past 15s TTL (30s) and return OLDER upstream timestamp (1735747240000)
+    clock += 30_000;
+    solStatsResponse = {
+      ...MOCK_SOL_STATS_PAYLOAD,
+      timestamp_ms: "1735747240000",
+      open_interest: 4000,
+    };
+    const sExpiredOlder = await client.getMarketSnapshot("SOL");
+    expect(sExpiredOlder.market_stats?.open_interest_base).toBe(5000); // NOT overwritten by older data
+    expect(sExpiredOlder.market_stats?.from_cache).toBe(true);
+    expect(sExpiredOlder.market_stats?.freshness_status).toBe("stale"); // NEVER "live"!
+    expect(sExpiredOlder.market_stats?.warning).toContain("stale");
+    expect(sExpiredOlder.market_stats?.warning).toContain("older timestamp");
+
+    // Case 3: Expired cached entry + failed refresh (HTTP 503) -> preserves warm cache as stale
+    solStatsFail = true;
+    const sExpiredFailed = await client.getMarketSnapshot("SOL");
+    expect(sExpiredFailed.market_stats?.open_interest_base).toBe(5000);
+    expect(sExpiredFailed.market_stats?.from_cache).toBe(true);
+    expect(sExpiredFailed.market_stats?.freshness_status).toBe("stale");
+    expect(sExpiredFailed.market_stats?.warning).toContain("HTTP 503");
+
+    // Case 4: Newer upstream source timestamp replaces older cached data cleanly as "live"
+    solStatsFail = false;
+    solStatsResponse = {
+      ...MOCK_SOL_STATS_PAYLOAD,
+      timestamp_ms: "1735747290000",
+      open_interest: 7777,
+    };
+    const sNewer = await client.getMarketSnapshot("SOL");
+    expect(sNewer.market_stats?.open_interest_base).toBe(7777);
+    expect(sNewer.market_stats?.from_cache).toBe(false);
+    expect(sNewer.market_stats?.freshness_status).toBe("live");
+    expect(sNewer.market_stats?.warning).toBeNull();
+
+    // Case 2: Fresh cached entry (within 15s TTL) + older out-of-order refresh preserves "live"
+    let raceClock = 1_735_747_300_000;
+    let raceCall = 0;
+    let releaseOlder!: () => void;
+    const olderGate = new Promise<void>((r) => {
+      releaseOlder = r;
+    });
+    const baseT = buildStatsTransport();
+    const freshRaceTransport: PhoenixTransport = async (url, timeout) => {
+      if (url.pathname === "/v1/market/SOL/stats/latest") {
+        raceCall += 1;
+        if (raceCall === 1) {
+          await olderGate;
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              ...MOCK_SOL_STATS_PAYLOAD,
+              timestamp_ms: "1735747300000",
+              open_interest: 1111,
+            }),
+          };
+        }
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            ...MOCK_SOL_STATS_PAYLOAD,
+            timestamp_ms: "1735747320000",
+            open_interest: 8888,
+          }),
+        };
+      }
+      return baseT(url, timeout);
+    };
+    const raceClient = new PhoenixPerpsClient({
+      transport: freshRaceTransport,
+      nowMs: () => raceClock,
+      maxRetries: 0,
+    });
+    const pOld = raceClient.getMarketSnapshot("SOL");
+    await new Promise((r) => setTimeout(r, 20));
+    raceClock += 16_000; // past 15s TTL so newer call launches
+    const pFresh = await raceClient.getMarketSnapshot("SOL");
+    expect(pFresh.market_stats?.open_interest_base).toBe(8888);
+    expect(pFresh.market_stats?.freshness_status).toBe("live");
+    // Advance only 5s (still within 15s TTL of pFresh!) and release older call
+    raceClock += 5_000;
+    releaseOlder();
+    const resOld = await pOld;
+    expect(resOld.market_stats?.open_interest_base).toBe(8888);
+    expect(resOld.market_stats?.from_cache).toBe(true);
+    expect(resOld.market_stats?.freshness_status).toBe("live");
+    expect(resOld.market_stats?.warning).toBeNull();
+
+    // Case 5: Two symbols (SOL and JUP) refreshing concurrently without cross-contamination
+    clock += 20_000;
+    const [concSol, concJup] = await Promise.all([
+      client.getMarketSnapshot("SOL"),
+      client.getMarketSnapshot("JUP"),
+    ]);
+    expect(concSol.symbol).toBe("SOL");
+    expect(concSol.market_stats?.open_interest_base).toBe(7777);
+    expect(concJup.symbol).toBe("JUP");
+    expect(concJup.market_stats?.open_interest_base).toBe(1_314_406);
   });
 });

@@ -4892,4 +4892,1931 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     expect(plainText).toContain("Illustrative Single-Position Liq. Price:");
     expect(plainText).toContain("NOT official Phoenix cross-margin liquidation price");
   });
+
+  // =========================================================================
+  // M4-B: MARKET STATISTICS, RECENT FILLS, FRESHNESS, XSS, ASYNC & COMPAT
+  // =========================================================================
+
+  function createM4UiHarness(
+    fetchImpl?: (url: string, init?: RequestInit) => Promise<unknown>,
+  ) {
+    const appSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/app.js"),
+      "utf-8",
+    );
+    const utilsSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/dashboard-utils.js"),
+      "utf-8",
+    );
+    const utilsSandbox: Record<string, unknown> = {};
+    utilsSandbox.window = utilsSandbox;
+    utilsSandbox.globalThis = utilsSandbox;
+    vm.runInNewContext(utilsSource, utilsSandbox);
+
+    const elMap = new Map<string, Record<string, unknown>>();
+    const makeEl = (id = "") => {
+      const listeners = new Map<string, Array<(ev?: unknown) => void>>();
+      const classes = new Set<string>();
+      const attrs = new Map<string, string>();
+      const node: Record<string, unknown> = {
+        id,
+        value: "",
+        innerHTML: "",
+        textContent: "",
+        disabled: false,
+        title: "",
+        dataset: {} as Record<string, string>,
+        style: {},
+        classList: {
+          add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+          remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+          toggle: (c: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c);
+              else classes.add(c);
+            } else if (force) {
+              classes.add(c);
+            } else {
+              classes.delete(c);
+            }
+          },
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        addEventListener: (ev: string, fn: (e?: unknown) => void) => {
+          const list = listeners.get(ev) || [];
+          list.push(fn);
+          listeners.set(ev, list);
+        },
+        dispatch: async (ev: string, payload?: unknown) => {
+          for (const fn of listeners.get(ev) || []) {
+            await fn(payload);
+          }
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        scrollIntoView: () => {},
+        focus: () => {},
+        select: () => {},
+      };
+      return node;
+    };
+
+    const quickPillSol = makeEl("pill-sol");
+    (quickPillSol.dataset as Record<string, string>).perpSym = "SOL";
+    const quickPillJup = makeEl("pill-jup");
+    (quickPillJup.dataset as Record<string, string>).perpSym = "JUP";
+
+    const uiSandbox: Record<string, unknown> = {
+      EXITIQ_UI: utilsSandbox.EXITIQ_UI,
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      console,
+      URLSearchParams,
+      TextEncoder,
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      navigator: { clipboard: { writeText: async () => {} } },
+      location: {
+        search: "",
+        pathname: "/",
+        href: "http://127.0.0.1:3000/",
+        origin: "http://127.0.0.1:3000",
+      },
+      history: { pushState: () => {}, replaceState: () => {} },
+      scrollTo: () => {},
+      addEventListener: () => {},
+      innerWidth: 1280,
+      fetch:
+        fetchImpl ??
+        (async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          json: async () => ({}),
+        })),
+      document: {
+        getElementById: (id: string) => {
+          let node = elMap.get(id);
+          if (!node) {
+            node = makeEl(id);
+            if (id === "perps-results-view" || id === "perps-stale-notice") {
+              let htmlBuf = "";
+              Object.defineProperty(node, "innerHTML", {
+                get: () => htmlBuf,
+                set: (v: string) => {
+                  htmlBuf = String(v);
+                  // Mirror real browser innerHTML replacement: recreate dynamic child buttons
+                  const dynIds =
+                    id === "perps-results-view"
+                      ? [
+                          "perps-reassess-btn",
+                          "perps-saved-reassess-btn",
+                          "perps-save-btn",
+                          "perps-copy-summary-btn",
+                        ]
+                      : ["perps-recalc-now-btn"];
+                  for (const dynId of dynIds) {
+                    elMap.delete(dynId);
+                  }
+                },
+                enumerable: true,
+                configurable: true,
+              });
+            }
+            elMap.set(id, node);
+          }
+          return node;
+        },
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => {
+          if (sel === "[data-perp-sym]") {
+            return [quickPillSol, quickPillJup];
+          }
+          return [];
+        },
+        addEventListener: () => {},
+        activeElement: null,
+      },
+    };
+    uiSandbox.window = uiSandbox;
+    uiSandbox.globalThis = uiSandbox;
+    vm.runInNewContext(appSource, uiSandbox);
+
+    return {
+      perpsUi: uiSandbox.EXITIQ_PERPS_UI as Record<string, unknown>,
+      elMap,
+      quickPillSol,
+      quickPillJup,
+      getEl: (id: string) => elMap.get(id)!,
+    };
+  }
+
+  function makeM4Snapshot(
+    overrides: Partial<PerpsMarketSnapshot> = {},
+  ): PerpsMarketSnapshot {
+    const base: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 10,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        tick_size: 0.01,
+        market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+        slot: 500_000_000,
+      },
+      mark_price: 100,
+      mark_price_slot: 500_000_001,
+      orderbook_slot: 500_000_001,
+      best_bid: 99.95,
+      best_ask: 100.05,
+      mid_price: 100,
+      spread_bps: 10,
+      book_integrity_status: "NORMAL",
+      bids: [
+        [99.95, 500],
+        [99.85, 1000],
+        [99.7, 2000],
+      ],
+      asks: [
+        [100.05, 500],
+        [100.15, 1000],
+        [100.3, 2000],
+      ],
+      total_bid_depth_usd: 349_225,
+      total_ask_depth_usd: 350_775,
+      bid_levels_count: 3,
+      ask_levels_count: 3,
+      funding: {
+        available: true,
+        latest_rate_pct_per_interval: "0.001",
+        annualized_rate_pct_est: "8.76",
+        latest_timestamp_utc: "2027-01-01T00:00:00.000Z",
+        interval_seconds: 3600,
+        sample_count: 1,
+        warning: null,
+      },
+      market_stats: {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+        fetched_at_utc: "2027-01-01T00:00:00.000Z",
+        stats_timestamp_ms: 1798761600000,
+        stats_timestamp_utc: "2027-01-01T00:00:00.000Z",
+        upstream_symbol: "SOL",
+        mark_price: 100.25,
+        oracle_price: 100.12,
+        prev_day_mark_price: 97.5,
+        open_interest_base: 12_500,
+        open_interest_usd: 1_250_000,
+        day_volume_base: 85_000,
+        day_volume_usd: 8_500_000,
+        current_funding_rate: 0.0000125,
+        eight_hour_funding_rate: 0.0001,
+        annualized_funding_rate: 0.1095,
+        circulating_supply: null,
+        market_cap: null,
+        warning: null,
+      },
+      recent_fills: {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+        fetched_at_utc: "2027-01-01T00:00:00.000Z",
+        sample_limit: 200,
+        has_more: true,
+        raw_fills_count: 42,
+        discarded_rows_count: 1,
+        mixed_direction_tx_count: 0,
+        direction_inference_status: "EMPIRICAL_OPPOSITE_SIGN_INFERENCE",
+        signed_direction_convention_observed: "BOTH_SIGNS_OBSERVED",
+        sign_convention_note:
+          "Empirical opposite-sign inference observed in sample; Phoenix OpenAPI does not formally guarantee baseQty/quoteQty sign conventions.",
+        window_start_utc: "2026-12-31T23:40:00.000Z",
+        window_end_utc: "2027-01-01T00:00:00.000Z",
+        window_span_seconds: 1200,
+        market_order_count: 14,
+        taker_sell_order_count: 8,
+        taker_buy_order_count: 6,
+        median_market_order_usd: 4_500,
+        max_market_order_usd: 25_000,
+        total_market_order_volume_usd: 120_000,
+        multi_level_sweep_count: 3,
+        max_observed_intra_tx_sweep_bps: 14.25,
+        uncross_crank_fills_count: 5,
+        uncross_crank_volume_usd: 18_500,
+        liquidation_fills_count: 2,
+        liquidation_volume_usd: 9_200,
+        other_instruction_fills_count: 1,
+        top_recent_sweeps: [
+          {
+            transaction_signature:
+              "5xAbCdEfGhIjKlMnOpQrStUvWxYz1234567890abcdEFGH",
+            taker_side: "taker_sell",
+            notional_usd: 25_000,
+            base_size: 250,
+            vwap_price: 99.86,
+            touch_price: 99.95,
+            fill_count: 4,
+            distinct_price_levels: 3,
+            intra_tx_sweep_bps: 9.01,
+            timestamp_utc: "2027-01-01T00:00:00.000Z",
+          },
+        ],
+        disclosure:
+          "Observed historical fills from a bounded latest-200 Phoenix REST sample — not complete trading history and not a liquidity prediction.",
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: 10,
+        initial_margin_rate_pct: 10,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 5,
+        risk_parameters_reason: "OK",
+        cancel_order_factor_bps: 7500,
+        backstop_factor_bps: 2000,
+        high_risk_factor_bps: 1000,
+        upnl_factor_bps: 10_000,
+        base_lots_decimals: 2,
+        open_interest_cap_base_lots: 10_000_000,
+        open_interest_cap_status: "VALID",
+        leverage_tiers: [
+          { max_leverage: 10, max_size_base_lots: 5_000_000 },
+          { max_leverage: 5, max_size_base_lots: 10_000_000 },
+        ],
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.00005,
+      },
+      data_freshness: {
+        fetched_at_utc: "2027-01-01T00:00:00.000Z",
+        age_seconds: 2,
+        freshness_status: "live",
+        from_cache: false,
+        endpoints_queried: [
+          "GET /v1/view/exchange/markets",
+          "GET /v1/view/orderbook/SOL",
+          "GET /v1/market/SOL/mark-price",
+          "GET /v1/funding/SOL/rates",
+          "GET /v1/market/SOL/stats/latest",
+          "GET /v1/trades/SOL/fills?limit=200",
+        ],
+        upstream_warning: null,
+        slot_skew: 0,
+        mixed_feed_freshness: false,
+        slot_skew_warning: null,
+      },
+    };
+    return { ...base, ...overrides };
+  }
+
+  it("M4-B: renders complete market statistics, missing/null values, and invalid numerics safely without fabricated zeros or lot scaling", async () => {
+    const snap = makeM4Snapshot();
+    const assessment = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      snap,
+    );
+
+    const { perpsUi, getEl } = createM4UiHarness(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => snap,
+    }));
+
+    // Load matching snapshot into live state, then render full assessment DOM
+    const loadTelemetry = perpsUi.loadPerpsMarketTelemetry as (
+      symbol: string,
+    ) => Promise<unknown>;
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+    const renderStats = perpsUi.renderPerpsMarketStatsHtml as (
+      msc: unknown,
+      sms?: unknown,
+      ctx?: unknown,
+    ) => string;
+
+    await loadTelemetry("SOL");
+    renderFull(assessment);
+
+    const resultsHtml = String(getEl("perps-results-view").innerHTML);
+    const barHtml = String(getEl("perps-market-bar").innerHTML);
+
+    // Telemetry strip shows optional stats cleanly
+    expect(barHtml).toContain("data-m4-telemetry-stats");
+    expect(barHtml).toContain("$100.120");
+    expect(barHtml).toContain("12,500 SOL");
+    expect(barHtml).toContain("$8.50M");
+
+    // Full assessment DOM displays all 9 required Market Statistics fields + human-unit OI (NOT scaled by base_lots_decimals=2!)
+    expect(resultsHtml).toContain('data-m4-section="market-stats"');
+    expect(resultsHtml).toContain("Optional Phoenix Market Statistics");
+    expect(resultsHtml).toContain("Separate from core order-book exit calculations");
+    expect(resultsHtml).toMatch(/data-m4-stat="mark-price"[^>]*>\$100\.250</);
+    expect(resultsHtml).toMatch(/data-m4-stat="oracle-price"[^>]*>\$100\.120</);
+    expect(resultsHtml).toMatch(/data-m4-stat="prev-day-mark-price"[^>]*>\$97\.500</);
+    expect(resultsHtml).toMatch(/data-m4-stat="open-interest-base"[^>]*>12,500 SOL</);
+    expect(resultsHtml).not.toContain("125 SOL");
+    expect(resultsHtml).toMatch(/data-m4-stat="day-volume-usd"[^>]*>\$8\.50M</);
+    expect(resultsHtml).toMatch(/data-m4-stat="day-volume-base"[^>]*>85,000 SOL</);
+    expect(resultsHtml).toMatch(/data-m4-stat="current-funding-rate"[^>]*>\+0\.0013%</);
+    expect(resultsHtml).toMatch(/data-m4-stat="eight-hour-funding-rate"[^>]*>\+0\.0100%</);
+    expect(resultsHtml).toMatch(/data-m4-stat="annualized-funding-rate"[^>]*>\+10\.95%</);
+    // Position-relative ratios and market-wide OI scope note
+    expect(resultsHtml).toContain("data-m4-stats-context");
+    expect(resultsHtml).toContain("data-m4-oi-scope-note");
+    expect(resultsHtml).toContain("market-wide");
+
+    // Missing & null statistics render "Unavailable" (NEVER fabricated zeros)
+    const nullStatsHtml = renderStats(
+      {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        fetched_at_utc: "2027-01-01T00:00:00.000Z",
+        stats_timestamp_utc: null,
+        oracle_price: null,
+        open_interest_base: null,
+        open_interest_usd: null,
+        day_volume_base: null,
+        day_volume_usd: null,
+        position_pct_of_open_interest: null,
+        position_pct_of_day_volume: null,
+        current_market_oi_utilization_pct: null,
+        remaining_market_oi_headroom_base: null,
+        remaining_market_oi_headroom_usd: null,
+        oi_headroom_scope_note: "Market-wide OI cap note.",
+        warning: null,
+      },
+      {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+        mark_price: null,
+        oracle_price: null,
+        prev_day_mark_price: null,
+        open_interest_base: null,
+        open_interest_usd: null,
+        day_volume_base: null,
+        day_volume_usd: null,
+        current_funding_rate: null,
+        eight_hour_funding_rate: null,
+        annualized_funding_rate: null,
+        warning: null,
+      },
+      { symbol: "SOL", mark_price: null },
+    );
+    for (const key of [
+      "mark-price",
+      "oracle-price",
+      "prev-day-mark-price",
+      "open-interest-base",
+      "day-volume-usd",
+      "day-volume-base",
+      "current-funding-rate",
+      "eight-hour-funding-rate",
+      "annualized-funding-rate",
+      "position-pct-oi",
+      "position-pct-day-volume",
+      "market-oi-headroom",
+    ]) {
+      expect(nullStatsHtml).toMatch(
+        new RegExp(`data-m4-stat="${key}"[^>]*>Unavailable<`),
+      );
+    }
+
+    // Invalid numeric values (NaN, Infinity, -Infinity, negative, string coercion, boolean coercion) -> Unavailable
+    const invalidNumericHtml = renderStats(
+      {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        fetched_at_utc: "2027-01-01T00:00:00.000Z",
+        stats_timestamp_utc: null,
+        oracle_price: Number.NaN,
+        open_interest_base: -500,
+        open_interest_usd: Number.POSITIVE_INFINITY,
+        day_volume_base: "85000",
+        day_volume_usd: true,
+        position_pct_of_open_interest: Number.NEGATIVE_INFINITY,
+        position_pct_of_day_volume: [12],
+        current_market_oi_utilization_pct: -1,
+        remaining_market_oi_headroom_base: Number.NaN,
+        remaining_market_oi_headroom_usd: null,
+        oi_headroom_scope_note: "",
+        warning: null,
+      },
+      {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+        mark_price: 0,
+        prev_day_mark_price: -10,
+        current_funding_rate: Number.NaN,
+        eight_hour_funding_rate: Number.POSITIVE_INFINITY,
+        annualized_funding_rate: "0.10",
+        warning: null,
+      },
+      { symbol: "SOL", mark_price: 0 },
+    );
+    for (const key of [
+      "mark-price",
+      "oracle-price",
+      "prev-day-mark-price",
+      "open-interest-base",
+      "day-volume-usd",
+      "day-volume-base",
+      "current-funding-rate",
+      "eight-hour-funding-rate",
+      "annualized-funding-rate",
+    ]) {
+      expect(invalidNumericHtml).toMatch(
+        new RegExp(`data-m4-stat="${key}"[^>]*>Unavailable<`),
+      );
+    }
+    expect(invalidNumericHtml).not.toContain("NaN");
+    expect(invalidNumericHtml).not.toContain("Infinity");
+  });
+
+  it("M4-B: renders recent-fills summary, instruction segregation, empirical disclosure, bounded sweeps, and unavailable/unknown direction inference", () => {
+    const snap = makeM4Snapshot();
+    const assessment = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      snap,
+    );
+
+    const { perpsUi, getEl } = createM4UiHarness();
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+    const renderFills = perpsUi.renderPerpsRecentFillsHtml as (
+      rfc: unknown,
+      srf?: unknown,
+      ctx?: unknown,
+    ) => string;
+
+    renderFull(assessment);
+    const html = String(getEl("perps-results-view").innerHTML);
+
+    // Observed vs prediction framing, instruction segregation & empirical disclosure
+    expect(html).toContain('data-m4-section="recent-fills"');
+    expect(html).toContain("OBSERVED ACTIVITY · NOT A PREDICTION");
+    expect(html).toContain("EMPIRICAL DIRECTION INFERENCE (UNVERIFIED)");
+    expect(html).toContain("Phoenix OpenAPI does not formally guarantee");
+    expect(html).toContain("data-m4-instruction-segregation");
+    expect(html).toMatch(/data-m4-fill="seg-market-order"[^>]*>14</);
+    expect(html).toMatch(/data-m4-fill="seg-uncross-crank"[^>]*>5</);
+    expect(html).toMatch(/data-m4-fill="seg-liquidation"[^>]*>2</);
+    expect(html).toMatch(/data-m4-fill="seg-other-instruction"[^>]*>1</);
+    expect(html).toMatch(/data-m4-fill="closing-direction-orders"[^>]*>8</);
+    expect(html).toMatch(/data-m4-fill="opposite-direction-orders"[^>]*>6</);
+    expect(html).toMatch(/data-m4-fill="max-sweep-bps"[^>]*>14\.25 bps</);
+    expect(html).toContain("Taker Sell (Empirical)");
+    expect(html).toContain("Bounded latest 200 fills sample (more older fills exist");
+    expect(html).toContain("Raw fill arrays are intentionally excluded");
+
+    // Bounded top-5 sweeps cap & raw_fills never rendered
+    const sevenSweeps = Array.from({ length: 7 }, (_, idx) => ({
+      transaction_signature: `Sig${idx}111111111111111111111111111111111111`,
+      taker_side: "taker_sell",
+      notional_usd: 10_000 + idx * 1000,
+      base_size: 100 + idx,
+      vwap_price: 99.9,
+      touch_price: 99.95,
+      fill_count: 2,
+      distinct_price_levels: 2,
+      intra_tx_sweep_bps: 5.0,
+      timestamp_utc: "2027-01-01T00:00:00.000Z",
+    }));
+    const cappedHtml = renderFills(
+      {
+        ...assessment.recent_fills_context,
+        top_recent_sweeps: sevenSweeps,
+        raw_fills: [{ secret_raw_fill_marker: "MUST_NEVER_RENDER" }],
+      },
+      null,
+      assessment.market_context,
+    );
+    const sweepRowMatches = cappedHtml.match(/data-m4-sweep-row/g) || [];
+    expect(sweepRowMatches.length).toBe(5);
+    expect(cappedHtml).not.toContain("MUST_NEVER_RENDER");
+
+    // Unknown / unavailable direction inference -> Unavailable (Unknown), NEVER 0 or fabricated direction
+    const unverifiedSnap = makeM4Snapshot({
+      recent_fills: {
+        ...snap.recent_fills!,
+        direction_inference_status: "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION",
+        signed_direction_convention_observed:
+          "POSITIVE_ONLY_UNVERIFIED_SIGN_CONVENTION",
+        sign_convention_note:
+          "Only positive baseQty values observed; taker direction cannot be inferred.",
+        taker_sell_order_count: null,
+        taker_buy_order_count: null,
+        max_observed_intra_tx_sweep_bps: null,
+        top_recent_sweeps: [
+          {
+            ...snap.recent_fills!.top_recent_sweeps[0]!,
+            taker_side: "unknown",
+            touch_price: null,
+            intra_tx_sweep_bps: null,
+          },
+        ],
+      },
+    });
+    const unverifiedAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      unverifiedSnap,
+    );
+    renderFull(unverifiedAssess);
+    const unverifiedHtml = String(getEl("perps-results-view").innerHTML);
+    expect(unverifiedHtml).toContain(
+      "DIRECTION UNAVAILABLE (UNVERIFIED SIGN CONVENTION)",
+    );
+    expect(unverifiedHtml).toMatch(
+      /data-m4-fill="closing-direction-orders"[^>]*>Unavailable \(Unknown\)</,
+    );
+    expect(unverifiedHtml).toMatch(
+      /data-m4-fill="opposite-direction-orders"[^>]*>Unavailable \(Unknown\)</,
+    );
+    expect(unverifiedHtml).toMatch(
+      /data-m4-fill="max-sweep-bps"[^>]*>Unavailable</,
+    );
+    expect(unverifiedHtml).not.toContain("Taker Sell (Empirical)");
+    expect(unverifiedHtml).not.toContain("Taker Buy (Empirical)");
+
+    // Empty fills state renders explicit empty notice (never claims zero all-time activity)
+    const emptyHtml = renderFills(
+      {
+        ...assessment.recent_fills_context,
+        available: true,
+        status: "empty",
+        raw_fills_count: 0,
+        discarded_rows_count: 0,
+        market_order_count: 0,
+        direction_inference_status: "NONE",
+        signed_direction_convention_observed: "NONE",
+        closing_direction_order_count: null,
+        opposite_direction_order_count: null,
+        max_observed_intra_tx_sweep_bps: null,
+        top_recent_sweeps: [],
+      },
+      null,
+      assessment.market_context,
+    );
+    expect(emptyHtml).toContain("data-m4-fills-empty");
+    expect(emptyHtml).toContain("does not imply zero all-time market activity");
+    expect(emptyHtml).toContain("NO DIRECTIONAL MARKET ORDERS");
+  });
+
+  it("M4-B: distinguishes live, cached, stale, and unavailable freshness states, shows stale warnings, and isolates optional-feed failures from core assessment", () => {
+    const { perpsUi, getEl } = createM4UiHarness();
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+    const renderTelemetry = perpsUi.renderPerpsTelemetryBar as (
+      snap: unknown,
+    ) => void;
+    const feedBadge = perpsUi.formatPerpsFeedFreshnessBadgeHtml as (
+      feed: unknown,
+      fallbackFromCache?: boolean | null,
+    ) => string;
+
+    // 1. Direct live vs cached vs stale vs unavailable badge differentiation
+    expect(
+      feedBadge({
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+      }),
+    ).toContain('data-freshness-state="live">LIVE<');
+    expect(
+      feedBadge({
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: true,
+      }),
+    ).toContain('data-freshness-state="cached">CACHED<');
+    const staleBadge = feedBadge({
+      available: true,
+      status: "available",
+      freshness_status: "stale",
+      from_cache: true,
+    });
+    expect(staleBadge).toContain('data-freshness-state="stale">STALE CACHE<');
+    expect(staleBadge).not.toContain(">LIVE<");
+    expect(
+      feedBadge({
+        available: false,
+        status: "unavailable",
+        freshness_status: "unavailable",
+        from_cache: false,
+      }),
+    ).toContain('data-freshness-state="unavailable">UNAVAILABLE<');
+
+    // 2. Stale snapshot + stale optional feeds -> explicit warnings, NEVER labeled LIVE
+    const staleSnap = makeM4Snapshot({
+      market_stats: {
+        ...makeM4Snapshot().market_stats!,
+        freshness_status: "stale",
+        from_cache: true,
+        warning: "Serving stale cached Phoenix market stats (upstream 504).",
+      },
+      recent_fills: {
+        ...makeM4Snapshot().recent_fills!,
+        freshness_status: "stale",
+        from_cache: true,
+        warning: "Serving stale cached Phoenix recent fills (upstream timeout).",
+      },
+      data_freshness: {
+        ...makeM4Snapshot().data_freshness,
+        freshness_status: "stale",
+        from_cache: true,
+        upstream_warning: "Core book refresh timed out; serving stale cache.",
+        slot_skew: 12,
+        slot_skew_warning: "Orderbook and mark-price slots differ by 12 slots.",
+      },
+    });
+    renderTelemetry(staleSnap);
+    const staleMetaHtml = String(getEl("perps-market-freshness-meta").innerHTML);
+    expect(staleMetaHtml).toContain('data-freshness-state="stale"');
+    expect(staleMetaHtml).toContain("STALE CACHE");
+    expect(staleMetaHtml).not.toContain(">LIVE");
+
+    const staleAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      staleSnap,
+    );
+    renderFull(staleAssess);
+    const staleResHtml = String(getEl("perps-results-view").innerHTML);
+    expect(staleResHtml).toContain("data-m4-assessment-warning");
+    expect(staleResHtml).toContain("Core book refresh timed out");
+    expect(staleResHtml).toContain("Orderbook and mark-price slots differ by 12 slots.");
+    expect(staleResHtml).toContain("data-m4-stats-warning");
+    expect(staleResHtml).toContain("Serving stale cached Phoenix market stats");
+    expect(staleResHtml).toContain("data-m4-fills-warning");
+    expect(staleResHtml).toContain("Serving stale cached Phoenix recent fills");
+    expect(staleResHtml).not.toContain('data-freshness-state="live"');
+
+    // 3. Cached live (from_cache: true, freshness_status: "live") shows CACHED badge
+    const cachedSnap = makeM4Snapshot({
+      data_freshness: {
+        ...makeM4Snapshot().data_freshness,
+        freshness_status: "live",
+        from_cache: true,
+        age_seconds: 3,
+      },
+    });
+    renderTelemetry(cachedSnap);
+    expect(String(getEl("perps-market-freshness-meta").innerHTML)).toContain(
+      'data-freshness-state="cached">CACHED · 3s ago<',
+    );
+
+    // 4. Optional-feed failure without core assessment failure
+    const degradedOptSnap = makeM4Snapshot({
+      market_stats: {
+        ...makeM4Snapshot().market_stats!,
+        available: false,
+        status: "unavailable",
+        freshness_status: "unavailable",
+        oracle_price: null,
+        open_interest_base: null,
+        open_interest_usd: null,
+        day_volume_base: null,
+        day_volume_usd: null,
+        warning: "Phoenix stats endpoint returned HTTP 503.",
+      },
+      recent_fills: {
+        ...makeM4Snapshot().recent_fills!,
+        available: false,
+        status: "unavailable",
+        freshness_status: "unavailable",
+        raw_fills_count: 0,
+        market_order_count: 0,
+        taker_sell_order_count: null,
+        taker_buy_order_count: null,
+        median_market_order_usd: null,
+        max_market_order_usd: null,
+        total_market_order_volume_usd: null,
+        max_observed_intra_tx_sweep_bps: null,
+        top_recent_sweeps: [],
+        warning: "Phoenix fills endpoint timed out after 5000ms.",
+      },
+    });
+    const degradedAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      degradedOptSnap,
+    );
+    renderFull(degradedAssess);
+    const degradedHtml = String(getEl("perps-results-view").innerHTML);
+    // Core assessment remains healthy and complete
+    expect(degradedHtml).toContain("Est. Cost to Close");
+    expect(degradedHtml).toContain('data-m3-section="cost-attribution"');
+    expect(degradedHtml).toContain(
+      `${degradedAssess.exit_execution_estimate.total_estimated_exit_friction_bps!.toFixed(2)} bps`,
+    );
+    // Optional panels explicitly show UNAVAILABLE with zero misleading LIVE badges
+    expect(degradedHtml).toContain("data-m4-stats-unavailable");
+    expect(degradedHtml).toContain("Phoenix stats endpoint returned HTTP 503.");
+    expect(degradedHtml).toContain("data-m4-fills-unavailable");
+    expect(degradedHtml).toContain("Phoenix fills endpoint timed out after 5000ms.");
+    expect(degradedHtml).toContain(
+      'data-m4-stats-freshness><span class="badge badge-unavailable" data-freshness-state="unavailable">UNAVAILABLE</span>',
+    );
+    expect(degradedHtml).toContain(
+      'data-m4-fills-freshness><span class="badge badge-unavailable" data-freshness-state="unavailable">UNAVAILABLE</span>',
+    );
+  });
+
+  it("M4-B: escapes hostile backend-derived strings across all M4 assessment, telemetry, and Market Explorer DOM sinks", async () => {
+    const xssImg = `<img src=x onerror=alert(1)>`;
+    const xssAttr = `" onclick="alert(2)`;
+    const xssScript = `<script>alert(3)</script>`;
+
+    const hostileSnap = makeM4Snapshot({
+      market_stats: {
+        ...makeM4Snapshot().market_stats!,
+        freshness_status: "stale",
+        from_cache: true,
+        stats_timestamp_utc: `2027-01-01 ${xssScript}`,
+        upstream_symbol: `SOL${xssAttr}`,
+        warning: `Stats warning ${xssImg}`,
+      },
+      recent_fills: {
+        ...makeM4Snapshot().recent_fills!,
+        freshness_status: "stale",
+        from_cache: true,
+        sign_convention_note: `Sign note ${xssImg}`,
+        disclosure: `Disclosure ${xssScript}`,
+        warning: `Fills warning ${xssAttr}`,
+        top_recent_sweeps: [
+          {
+            ...makeM4Snapshot().recent_fills!.top_recent_sweeps[0]!,
+            transaction_signature: `tx${xssAttr}${xssImg}`,
+          },
+        ],
+      },
+      data_freshness: {
+        ...makeM4Snapshot().data_freshness,
+        upstream_warning: `Core warning ${xssImg}`,
+        slot_skew_warning: `Skew warning ${xssScript}`,
+      },
+    });
+    const hostileAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      hostileSnap,
+    );
+    if (hostileAssess.market_stats_context) {
+      hostileAssess.market_stats_context.oi_headroom_scope_note = `Scope ${xssImg} ${xssAttr}`;
+    }
+
+    const { perpsUi, getEl } = createM4UiHarness(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => hostileSnap,
+    }));
+    const renderTelemetry = perpsUi.renderPerpsTelemetryBar as (
+      snap: unknown,
+    ) => void;
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+    const inspectMarket = perpsUi.inspectExplorerMarket as (
+      sym: string,
+    ) => Promise<void>;
+
+    renderTelemetry(hostileSnap);
+    renderFull(hostileAssess);
+    await inspectMarket("SOL");
+
+    for (const id of [
+      "perps-market-bar",
+      "perps-results-view",
+      "markets-inspector-body",
+    ]) {
+      const rendered = String(getEl(id).innerHTML);
+      expect(rendered).not.toContain("<img ");
+      expect(rendered).not.toContain("<script>");
+      // Inspect every rendered HTML tag after stripping safely double-quoted
+      // attribute values (whose internal quotes are &quot;-escaped) and verify
+      // zero unescaped inline event-handler attributes exist on any tag.
+      const tags = rendered.match(/<[^>]+>/g) || [];
+      for (const tag of tags) {
+        const tagWithoutQuotedValues = tag.replace(/"[^"]*"/g, '""');
+        expect(tagWithoutQuotedValues).not.toMatch(/\son[a-z]+\s*=/i);
+      }
+    }
+    const resultsHtml = String(getEl("perps-results-view").innerHTML);
+    expect(resultsHtml).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(resultsHtml).toContain("&lt;script&gt;alert(3)&lt;/script&gt;");
+    expect(resultsHtml).toContain("&quot; onclick=&quot;alert(2)");
+  });
+
+  it("M4-B: prevents older out-of-order async responses from overwriting newer UI state on symbol changes and avoids duplicate pill requests", async () => {
+    const solSnap = makeM4Snapshot({ symbol: "SOL", mark_price: 100 });
+    const jupSnap = makeM4Snapshot({
+      symbol: "JUP",
+      mark_price: 0.75,
+      market: {
+        ...makeM4Snapshot().market,
+        symbol: "JUP",
+        name: "Jupiter",
+      },
+      market_stats: {
+        ...makeM4Snapshot().market_stats!,
+        upstream_symbol: "JUP",
+        oracle_price: 0.752,
+        open_interest_base: 5_000_000,
+      },
+    });
+    const solAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      solSnap,
+    );
+    const jupAssess = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 100_000, leverage: 5 },
+      jupSnap,
+    );
+
+    const deferreds: Record<string, Array<(val: unknown) => void>> = {};
+    const fetchedUrls: string[] = [];
+    const { perpsUi, getEl, quickPillSol } = createM4UiHarness(
+      (url: string, init?: RequestInit) => {
+        fetchedUrls.push(url);
+        let key = url;
+        if (url === "/api/perps/assessments" && init?.body) {
+          const parsed = JSON.parse(String(init.body)) as { symbol: string };
+          key = `POST:${parsed.symbol}`;
+        }
+        return new Promise((resolveFn) => {
+          const arr = deferreds[key] || [];
+          arr.push(resolveFn);
+          deferreds[key] = arr;
+        });
+      },
+    );
+
+    const jsonResp = (body: unknown) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => body,
+    });
+
+    const loadTelemetry = perpsUi.loadPerpsMarketTelemetry as (
+      sym: string,
+    ) => Promise<unknown>;
+    const submitAssessment = perpsUi.submitPerpsAssessment as (
+      payload: unknown,
+    ) => Promise<unknown>;
+    const inspectMarket = perpsUi.inspectExplorerMarket as (
+      sym: string,
+    ) => Promise<void>;
+
+    // 1. Out-of-order telemetry fetch: SOL started first (slow), JUP started second (fast)
+    const pSolTel = loadTelemetry("SOL");
+    const pJupTel = loadTelemetry("JUP");
+    // Resolve JUP first, then stale SOL second
+    deferreds["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    const jupTelRes = await pJupTel;
+    expect(jupTelRes).not.toBeNull();
+    expect(String(getEl("perps-market-bar").innerHTML)).toContain(
+      "Live Mark Price · JUP",
+    );
+
+    deferreds["/api/perps/market/SOL"]!.shift()!(jsonResp(solSnap));
+    const solTelRes = await pSolTel;
+    expect(solTelRes).toBeNull();
+    expect(String(getEl("perps-market-bar").innerHTML)).toContain(
+      "Live Mark Price · JUP",
+    );
+    expect(String(getEl("perps-market-bar").innerHTML)).not.toContain(
+      "Live Mark Price · SOL",
+    );
+
+    // 2. Out-of-order assessment POST: SOL started first (slow), JUP started second (fast)
+    const pSolAssess = submitAssessment({
+      symbol: "SOL",
+      side: "long",
+      notional_usd: 100_000,
+      leverage: 5,
+    });
+    const pJupAssess = submitAssessment({
+      symbol: "JUP",
+      side: "long",
+      notional_usd: 100_000,
+      leverage: 5,
+    });
+    deferreds["POST:JUP"]!.shift()!(jsonResp(jupAssess));
+    const jupAssessRes = await pJupAssess;
+    expect(jupAssessRes).not.toBeNull();
+    expect(String(getEl("perps-results-view").innerHTML)).toContain(
+      "JUP Perpetual",
+    );
+
+    deferreds["POST:SOL"]!.shift()!(jsonResp(solAssess));
+    const solAssessRes = await pSolAssess;
+    expect(solAssessRes).toBeNull();
+    expect(String(getEl("perps-results-view").innerHTML)).toContain(
+      "JUP Perpetual",
+    );
+    expect(String(getEl("perps-results-view").innerHTML)).not.toContain(
+      "SOL Perpetual",
+    );
+
+    // 3. Out-of-order Market Explorer inspection: SOL slow, JUP fast
+    const pSolInsp = inspectMarket("SOL");
+    const pJupInsp = inspectMarket("JUP");
+    deferreds["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await pJupInsp;
+    expect(String(getEl("markets-inspector-body").innerHTML)).toContain(
+      "JUP · $0.7500",
+    );
+    deferreds["/api/perps/market/SOL"]!.shift()!(jsonResp(solSnap));
+    await pSolInsp;
+    expect(String(getEl("markets-inspector-body").innerHTML)).toContain(
+      "JUP · $0.7500",
+    );
+    expect(String(getEl("markets-inspector-body").innerHTML)).not.toContain(
+      "SOL · $100.000",
+    );
+
+    // 4. Clicking already-selected quick-market pill (default SOL) does not trigger a duplicate fetch
+    const beforeCount = fetchedUrls.length;
+    await (quickPillSol.dispatch as (ev: string) => Promise<void>)("click");
+    expect(fetchedUrls.length).toBe(beforeCount);
+  });
+
+  it("M4-B: preserves historical v1.0/v1.1/M3 snapshot compatibility while enforcing strict M4 browser storage validation", () => {
+    const { perpsUi, getEl } = createM4UiHarness();
+    const isValid = perpsUi.isValidBrowserPerpsAssessment as (
+      val: unknown,
+    ) => boolean;
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+
+    const m4Assess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      makeM4Snapshot(),
+    );
+    expect(isValid(m4Assess)).toBe(true);
+
+    // Legacy v1.0 / M3 snapshot omitting both M4 optional contexts remains valid and renders cleanly
+    const legacyAssess = structuredClone(m4Assess) as unknown as Record<
+      string,
+      unknown
+    >;
+    delete legacyAssess.market_stats_context;
+    delete legacyAssess.recent_fills_context;
+    expect(isValid(legacyAssess)).toBe(true);
+
+    renderFull(legacyAssess);
+    const legacyHtml = String(getEl("perps-results-view").innerHTML);
+    expect(legacyHtml).toContain("data-m4-stats-legacy");
+    expect(legacyHtml).toContain("data-m4-fills-legacy");
+    expect(legacyHtml).toContain("NOT RECORDED");
+    expect(legacyHtml).toContain("Est. Cost to Close");
+
+    // Corrupted M4 records must be rejected by browser validator
+    const withRawFills = structuredClone(m4Assess) as unknown as {
+      recent_fills_context: Record<string, unknown>;
+    };
+    withRawFills.recent_fills_context.raw_fills = [];
+    expect(isValid(withRawFills)).toBe(false);
+
+    const withRemovedVerifiedFlag = structuredClone(m4Assess) as unknown as {
+      recent_fills_context: Record<string, unknown>;
+    };
+    withRemovedVerifiedFlag.recent_fills_context.direction_attribution_verified = true;
+    expect(isValid(withRemovedVerifiedFlag)).toBe(false);
+
+    const withInconsistentUnverified = structuredClone(m4Assess) as unknown as {
+      recent_fills_context: Record<string, unknown>;
+    };
+    withInconsistentUnverified.recent_fills_context.direction_inference_status =
+      "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION";
+    withInconsistentUnverified.recent_fills_context.closing_direction_order_count = 0;
+    expect(isValid(withInconsistentUnverified)).toBe(false);
+
+    const oversizedFills = structuredClone(m4Assess) as unknown as {
+      recent_fills_context: Record<string, unknown>;
+    };
+    oversizedFills.recent_fills_context.disclosure = "x".repeat(3100);
+    expect(isValid(oversizedFills)).toBe(false);
+
+    const negativeOi = structuredClone(m4Assess) as unknown as {
+      market_stats_context: Record<string, unknown>;
+    };
+    negativeOi.market_stats_context.open_interest_base = -5;
+    expect(isValid(negativeOi)).toBe(false);
+
+    const protoPolluted = JSON.parse(
+      JSON.stringify(m4Assess).replace(
+        '"oi_headroom_scope_note":',
+        '"__proto__":{"polluted":true},"oi_headroom_scope_note":',
+      ),
+    );
+    expect(isValid(protoPolluted)).toBe(false);
+  });
+
+  // =========================================================================
+  // M4-B AUDIT REMEDIATION REGRESSION TESTS (M4B-A1 THROUGH M4B-A4)
+  // =========================================================================
+
+  it("M4B-A1: prevents cross-slot, missing-slot, cross-symbol, legacy, and saved-snapshot live data mixing for stats and recent fills", async () => {
+    const liveSlot600Snap = makeM4Snapshot({
+      symbol: "SOL",
+      mark_price: 200,
+      orderbook_slot: 600,
+      mark_price_slot: 600,
+      market_stats: {
+        ...makeM4Snapshot().market_stats!,
+        mark_price: 200,
+        oracle_price: 200.5,
+        prev_day_mark_price: 195,
+        open_interest_base: 99_999,
+        open_interest_usd: 19_999_800,
+        current_funding_rate: 0.0005,
+        eight_hour_funding_rate: 0.004,
+        annualized_funding_rate: 0.5,
+        stats_timestamp_utc: "2027-01-01T01:00:00.000Z",
+      },
+      recent_fills: {
+        ...makeM4Snapshot().recent_fills!,
+        sign_convention_note: "LIVE_SLOT_600_FILLS_SENTINEL",
+        disclosure: "LIVE_SLOT_600_DISCLOSURE_SENTINEL",
+        window_end_utc: "2027-01-01T01:00:00.000Z",
+      },
+    });
+
+    const slot500Snap = makeM4Snapshot({
+      symbol: "SOL",
+      mark_price: 100,
+      orderbook_slot: 500,
+      mark_price_slot: 500,
+      market_stats: {
+        ...makeM4Snapshot().market_stats!,
+        freshness_status: "stale",
+        from_cache: true,
+        mark_price: 100,
+        oracle_price: 100.1,
+        prev_day_mark_price: 98.0,
+        open_interest_base: 12_000,
+        open_interest_usd: 1_200_000,
+        stats_timestamp_utc: "2027-01-01T00:00:00.000Z",
+        warning: "Slot 500 stale stats.",
+      },
+      recent_fills: {
+        ...makeM4Snapshot().recent_fills!,
+        sign_convention_note: "SLOT_500_FILLS_NOTE",
+        window_end_utc: "2027-01-01T00:00:00.000Z",
+      },
+    });
+    const slot500Assess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      slot500Snap,
+    );
+    const slot600Assess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      liveSlot600Snap,
+    );
+
+    const savedStore: Record<string, string> = {
+      exitiq_browser_perps_snapshots_v1: JSON.stringify([
+        {
+          saved_id: "saved-sol-600",
+          saved_at_utc: "2027-01-01T00:30:00.000Z",
+          storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+          assessment: slot600Assess,
+        },
+      ]),
+    };
+
+    const appSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/app.js"),
+      "utf-8",
+    );
+    const utilsSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/dashboard-utils.js"),
+      "utf-8",
+    );
+    const utilsSb: Record<string, unknown> = {};
+    utilsSb.window = utilsSb;
+    utilsSb.globalThis = utilsSb;
+    vm.runInNewContext(utilsSource, utilsSb);
+
+    const elMap = new Map<string, Record<string, unknown>>();
+    const makeEl = (id = "") => {
+      const classes = new Set<string>();
+      return {
+        id,
+        value: "",
+        innerHTML: "",
+        textContent: "",
+        disabled: false,
+        title: "",
+        dataset: {} as Record<string, string>,
+        style: {},
+        classList: {
+          add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+          remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+          toggle: (c: string, f?: boolean) =>
+            f ? classes.add(c) : classes.delete(c),
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: () => {},
+        getAttribute: () => null,
+        addEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        scrollIntoView: () => {},
+        focus: () => {},
+        select: () => {},
+      };
+    };
+    const sb: Record<string, unknown> = {
+      EXITIQ_UI: utilsSb.EXITIQ_UI,
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      console,
+      URLSearchParams,
+      TextEncoder,
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      localStorage: {
+        getItem: (k: string) => savedStore[k] ?? null,
+        setItem: (k: string, v: string) => {
+          savedStore[k] = v;
+        },
+        removeItem: () => {},
+      },
+      navigator: { clipboard: { writeText: async () => {} } },
+      location: {
+        search: "",
+        pathname: "/",
+        href: "http://127.0.0.1:3000/",
+        origin: "http://127.0.0.1:3000",
+      },
+      history: { pushState: () => {}, replaceState: () => {} },
+      scrollTo: () => {},
+      addEventListener: () => {},
+      innerWidth: 1280,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => liveSlot600Snap,
+      }),
+      document: {
+        getElementById: (id: string) => {
+          if (!elMap.has(id)) elMap.set(id, makeEl(id));
+          return elMap.get(id)!;
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        activeElement: null,
+      },
+    };
+    sb.window = sb;
+    sb.globalThis = sb;
+    vm.runInNewContext(appSource, sb);
+
+    const perpsUi = sb.EXITIQ_PERPS_UI as Record<string, unknown>;
+    const loadTelemetry = perpsUi.loadPerpsMarketTelemetry as (
+      sym: string,
+    ) => Promise<unknown>;
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+    const openSaved = perpsUi.openSavedPerpsAssessment as (
+      id: string,
+      reassess?: boolean,
+    ) => Promise<void>;
+    const applyStorageMode = perpsUi.applyStorageModeFromServer as (
+      m: string,
+    ) => void;
+    applyStorageMode("BROWSER_LOCAL_STORAGE_DEMO");
+
+    // Load live SOL slot 600 into state.perpsSnapshot
+    await loadTelemetry("SOL");
+
+    // 1. Live SOL slot 600 + assessment SOL slot 500 -> zero slot-600 leak into M4 panels
+    renderFull(slot500Assess);
+    const html1 = String(elMap.get("perps-results-view")!.innerHTML);
+    const m4StartIdx = html1.indexOf('data-m4-section="market-stats"');
+    expect(m4StartIdx).toBeGreaterThan(-1);
+    const m4PanelsHtml1 = html1.slice(m4StartIdx);
+    expect(m4PanelsHtml1).toMatch(/data-m4-stat="mark-price"[^>]*>\$100\.000</);
+    expect(m4PanelsHtml1).toMatch(/data-m4-stat="open-interest-base"[^>]*>12,000 SOL</);
+    expect(m4PanelsHtml1).toMatch(/data-m4-stat="prev-day-mark-price"[^>]*>Unavailable</);
+    expect(m4PanelsHtml1).toMatch(/data-m4-stat="current-funding-rate"[^>]*>Unavailable</);
+    expect(m4PanelsHtml1).not.toContain("$200.000");
+    expect(m4PanelsHtml1).not.toContain("$195.000");
+    expect(m4PanelsHtml1).not.toContain("99,999 SOL");
+    expect(m4PanelsHtml1).not.toContain("LIVE_SLOT_600_FILLS_SENTINEL");
+
+    // 2. Live SOL slot 600 + legacy SOL assessment (no M4 contexts) -> NOT RECORDED, zero leak
+    const legacySlot600 = structuredClone(slot600Assess) as unknown as Record<
+      string,
+      unknown
+    >;
+    delete legacySlot600.market_stats_context;
+    delete legacySlot600.recent_fills_context;
+    renderFull(legacySlot600);
+    const html2 = String(elMap.get("perps-results-view")!.innerHTML);
+    expect(html2).toContain("data-m4-stats-legacy");
+    expect(html2).toContain("data-m4-fills-legacy");
+    expect(html2).not.toContain("99,999 SOL");
+    expect(html2).not.toContain("LIVE_SLOT_600_FILLS_SENTINEL");
+
+    // 3. Saved historical SOL assessment (even at matching slot 600) while live SOL slot 600 exists -> no live merge
+    await openSaved("saved-sol-600", false);
+    const html3 = String(elMap.get("perps-results-view")!.innerHTML);
+    expect(html3).toContain("SAVED SNAPSHOT · NOT CURRENT LIVE BOOK");
+    // Persisted assessment fields render normally; snapshot-only fields render Unavailable
+    expect(html3).toMatch(/data-m4-stat="open-interest-base"[^>]*>99,999 SOL</);
+    expect(html3).toMatch(/data-m4-stat="prev-day-mark-price"[^>]*>Unavailable</);
+    expect(html3).toMatch(/data-m4-stat="current-funding-rate"[^>]*>Unavailable</);
+
+    // Clear saved viewing state via a fresh live render path (reset state by submitting live slot 600)
+    // 4. Exact matching SOL slot 600 and valid assessment context (non-saved) -> valid enrichment allowed
+    const hExact = createM4UiHarness(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => liveSlot600Snap,
+    }));
+    await (
+      hExact.perpsUi.loadPerpsMarketTelemetry as (s: string) => Promise<unknown>
+    )("SOL");
+    (hExact.perpsUi.renderPerpsAssessment as (r: unknown) => void)(
+      slot600Assess,
+    );
+    const html4 = String(hExact.getEl("perps-results-view").innerHTML);
+    expect(html4).toMatch(/data-m4-stat="prev-day-mark-price"[^>]*>\$195\.000</);
+    expect(html4).toMatch(/data-m4-stat="current-funding-rate"[^>]*>\+0\.0500%</);
+
+    // 5. Matching symbol ("SOL") but missing/malformed orderbook_slot -> zero live enrichment
+    const missingSlotAssess = structuredClone(slot600Assess) as unknown as {
+      market_context: Record<string, unknown>;
+    };
+    missingSlotAssess.market_context.orderbook_slot = null;
+    (hExact.perpsUi.renderPerpsAssessment as (r: unknown) => void)(
+      missingSlotAssess,
+    );
+    const html5 = String(hExact.getEl("perps-results-view").innerHTML);
+    expect(html5).toMatch(/data-m4-stat="prev-day-mark-price"[^>]*>Unavailable</);
+    expect(html5).toMatch(/data-m4-stat="current-funding-rate"[^>]*>Unavailable</);
+
+    // 6. Different symbol ("JUP") with identical orderbook_slot (600) -> zero live SOL enrichment
+    const jupSlot600Snap = makeM4Snapshot({
+      symbol: "JUP",
+      mark_price: 0.75,
+      orderbook_slot: 600,
+      mark_price_slot: 600,
+      market: { ...makeM4Snapshot().market, symbol: "JUP", name: "Jupiter" },
+      market_stats: {
+        ...makeM4Snapshot().market_stats!,
+        upstream_symbol: "JUP",
+        mark_price: 0.75,
+        oracle_price: 0.751,
+        prev_day_mark_price: 0.71,
+        open_interest_base: 500_000,
+        open_interest_usd: 375_000,
+        stats_timestamp_utc: "2027-01-01T01:00:00.000Z",
+      },
+    });
+    const jupSlot600Assess = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 50_000, leverage: 5 },
+      jupSlot600Snap,
+    );
+    (hExact.perpsUi.renderPerpsAssessment as (r: unknown) => void)(
+      jupSlot600Assess,
+    );
+    const html6 = String(hExact.getEl("perps-results-view").innerHTML);
+    expect(html6).toMatch(/data-m4-stat="mark-price"[^>]*>\$0\.7500</);
+    expect(html6).toMatch(/data-m4-stat="prev-day-mark-price"[^>]*>Unavailable</);
+    expect(html6).not.toContain("$195.000");
+    expect(html6).not.toContain("99,999 SOL");
+  });
+
+  it("M4B-A2: prevents superseded form POSTs, premature button unlocks, saved-open overwrites, superseded reassessments, and duplicate POSTs", async () => {
+    const solSnap = makeM4Snapshot({ symbol: "SOL", mark_price: 100 });
+    const jupSnap = makeM4Snapshot({
+      symbol: "JUP",
+      mark_price: 0.75,
+      market: { ...makeM4Snapshot().market, symbol: "JUP", name: "Jupiter" },
+    });
+    const solAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      solSnap,
+    );
+    const jupAssess = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 100_000, leverage: 5 },
+      jupSnap,
+    );
+
+    const jsonResp = (body: unknown) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => body,
+    });
+
+    // --- Cases 1, 2, 6, 7, 8: Form submit races, button lock ownership, duplicate suppression & normal single submit ---
+    const reqQueues: Record<string, Array<(val: unknown) => void>> = {};
+    const postPayloads: Array<{ symbol: string }> = [];
+    const { perpsUi, getEl } = createM4UiHarness(
+      (url: string, init?: RequestInit) => {
+        let key = url;
+        if (url === "/api/perps/assessments" && init?.body) {
+          const body = JSON.parse(String(init.body)) as { symbol: string };
+          postPayloads.push(body);
+          key = `POST:${body.symbol}`;
+        }
+        return new Promise((resolveFn) => {
+          const q = reqQueues[key] || [];
+          q.push(resolveFn);
+          reqQueues[key] = q;
+        });
+      },
+    );
+
+    const formEl = getEl("perps-form");
+    const runBtn = getEl("perps-run-btn");
+    const selectEl = getEl("perps-market-select");
+    const notionalEl = getEl("perps-notional-input");
+    const levEl = getEl("perps-leverage-input");
+    selectEl.value = "SOL";
+    notionalEl.value = "100000";
+    levEl.value = "5";
+
+    const dispatchSubmit = () =>
+      (formEl.dispatch as (ev: string, p: unknown) => Promise<void>)(
+        "submit",
+        { preventDefault: () => {} },
+      );
+
+    // Case 1: Superseded same-symbol telemetry returning null -> ZERO POST submissions
+    const pForm1 = dispatchSubmit();
+    const pConcurrentTel = (
+      perpsUi.loadPerpsMarketTelemetry as (s: string) => Promise<unknown>
+    )("SOL");
+    // Resolve concurrent telemetry #2 first, then superseded telemetry #1
+    reqQueues["/api/perps/market/SOL"]![1]!(jsonResp(solSnap));
+    await pConcurrentTel;
+    reqQueues["/api/perps/market/SOL"]![0]!(jsonResp(solSnap));
+    reqQueues["/api/perps/market/SOL"] = [];
+    await pForm1;
+    expect(postPayloads.length).toBe(0);
+
+    // Case 2: Older form finally block cannot unlock a newer submission's button
+    const pOldSolForm = dispatchSubmit();
+    expect(runBtn.disabled).toBe(true);
+    // Switch symbol to JUP via select change (supersedes SOL submit and unlocks for JUP)
+    selectEl.value = "JUP";
+    const pJupChangeTel = (
+      selectEl.dispatch as (ev: string) => Promise<void>
+    )("change");
+    // Resolve JUP change telemetry
+    reqQueues["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await pJupChangeTel;
+    expect(runBtn.disabled).toBe(false);
+    // Start newer JUP form submit (locks runBtn for JUP)
+    const pNewJupForm = dispatchSubmit();
+    expect(runBtn.disabled).toBe(true);
+    // Now resolve the older superseded SOL telemetry -> its finally MUST NOT unlock JUP's button!
+    reqQueues["/api/perps/market/SOL"]!.shift()!(jsonResp(solSnap));
+    await pOldSolForm;
+    expect(runBtn.disabled).toBe(true);
+    expect(postPayloads.length).toBe(0);
+
+    // Case 6: Duplicate form submission while JUP submit is in flight -> ignored, zero duplicate POSTs
+    const pDupJupForm = dispatchSubmit();
+    await pDupJupForm;
+    // Complete JUP telemetry + JUP POST
+    reqQueues["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(postPayloads.length).toBe(1);
+    expect(postPayloads[0]!.symbol).toBe("JUP");
+    reqQueues["POST:JUP"]!.shift()!(jsonResp(jupAssess));
+    await pNewJupForm;
+    expect(runBtn.disabled).toBe(false);
+    expect(String(getEl("perps-results-view").innerHTML)).toContain(
+      "JUP Perpetual",
+    );
+
+    // Case 7: Normal single submission succeeds cleanly
+    selectEl.value = "SOL";
+    const pSolSelect = (selectEl.dispatch as (ev: string) => Promise<void>)(
+      "change",
+    );
+    reqQueues["/api/perps/market/SOL"]!.shift()!(jsonResp(solSnap));
+    await pSolSelect;
+    const beforeSingleCount = postPayloads.length;
+    const pSingle = dispatchSubmit();
+    reqQueues["/api/perps/market/SOL"]!.shift()!(jsonResp(solSnap));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(postPayloads.length).toBe(beforeSingleCount + 1);
+    reqQueues["POST:SOL"]!.shift()!(jsonResp(solAssess));
+    await pSingle;
+    expect(runBtn.disabled).toBe(false);
+    expect(String(getEl("perps-results-view").innerHTML)).toContain(
+      "SOL Perpetual",
+    );
+
+    // Case 4 & Case 5: Superseded reassessment cannot submit; newest reassessment succeeds
+    const reassessBtn = getEl("perps-reassess-btn");
+    const countBeforeSupersededReassess = postPayloads.length;
+    const pSupersededReassess = (
+      reassessBtn.dispatch as (ev: string) => Promise<void>
+    )("click");
+    // Switch symbol to JUP while SOL reassessment telemetry is in flight
+    selectEl.value = "JUP";
+    const pSwitchToJup = (selectEl.dispatch as (ev: string) => Promise<void>)(
+      "change",
+    );
+    reqQueues["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await pSwitchToJup;
+    // Resolve stale SOL reassessment telemetry -> MUST NOT POST!
+    reqQueues["/api/perps/market/SOL"]!.shift()!(jsonResp(solSnap));
+    await pSupersededReassess;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(postPayloads.length).toBe(countBeforeSupersededReassess);
+
+    // Now render JUP and run an unsuperseded (newest) reassessment -> succeeds cleanly!
+    (perpsUi.renderPerpsAssessment as (r: unknown) => void)(jupAssess);
+    const freshReassessBtn = getEl("perps-reassess-btn");
+    const countBeforeValidReassess = postPayloads.length;
+    const pValidReassess = (
+      freshReassessBtn.dispatch as (ev: string) => Promise<void>
+    )("click");
+    reqQueues["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(postPayloads.length).toBe(countBeforeValidReassess + 1);
+    expect(postPayloads[postPayloads.length - 1]!.symbol).toBe("JUP");
+    reqQueues["POST:JUP"]!.shift()!(jsonResp(jupAssess));
+    await pValidReassess;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(String(getEl("perps-comparison-slot").innerHTML)).toContain(
+      "Fresh Live Snapshot",
+    );
+
+    // Case 8: Overlapping refresh button clicks do not issue duplicate telemetry/POST calls
+    const refreshBtn = getEl("perps-refresh-btn");
+    const countBeforeRefresh = postPayloads.length;
+    const pRef1 = (refreshBtn.dispatch as (ev: string) => Promise<void>)(
+      "click",
+    );
+    const pRef2 = (refreshBtn.dispatch as (ev: string) => Promise<void>)(
+      "click",
+    );
+    expect(reqQueues["/api/perps/market/JUP"]!.length).toBe(1);
+    reqQueues["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(postPayloads.length).toBe(countBeforeRefresh + 1);
+    reqQueues["POST:JUP"]!.shift()!(jsonResp(jupAssess));
+    await Promise.all([pRef1, pRef2]);
+
+    // Case 3: Slow saved SOL open followed by fast saved JUP open -> JUP remains rendered
+    const savedStorage: Record<string, string> = {
+      exitiq_browser_perps_snapshots_v1: JSON.stringify([
+        {
+          saved_id: "saved-SOL",
+          saved_at_utc: "2027-01-01T00:00:00.000Z",
+          storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+          assessment: solAssess,
+        },
+        {
+          saved_id: "saved-JUP",
+          saved_at_utc: "2027-01-01T00:01:00.000Z",
+          storage_mode: "BROWSER_LOCAL_STORAGE_DEMO",
+          assessment: jupAssess,
+        },
+      ]),
+    };
+    const savedDefs: Record<string, Array<(v: unknown) => void>> = {};
+    const appSrc = readFileSync(
+      resolve(PROJECT_ROOT, "public/app.js"),
+      "utf-8",
+    );
+    const utilsSrc = readFileSync(
+      resolve(PROJECT_ROOT, "public/dashboard-utils.js"),
+      "utf-8",
+    );
+    const uSb: Record<string, unknown> = {};
+    uSb.window = uSb;
+    uSb.globalThis = uSb;
+    vm.runInNewContext(utilsSrc, uSb);
+    const sElMap = new Map<string, Record<string, unknown>>();
+    const makeSavedEl = (id = "") => {
+      const classes = new Set<string>();
+      return {
+        id,
+        value: "",
+        innerHTML: "",
+        textContent: "",
+        disabled: false,
+        title: "",
+        dataset: {} as Record<string, string>,
+        style: {},
+        classList: {
+          add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+          remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+          toggle: (c: string, f?: boolean) =>
+            f ? classes.add(c) : classes.delete(c),
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: () => {},
+        getAttribute: () => null,
+        addEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        scrollIntoView: () => {},
+        focus: () => {},
+        select: () => {},
+      };
+    };
+    const sSb: Record<string, unknown> = {
+      EXITIQ_UI: uSb.EXITIQ_UI,
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      console,
+      URLSearchParams,
+      TextEncoder,
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      localStorage: {
+        getItem: (k: string) => savedStorage[k] ?? null,
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      navigator: { clipboard: { writeText: async () => {} } },
+      location: {
+        search: "",
+        pathname: "/",
+        href: "http://127.0.0.1:3000/",
+        origin: "http://127.0.0.1:3000",
+      },
+      history: { pushState: () => {}, replaceState: () => {} },
+      scrollTo: () => {},
+      addEventListener: () => {},
+      innerWidth: 1280,
+      fetch: (url: string) =>
+        new Promise((res) => {
+          const q = savedDefs[url] || [];
+          q.push(res);
+          savedDefs[url] = q;
+        }),
+      document: {
+        getElementById: (id: string) => {
+          if (!sElMap.has(id)) sElMap.set(id, makeSavedEl(id));
+          return sElMap.get(id)!;
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        activeElement: null,
+      },
+    };
+    sSb.window = sSb;
+    sSb.globalThis = sSb;
+    vm.runInNewContext(appSrc, sSb);
+    const savedUi = sSb.EXITIQ_PERPS_UI as Record<string, unknown>;
+    (savedUi.applyStorageModeFromServer as (m: string) => void)(
+      "BROWSER_LOCAL_STORAGE_DEMO",
+    );
+    const openSaved = savedUi.openSavedPerpsAssessment as (
+      id: string,
+      reassess?: boolean,
+    ) => Promise<void>;
+    const pOpenSol = openSaved("saved-SOL", false);
+    // Allow saved-SOL to enter its in-flight telemetry fetch before saved-JUP starts
+    await new Promise((r) => setTimeout(r, 10));
+    expect(savedDefs["/api/perps/market/SOL"]?.length).toBe(1);
+    const pOpenJup = openSaved("saved-JUP", false);
+    await new Promise((r) => setTimeout(r, 10));
+    savedDefs["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await pOpenJup;
+    expect(String(sElMap.get("perps-results-view")!.innerHTML)).toContain(
+      "JUP Perpetual",
+    );
+    // Resolve stale slow SOL telemetry -> MUST NOT overwrite JUP!
+    savedDefs["/api/perps/market/SOL"]!.shift()!(jsonResp(solSnap));
+    await pOpenSol;
+    const finalSavedHtml = String(sElMap.get("perps-results-view")!.innerHTML);
+    expect(finalSavedHtml).toContain("JUP Perpetual");
+    expect(finalSavedHtml).not.toContain("SOL Perpetual");
+  });
+
+  it("M4B-A3: renders stale stats, stale fills, upstream, slot-skew, deduplicated, and escaped hostile warnings in Market Explorer inspector", async () => {
+    const xss = `<img src=x onerror=alert(1)>`;
+    const dupWarn = `Duplicate upstream notice ${xss}`;
+    const snap = makeM4Snapshot({
+      market_stats: {
+        ...makeM4Snapshot().market_stats!,
+        available: true,
+        status: "available",
+        freshness_status: "stale",
+        from_cache: true,
+        warning: `Stale stats warning ${xss}`,
+      },
+      recent_fills: {
+        ...makeM4Snapshot().recent_fills!,
+        available: true,
+        status: "available",
+        freshness_status: "stale",
+        from_cache: true,
+        warning: dupWarn,
+      },
+      data_freshness: {
+        ...makeM4Snapshot().data_freshness,
+        freshness_status: "stale",
+        from_cache: true,
+        upstream_warning: dupWarn,
+        slot_skew: 9,
+        slot_skew_warning: `Slot skew warning " onclick="alert(2)`,
+      },
+    });
+
+    const { perpsUi, getEl } = createM4UiHarness(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => snap,
+    }));
+
+    await (
+      perpsUi.inspectExplorerMarket as (sym: string) => Promise<void>
+    )("SOL");
+    const html = String(getEl("markets-inspector-body").innerHTML);
+
+    expect(html).toContain("data-m4-inspector-warning");
+    expect(html).toContain("data-m4-inspector-stats-warning");
+    expect(html).toContain("Stale stats warning &lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain("Slot skew warning &quot; onclick=&quot;alert(2)");
+    // Duplicate warning shared between df.upstream_warning and rf.warning is rendered once, not duplicated
+    const dupCount = html.split("Duplicate upstream notice").length - 1;
+    expect(dupCount).toBe(1);
+    expect(html).not.toContain("<img ");
+    const tags = html.match(/<[^>]+>/g) || [];
+    for (const tag of tags) {
+      expect(tag.replace(/"[^"]*"/g, '""')).not.toMatch(/\son[a-z]+\s*=/i);
+    }
+
+    // Distinct stale fills warning renders under data-m4-inspector-fills-warning
+    const snapDistinctFillsWarn = makeM4Snapshot({
+      recent_fills: {
+        ...makeM4Snapshot().recent_fills!,
+        available: true,
+        status: "available",
+        freshness_status: "stale",
+        from_cache: true,
+        warning: "Distinct stale fills warning",
+      },
+    });
+    const h2 = createM4UiHarness(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => snapDistinctFillsWarn,
+    }));
+    await (
+      h2.perpsUi.inspectExplorerMarket as (sym: string) => Promise<void>
+    )("SOL");
+    const html2 = String(h2.getEl("markets-inspector-body").innerHTML);
+    expect(html2).toContain("data-m4-inspector-fills-warning");
+    expect(html2).toContain("Distinct stale fills warning");
+  });
+
+  it("M4B-A4: accepts ordinary and cross-realm plain objects while rejecting null-prototype, nested null-prototype chains, class instances, arrays, and unexpected own keys", () => {
+    const { perpsUi } = createM4UiHarness();
+    const hasOnlyAllowed = perpsUi.hasOnlyAllowedBrowserOwnKeys as (
+      obj: unknown,
+      allowed: Set<string>,
+    ) => boolean;
+    const isValid = perpsUi.isValidBrowserPerpsAssessment as (
+      val: unknown,
+    ) => boolean;
+    const allowed = new Set(["a", "b"]);
+
+    // 1. Ordinary object
+    expect(hasOnlyAllowed({ a: 1 }, allowed)).toBe(true);
+    // 2. JSON.parse localStorage-style object
+    expect(hasOnlyAllowed(JSON.parse('{"a":1,"b":2}'), allowed)).toBe(true);
+    // 3. Cross-realm ordinary object
+    const crossRealmPlain = vm.runInNewContext("({ a: 1 })", {});
+    expect(hasOnlyAllowed(crossRealmPlain, allowed)).toBe(true);
+    // 4. Object.create(null)
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    nullProto.a = 1;
+    expect(hasOnlyAllowed(nullProto, allowed)).toBe(false);
+    // 5. Object.create(Object.create(null)) nested null-prototype chain
+    const nestedNullProto = Object.create(Object.create(null)) as Record<
+      string,
+      unknown
+    >;
+    nestedNullProto.a = 1;
+    expect(hasOnlyAllowed(nestedNullProto, allowed)).toBe(false);
+    // 5b. Spoofed non-native constructor on null-prototype chain
+    const spoofedProto = Object.create(null) as Record<string, unknown>;
+    function ObjectCtor() {}
+    Object.defineProperty(ObjectCtor, "name", { value: "Object" });
+    ObjectCtor.prototype = spoofedProto;
+    spoofedProto.constructor = ObjectCtor;
+    spoofedProto.hasOwnProperty = Object.prototype.hasOwnProperty;
+    spoofedProto.toString = Object.prototype.toString;
+    const spoofedObj = Object.create(spoofedProto) as Record<string, unknown>;
+    spoofedObj.a = 1;
+    expect(hasOnlyAllowed(spoofedObj, allowed)).toBe(false);
+    // 6. Class instance
+    class CustomRecord {
+      a = 1;
+    }
+    expect(hasOnlyAllowed(new CustomRecord(), allowed)).toBe(false);
+    // 7. Array
+    expect(hasOnlyAllowed([], allowed)).toBe(false);
+    // 8. Unexpected own key
+    expect(hasOnlyAllowed({ a: 1, extra: 2 }, allowed)).toBe(false);
+
+    // End-to-end via isValidBrowserPerpsAssessment: nested null-proto market_stats_context rejected
+    const baseAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      makeM4Snapshot(),
+    );
+    expect(isValid(baseAssess)).toBe(true);
+    const badAssess = structuredClone(baseAssess) as unknown as Record<
+      string,
+      unknown
+    >;
+    const badStats = Object.create(Object.create(null)) as Record<
+      string,
+      unknown
+    >;
+    Object.assign(badStats, baseAssess.market_stats_context);
+    badAssess.market_stats_context = badStats;
+    expect(isValid(badAssess)).toBe(false);
+  });
+
+  it("M4B-R1: prevents stale #perps-recalc-now-btn telemetry from posting after symbol switch while preserving valid recalculation", async () => {
+    const solSnap = makeM4Snapshot({ symbol: "SOL", mark_price: 100 });
+    const jupSnap = makeM4Snapshot({
+      symbol: "JUP",
+      mark_price: 0.75,
+      market: { ...makeM4Snapshot().market, symbol: "JUP", name: "Jupiter" },
+    });
+    const solAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      solSnap,
+    );
+    const jupAssess = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 250_000, leverage: 5 },
+      jupSnap,
+    );
+
+    const jsonResp = (body: unknown) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => body,
+    });
+
+    const reqQueues: Record<string, Array<(val: unknown) => void>> = {};
+    const postPayloads: Array<{ symbol: string; notional_usd: number }> = [];
+    const { perpsUi, getEl } = createM4UiHarness(
+      (url: string, init?: RequestInit) => {
+        let key = url;
+        if (url === "/api/perps/assessments" && init?.body) {
+          const body = JSON.parse(String(init.body)) as {
+            symbol: string;
+            notional_usd: number;
+          };
+          postPayloads.push(body);
+          key = `POST:${body.symbol}`;
+        }
+        return new Promise((resolveFn) => {
+          const q = reqQueues[key] || [];
+          q.push(resolveFn);
+          reqQueues[key] = q;
+        });
+      },
+    );
+
+    const selectEl = getEl("perps-market-select");
+    const notionalEl = getEl("perps-notional-input");
+    const levEl = getEl("perps-leverage-input");
+    selectEl.value = "SOL";
+    notionalEl.value = "100000";
+    levEl.value = "5";
+
+    // Establish initial SOL assessment so editing inputs triggers #perps-recalc-now-btn
+    const pInit = (
+      perpsUi.submitPerpsAssessment as (p: unknown) => Promise<unknown>
+    )({
+      symbol: "SOL",
+      side: "long",
+      notional_usd: 100_000,
+      leverage: 5,
+    });
+    reqQueues["POST:SOL"]!.shift()!(jsonResp(solAssess));
+    await pInit;
+    expect(postPayloads.length).toBe(1);
+
+    // Change notional on SOL -> syncPerpsFormIndicators renders #perps-recalc-now-btn
+    notionalEl.value = "250000";
+    await (notionalEl.dispatch as (ev: string) => Promise<void>)("input");
+    const recalcBtnSol = getEl("perps-recalc-now-btn");
+    expect(String(getEl("perps-stale-notice").innerHTML)).toContain(
+      "perps-recalc-now-btn",
+    );
+
+    // 1. Start recalculation for SOL, keep SOL telemetry unresolved, switch market to JUP
+    const pStaleRecalc = (
+      recalcBtnSol.dispatch as (ev: string) => Promise<void>
+    )("click");
+    expect(reqQueues["/api/perps/market/SOL"]?.length).toBe(1);
+
+    selectEl.value = "JUP";
+    const pSwitchJup = (selectEl.dispatch as (ev: string) => Promise<void>)(
+      "change",
+    );
+    reqQueues["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await pSwitchJup;
+
+    // Resolve old SOL telemetry -> MUST NOT issue any POST request
+    reqQueues["/api/perps/market/SOL"]!.shift()!(jsonResp(solSnap));
+    await pStaleRecalc;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(postPayloads.length).toBe(1);
+
+    // 2. Valid current-market recalculation for JUP still works cleanly
+    const recalcBtnJup = getEl("perps-recalc-now-btn");
+    expect(String(getEl("perps-stale-notice").innerHTML)).toContain("JUP");
+    const pValidRecalc = (
+      recalcBtnJup.dispatch as (ev: string) => Promise<void>
+    )("click");
+    reqQueues["/api/perps/market/JUP"]!.shift()!(jsonResp(jupSnap));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(postPayloads.length).toBe(2);
+    expect(postPayloads[1]!.symbol).toBe("JUP");
+    expect(postPayloads[1]!.notional_usd).toBe(250_000);
+    reqQueues["POST:JUP"]!.shift()!(jsonResp(jupAssess));
+    await pValidRecalc;
+    expect(String(getEl("perps-results-view").innerHTML)).toContain(
+      "JUP Perpetual",
+    );
+  });
 });

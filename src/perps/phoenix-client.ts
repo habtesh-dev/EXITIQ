@@ -8,7 +8,9 @@ import {
   PERPS_ASSESSMENT_SCHEMA_VERSION,
   PHOENIX_PERPS_BASE_URL,
   SLOT_SKEW_WARNING_THRESHOLD,
+  PhoenixFillsResponseSchema,
   PhoenixFundingRatesResponseSchema,
+  PhoenixLatestMarketStatsResponseSchema,
   PhoenixMarkPriceResponseSchema,
   PhoenixMarketSymbolSchema,
   PhoenixMarketsResponseSchema,
@@ -17,6 +19,7 @@ import {
   computeSlotSkewDiagnostics,
   computeTopOfBookMetrics,
   normalizeOrderbookLevelsWithDiagnostics,
+  parseJsSafeUint64TimestampMs,
   parseOpenInterestCapBaseLots,
   safeRoundFinite,
   type OrderbookSanitizationSummary,
@@ -25,11 +28,22 @@ import {
   type PerpsLeverageTier,
   type PerpsMarketListItem,
   type PerpsMarketSnapshot,
+  type PerpsMarketStatsSummary,
+  type PerpsRecentFillsSummary,
+  type PhoenixFillsResponse,
   type PhoenixFundingRatesResponse,
+  type PhoenixLatestMarketStatsResponse,
   type PhoenixMarkPriceResponse,
   type PhoenixMarket,
   type PhoenixOrderbookResponse,
 } from "./phoenix.schema.js";
+import {
+  MAX_FILLS_SUMMARY_BYTES,
+  RECENT_FILLS_SAMPLE_LIMIT,
+  buildUnavailableRecentFillsSummary,
+  enforceRecentFillsSummaryByteBudget,
+  summarizeRecentPhoenixFills,
+} from "./fills-analyzer.js";
 
 export { SLOT_SKEW_WARNING_THRESHOLD };
 
@@ -41,7 +55,10 @@ const DEFAULT_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB hard ceiling
 const MARKETS_FRESH_TTL_MS = 60_000;
 const FUNDING_FRESH_TTL_MS = 30_000;
+const STATS_FRESH_TTL_MS = 15_000;
+const FILLS_FRESH_TTL_MS = 15_000;
 const BOOK_FRESH_TTL_MS = 5_000;
+const DEFAULT_MAX_SYMBOL_CACHE_ENTRIES = 128;
 const MAX_RETRIES = 1;
 
 const PRIORITY_SYMBOLS = [
@@ -62,27 +79,40 @@ const PRIORITY_SYMBOLS = [
   "PYTH",
 ];
 
-const ALLOWED_PATH_PATTERNS = [
-  /^\/v1\/view\/exchange\/markets$/,
-  /^\/v1\/view\/orderbook\/[A-Za-z0-9_-]{1,24}$/,
-  /^\/v1\/market\/[A-Za-z0-9_-]{1,24}\/mark-price$/,
-  /^\/v1\/funding\/[A-Za-z0-9_-]{1,24}\/rates$/,
+interface AllowedPhoenixRoute {
+  readonly pattern: RegExp;
+  readonly requiredQuery: string | null;
+}
+
+const ALLOWED_PHOENIX_ROUTES: readonly AllowedPhoenixRoute[] = [
+  { pattern: /^\/v1\/view\/exchange\/markets$/, requiredQuery: null },
+  {
+    pattern: /^\/v1\/view\/orderbook\/[A-Za-z0-9_-]{1,24}$/,
+    requiredQuery: null,
+  },
+  {
+    pattern: /^\/v1\/market\/[A-Za-z0-9_-]{1,24}\/mark-price$/,
+    requiredQuery: null,
+  },
+  {
+    pattern: /^\/v1\/funding\/[A-Za-z0-9_-]{1,24}\/rates$/,
+    requiredQuery: null,
+  },
+  {
+    pattern: /^\/v1\/market\/[A-Za-z0-9_-]{1,24}\/stats\/latest$/,
+    requiredQuery: null,
+  },
+  {
+    pattern: /^\/v1\/trades\/[A-Za-z0-9_-]{1,24}\/fills$/,
+    requiredQuery: `?limit=${RECENT_FILLS_SAMPLE_LIMIT}`,
+  },
 ];
 
-const FORBIDDEN_PATH_TOKENS = [
-  "/execute",
-  "/trade",
-  "/cancel",
-  "/withdraw",
-  "/deposit",
-  "/sign",
-  "/wallet",
-  "/account",
-  "..",
-  "\0",
-  "?",
-  "#",
-];
+const FORBIDDEN_SEGMENT_PATTERN =
+  /\/(execute|trade|ix|order|orders|cancel|withdraw|deposit|sign|wallet|account|auth|users|traders)(\/|$)/i;
+
+const RAW_FORBIDDEN_CHARS_PATTERN = /[\u0000-\u0020\u007f\\#@%:]/;
+const RAW_DOT_SEGMENT_PATTERN = /(^|\/)\.\.?(\/|$|\?)/;
 
 export class PhoenixUpstreamError extends Error {
   public readonly statusCode: number;
@@ -97,31 +127,124 @@ export class PhoenixUpstreamError extends Error {
 }
 
 /**
- * Enforces that every Phoenix request is strictly HTTPS GET to an allowlisted
- * read-only public endpoint on `perp-api.phoenix.trade`.
+ * Enforces that every Phoenix request is strictly HTTPS GET to one of the six
+ * allowlisted read-only public endpoints on `perp-api.phoenix.trade`, with
+ * pre-parse smuggling rejection, segment-boundary forbidden-route checks,
+ * strict per-route query allowlisting (`?limit=200` on `/fills` only), and
+ * post-parse exact round-trip verification.
  */
 export function assertReadOnlyPhoenixEndpoint(path: string): URL {
-  const lower = path.toLowerCase();
-  if (FORBIDDEN_PATH_TOKENS.some((tok) => lower.includes(tok))) {
+  if (typeof path !== "string" || path.length === 0) {
     throw new SecurityGuardrailError(
-      `Forbidden Phoenix endpoint path "${path}" in read-only mode`,
+      "Phoenix endpoint path must be a non-empty string",
     );
   }
-  if (!ALLOWED_PATH_PATTERNS.some((re) => re.test(path))) {
+
+  // Pre-parse raw input rejections
+  if (!path.startsWith("/") || path.startsWith("//")) {
+    throw new SecurityGuardrailError(
+      `Phoenix endpoint path "${path}" must start with a single leading slash`,
+    );
+  }
+  if (
+    RAW_FORBIDDEN_CHARS_PATTERN.test(path) ||
+    /\s/.test(path) ||
+    path.includes("//") ||
+    RAW_DOT_SEGMENT_PATTERN.test(path)
+  ) {
+    throw new SecurityGuardrailError(
+      `Forbidden or non-canonical Phoenix endpoint path "${path}" in read-only mode`,
+    );
+  }
+
+  const firstQueryIdx = path.indexOf("?");
+  if (firstQueryIdx !== -1 && path.indexOf("?", firstQueryIdx + 1) !== -1) {
+    throw new SecurityGuardrailError(
+      `Malformed query string in Phoenix endpoint path "${path}"`,
+    );
+  }
+
+  const rawPathname =
+    firstQueryIdx === -1 ? path : path.slice(0, firstQueryIdx);
+  const rawSearch = firstQueryIdx === -1 ? "" : path.slice(firstQueryIdx);
+
+  if (FORBIDDEN_SEGMENT_PATTERN.test(rawPathname)) {
+    throw new SecurityGuardrailError(
+      `Forbidden Phoenix endpoint segment in path "${path}" in read-only mode`,
+    );
+  }
+
+  const matchedRoute = ALLOWED_PHOENIX_ROUTES.find((route) =>
+    route.pattern.test(rawPathname),
+  );
+  if (!matchedRoute) {
     throw new SecurityGuardrailError(
       `Phoenix path "${path}" is not in the read-only endpoint allowlist`,
     );
   }
 
-  const url = new URL(path, PHOENIX_PERPS_BASE_URL);
-  if (url.protocol !== "https:") {
-    throw new SecurityGuardrailError("Phoenix client requires HTTPS");
-  }
-  if (!ALLOWED_PHOENIX_HOSTNAMES.has(url.hostname.toLowerCase())) {
+  if (matchedRoute.requiredQuery === null) {
+    if (rawSearch !== "") {
+      throw new SecurityGuardrailError(
+        `Query parameters are forbidden for Phoenix endpoint "${rawPathname}"`,
+      );
+    }
+  } else if (rawSearch !== matchedRoute.requiredQuery) {
     throw new SecurityGuardrailError(
-      `Phoenix hostname "${url.hostname}" is not allowlisted`,
+      `Phoenix endpoint "${rawPathname}" requires exact query "${matchedRoute.requiredQuery}"`,
     );
   }
+
+  let url: URL;
+  try {
+    url = new URL(path, PHOENIX_PERPS_BASE_URL);
+  } catch {
+    throw new SecurityGuardrailError(
+      `Invalid Phoenix endpoint URL constructed from "${path}"`,
+    );
+  }
+
+  if (
+    url.origin !== PHOENIX_PERPS_BASE_URL ||
+    url.protocol !== "https:" ||
+    !ALLOWED_PHOENIX_HOSTNAMES.has(url.hostname.toLowerCase()) ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.port !== "" ||
+    url.hash !== ""
+  ) {
+    throw new SecurityGuardrailError(
+      `Phoenix URL "${url.href}" violated read-only origin/host guardrails`,
+    );
+  }
+
+  const roundTripPath = `${url.pathname}${url.search}`;
+  if (roundTripPath !== path) {
+    throw new SecurityGuardrailError(
+      `Phoenix endpoint path "${path}" failed canonical round-trip check`,
+    );
+  }
+
+  const searchEntries = [...url.searchParams.entries()];
+  if (matchedRoute.requiredQuery === null) {
+    if (url.search !== "" || searchEntries.length !== 0) {
+      throw new SecurityGuardrailError(
+        `Unexpected query parameters on Phoenix endpoint "${url.pathname}"`,
+      );
+    }
+  } else {
+    if (
+      url.search !== matchedRoute.requiredQuery ||
+      searchEntries.length !== 1 ||
+      searchEntries[0]?.[0] !== "limit" ||
+      searchEntries[0]?.[1] !== String(RECENT_FILLS_SAMPLE_LIMIT)
+    ) {
+      throw new SecurityGuardrailError(
+        `Phoenix endpoint "${url.pathname}" query failed strict allowlist verification`,
+      );
+    }
+  }
+
   return url;
 }
 
@@ -138,6 +261,20 @@ export type PhoenixTransport = (
 interface CacheEntry<T> {
   value: T;
   fetchedAtMs: number;
+  seq?: number;
+  sourceTimestampMs?: number | null;
+}
+
+interface InFlightFetch<T> {
+  startedAtMs: number;
+  seq: number;
+  promise: Promise<{
+    value: T;
+    fetchedAtMs: number;
+    fromCache: boolean;
+    stale: boolean;
+    warning: string | null;
+  }>;
 }
 
 export interface PhoenixPerpsClientOptions {
@@ -147,10 +284,15 @@ export interface PhoenixPerpsClientOptions {
   marketsTtlMs?: number;
   bookTtlMs?: number;
   fundingTtlMs?: number;
+  statsTtlMs?: number;
+  fillsTtlMs?: number;
+  maxSymbolCacheEntries?: number;
   maxRetries?: number;
 }
 
-function createDefaultIPv4Transport(): PhoenixTransport {
+export function createDefaultIPv4Transport(
+  requestImpl: typeof https.request = https.request,
+): PhoenixTransport {
   const agent = new https.Agent({
     keepAlive: true,
     maxSockets: 6,
@@ -170,11 +312,52 @@ function createDefaultIPv4Transport(): PhoenixTransport {
         rejectReq(err);
       };
 
-      const req = https.request(
+      try {
+        if (
+          !(url instanceof URL) ||
+          url.protocol !== "https:" ||
+          url.username !== "" ||
+          url.password !== "" ||
+          url.port !== "" ||
+          url.hash !== "" ||
+          url.origin !== PHOENIX_PERPS_BASE_URL ||
+          !ALLOWED_PHOENIX_HOSTNAMES.has(url.hostname.toLowerCase())
+        ) {
+          doneReject(
+            new SecurityGuardrailError(
+              `Phoenix transport rejected non-allowlisted URL "${String(url)}"`,
+            ),
+          );
+          return;
+        }
+        const requestPath = `${url.pathname}${url.search}`;
+        const validated = assertReadOnlyPhoenixEndpoint(requestPath);
+        if (
+          validated.href !== url.href ||
+          url.origin !== validated.origin ||
+          url.hostname.toLowerCase() !== validated.hostname.toLowerCase()
+        ) {
+          doneReject(
+            new SecurityGuardrailError(
+              `Phoenix transport rejected non-canonical URL "${url.href}"`,
+            ),
+          );
+          return;
+        }
+      } catch (guardErr) {
+        doneReject(
+          guardErr instanceof Error ? guardErr : new Error(String(guardErr)),
+        );
+        return;
+      }
+
+      const requestPath = `${url.pathname}${url.search}`;
+
+      const req = requestImpl(
         {
           hostname: url.hostname,
           port: 443,
-          path: url.pathname,
+          path: requestPath,
           method: "GET",
           family: 4,
           agent,
@@ -207,7 +390,7 @@ function createDefaultIPv4Transport(): PhoenixTransport {
                 new PhoenixUpstreamError(
                   `Phoenix response exceeded ${MAX_RESPONSE_BYTES} byte limit`,
                   502,
-                  url.pathname,
+                  requestPath,
                 ),
               );
               return;
@@ -240,7 +423,7 @@ function createDefaultIPv4Transport(): PhoenixTransport {
                 new PhoenixUpstreamError(
                   `Failed to decode Phoenix response: ${decodeErr instanceof Error ? decodeErr.message : String(decodeErr)}`,
                   502,
-                  url.pathname,
+                  requestPath,
                 ),
               );
             }
@@ -251,7 +434,7 @@ function createDefaultIPv4Transport(): PhoenixTransport {
               new PhoenixUpstreamError(
                 `Phoenix response stream error: ${err.message}`,
                 502,
-                url.pathname,
+                requestPath,
               ),
             );
           });
@@ -264,7 +447,7 @@ function createDefaultIPv4Transport(): PhoenixTransport {
           new PhoenixUpstreamError(
             `Phoenix request timed out after ${timeoutMs}ms`,
             504,
-            url.pathname,
+            requestPath,
           ),
         );
       });
@@ -274,7 +457,7 @@ function createDefaultIPv4Transport(): PhoenixTransport {
           new PhoenixUpstreamError(
             `Phoenix network error: ${err.message}`,
             502,
-            url.pathname,
+            requestPath,
           ),
         );
       });
@@ -304,6 +487,72 @@ export function mapPhoenixMarketToListItem(m: PhoenixMarket): PerpsMarketListIte
 }
 
 /**
+ * Exact canonical symbol matcher for Phoenix REST stats and fill payloads.
+ * Permits ONLY exact match (`"SOL"`) or the documented OpenAPI `"-PERP"` alias
+ * (`"SOL-PERP"`), never permissive substring matching or broad suffix stripping.
+ */
+export function matchesCanonicalPhoenixSymbol(
+  upstreamSymbol: string,
+  canonicalSymbol: string,
+): boolean {
+  const normalizedUpstream = upstreamSymbol.trim().toUpperCase();
+  const normalizedCanonical = canonicalSymbol.trim().toUpperCase();
+  if (normalizedUpstream.length === 0 || normalizedCanonical.length === 0) {
+    return false;
+  }
+  return (
+    normalizedUpstream === normalizedCanonical ||
+    normalizedUpstream === `${normalizedCanonical}-PERP`
+  );
+}
+
+function cloneRecentFillsSummary(
+  summary: PerpsRecentFillsSummary,
+  overrides?: {
+    fromCache?: boolean;
+    freshnessStatus?: PerpsFreshnessStatus;
+    warning?: string | null;
+  },
+): PerpsRecentFillsSummary {
+  const cloned: PerpsRecentFillsSummary = {
+    ...summary,
+    from_cache: overrides?.fromCache ?? summary.from_cache,
+    freshness_status: overrides?.freshnessStatus ?? summary.freshness_status,
+    warning: overrides?.warning !== undefined ? overrides.warning : summary.warning,
+    top_recent_sweeps: summary.top_recent_sweeps.map((s) => ({ ...s })),
+  };
+  return enforceRecentFillsSummaryByteBudget(cloned);
+}
+
+function buildUnavailableMarketStatsSummary(
+  warning: string,
+): PerpsMarketStatsSummary {
+  return {
+    available: false,
+    status: "unavailable",
+    freshness_status: "unavailable",
+    from_cache: false,
+    fetched_at_utc: null,
+    stats_timestamp_ms: null,
+    stats_timestamp_utc: null,
+    upstream_symbol: null,
+    mark_price: null,
+    oracle_price: null,
+    prev_day_mark_price: null,
+    open_interest_base: null,
+    open_interest_usd: null,
+    day_volume_base: null,
+    day_volume_usd: null,
+    current_funding_rate: null,
+    eight_hour_funding_rate: null,
+    annualized_funding_rate: null,
+    circulating_supply: null,
+    market_cap: null,
+    warning,
+  };
+}
+
+/**
  * Strictly read-only, TTL-cached Phoenix Perpetuals REST API client with
  * explicit freshness metadata and graceful stale-while-error disclosure.
  */
@@ -314,6 +563,9 @@ export class PhoenixPerpsClient {
   private readonly marketsTtlMs: number;
   private readonly bookTtlMs: number;
   private readonly fundingTtlMs: number;
+  private readonly statsTtlMs: number;
+  private readonly fillsTtlMs: number;
+  private readonly maxSymbolCacheEntries: number;
   private readonly maxRetries: number;
 
   private marketsCache: CacheEntry<PhoenixMarket[]> | null = null;
@@ -329,6 +581,24 @@ export class PhoenixPerpsClient {
     string,
     CacheEntry<PhoenixFundingRatesResponse>
   >();
+  private readonly statsCache = new Map<
+    string,
+    CacheEntry<PhoenixLatestMarketStatsResponse>
+  >();
+  /** Compact summary-only cache (never retains raw `FillRecord[]` or raw REST payloads). */
+  private readonly fillsCache = new Map<
+    string,
+    CacheEntry<PerpsRecentFillsSummary>
+  >();
+  private readonly statsInFlight = new Map<
+    string,
+    InFlightFetch<PhoenixLatestMarketStatsResponse>
+  >();
+  private readonly fillsInFlight = new Map<
+    string,
+    InFlightFetch<PerpsRecentFillsSummary>
+  >();
+  private nextCacheWriteSeq = 0;
 
   constructor(options: PhoenixPerpsClientOptions = {}) {
     this.transport = options.transport ?? createDefaultIPv4Transport();
@@ -337,7 +607,200 @@ export class PhoenixPerpsClient {
     this.marketsTtlMs = options.marketsTtlMs ?? MARKETS_FRESH_TTL_MS;
     this.bookTtlMs = options.bookTtlMs ?? BOOK_FRESH_TTL_MS;
     this.fundingTtlMs = options.fundingTtlMs ?? FUNDING_FRESH_TTL_MS;
+    this.statsTtlMs = options.statsTtlMs ?? STATS_FRESH_TTL_MS;
+    this.fillsTtlMs = options.fillsTtlMs ?? FILLS_FRESH_TTL_MS;
+    this.maxSymbolCacheEntries = Math.max(
+      1,
+      Math.floor(
+        options.maxSymbolCacheEntries ?? DEFAULT_MAX_SYMBOL_CACHE_ENTRIES,
+      ),
+    );
     this.maxRetries = options.maxRetries ?? MAX_RETRIES;
+  }
+
+  private setBoundedSymbolCache<T>(
+    cache: Map<string, CacheEntry<T>>,
+    canonicalSymbol: string,
+    entry: CacheEntry<T>,
+  ): void {
+    const safeKey = PhoenixMarketSymbolSchema.parse(canonicalSymbol);
+    if (!cache.has(safeKey) && cache.size >= this.maxSymbolCacheEntries) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+    cache.set(safeKey, entry);
+  }
+
+  /**
+   * Read-only cache diagnostics for auditing canonical-symbol key isolation,
+   * bounded cache cardinality, and zero raw fill-array retention.
+   */
+  public getCacheDiagnostics(): {
+    statsKeys: string[];
+    fillsKeys: string[];
+    statsSize: number;
+    fillsSize: number;
+    maxSymbolCacheEntries: number;
+    fillsCacheContainsRawArrays: boolean;
+    fillsCacheMaxSerializedBytes: number;
+    statsInFlightCount: number;
+    fillsInFlightCount: number;
+  } {
+    let fillsCacheContainsRawArrays = false;
+    let fillsCacheMaxSerializedBytes = 0;
+    for (const entry of this.fillsCache.values()) {
+      const val = entry.value as unknown as Record<string, unknown>;
+      if (
+        "data" in val ||
+        "fills" in val ||
+        "raw_fills" in val ||
+        "rawFills" in val
+      ) {
+        fillsCacheContainsRawArrays = true;
+      }
+      const bytes = Buffer.byteLength(JSON.stringify(entry.value), "utf-8");
+      if (bytes > fillsCacheMaxSerializedBytes) {
+        fillsCacheMaxSerializedBytes = bytes;
+      }
+    }
+    return {
+      statsKeys: [...this.statsCache.keys()],
+      fillsKeys: [...this.fillsCache.keys()],
+      statsSize: this.statsCache.size,
+      fillsSize: this.fillsCache.size,
+      maxSymbolCacheEntries: this.maxSymbolCacheEntries,
+      fillsCacheContainsRawArrays,
+      fillsCacheMaxSerializedBytes,
+      statsInFlightCount: this.statsInFlight.size,
+      fillsInFlightCount: this.fillsInFlight.size,
+    };
+  }
+
+  private async fetchOptionalWithRaceSafeCache<T>(params: {
+    cache: Map<string, CacheEntry<T>>;
+    inFlightMap: Map<string, InFlightFetch<T>>;
+    canonicalSymbol: string;
+    ttlMs: number;
+    path: string;
+    parse: (raw: unknown, fetchedAtMs: number) => {
+      value: T;
+      sourceTimestampMs: number | null;
+    };
+  }): Promise<{
+    value: T;
+    fetchedAtMs: number;
+    fromCache: boolean;
+    stale: boolean;
+    warning: string | null;
+  }> {
+    const safeKey = PhoenixMarketSymbolSchema.parse(params.canonicalSymbol);
+    const now = this.nowMs();
+    const cached = params.cache.get(safeKey);
+    if (cached && now - cached.fetchedAtMs <= params.ttlMs) {
+      return {
+        value: cached.value,
+        fetchedAtMs: cached.fetchedAtMs,
+        fromCache: true,
+        stale: false,
+        warning: null,
+      };
+    }
+
+    // Deduplicate concurrent refreshes started within the active TTL window
+    const existingInFlight = params.inFlightMap.get(safeKey);
+    if (existingInFlight && now - existingInFlight.startedAtMs <= params.ttlMs) {
+      return existingInFlight.promise;
+    }
+
+    const seq = ++this.nextCacheWriteSeq;
+    const fetchPromise = (async () => {
+      try {
+        const rawValidated = await this.fetchJsonValidated(
+          params.path,
+          (raw) => raw,
+        );
+        const fetchedAtMs = this.nowMs();
+        const { value, sourceTimestampMs } = params.parse(
+          rawValidated,
+          fetchedAtMs,
+        );
+
+        // Monotonic generation & source-timestamp guard prevents out-of-order stale overwrites
+        const latestCached = params.cache.get(safeKey);
+        const supersededByNewerSeq =
+          latestCached?.seq !== undefined && latestCached.seq > seq;
+        const supersededByNewerSourceTs =
+          latestCached !== undefined &&
+          latestCached.sourceTimestampMs !== null &&
+          latestCached.sourceTimestampMs !== undefined &&
+          sourceTimestampMs !== null &&
+          latestCached.sourceTimestampMs > sourceTimestampMs;
+
+        if (latestCached && (supersededByNewerSeq || supersededByNewerSourceTs)) {
+          // ACC-02: Compute staleness strictly from latestCached.fetchedAtMs vs TTL.
+          // Never report freshness_status "live" when returning an expired cached entry.
+          const isExpired =
+            fetchedAtMs - latestCached.fetchedAtMs > params.ttlMs;
+          const staleWarning = isExpired
+            ? supersededByNewerSourceTs
+              ? "Serving cached Phoenix data (stale): upstream returned an older timestamp than the cached snapshot"
+              : "Serving cached Phoenix data (stale): cached snapshot TTL expired during concurrent refresh"
+            : null;
+          return {
+            value: latestCached.value,
+            fetchedAtMs: latestCached.fetchedAtMs,
+            fromCache: true,
+            stale: isExpired,
+            warning: staleWarning,
+          };
+        }
+
+        this.setBoundedSymbolCache(params.cache, safeKey, {
+          value,
+          fetchedAtMs,
+          seq,
+          sourceTimestampMs,
+        });
+        return {
+          value,
+          fetchedAtMs,
+          fromCache: false,
+          stale: false,
+          warning: null,
+        };
+      } catch (err) {
+        const warmCached = params.cache.get(safeKey);
+        if (warmCached) {
+          const reason =
+            err instanceof Error ? err.message : "Phoenix upstream unreachable";
+          return {
+            value: warmCached.value,
+            fetchedAtMs: warmCached.fetchedAtMs,
+            fromCache: true,
+            stale: true,
+            warning: `Serving cached Phoenix data (stale): ${redactSecrets(reason)}`,
+          };
+        }
+        throw err;
+      }
+    })();
+
+    const inFlightEntry: InFlightFetch<T> = {
+      startedAtMs: now,
+      seq,
+      promise: fetchPromise,
+    };
+    params.inFlightMap.set(safeKey, inFlightEntry);
+
+    try {
+      return await fetchPromise;
+    } finally {
+      if (params.inFlightMap.get(safeKey) === inFlightEntry) {
+        params.inFlightMap.delete(safeKey);
+      }
+    }
   }
 
   private async fetchJsonValidated<T>(
@@ -539,11 +1002,15 @@ export class PhoenixPerpsClient {
     const obPath = `/v1/view/orderbook/${canonicalSymbol}`;
     const mpPath = `/v1/market/${canonicalSymbol}/mark-price`;
     const frPath = `/v1/funding/${canonicalSymbol}/rates`;
+    const statsPath = `/v1/market/${canonicalSymbol}/stats/latest`;
+    const fillsPath = `/v1/trades/${canonicalSymbol}/fills?limit=${RECENT_FILLS_SAMPLE_LIMIT}`;
 
-    // 2. Fetch orderbook, mark price, and non-fatal funding concurrently (R-1)
+    // 2. Fetch all 5 per-symbol upstream resources concurrently via Promise.all.
+    // Funding, market stats, and recent fills are strictly non-fatal.
     const orderbookPromise = this.fetchWithCache({
       cached: this.orderbookCache.get(canonicalSymbol),
-      setCached: (entry) => this.orderbookCache.set(canonicalSymbol, entry),
+      setCached: (entry) =>
+        this.setBoundedSymbolCache(this.orderbookCache, canonicalSymbol, entry),
       ttlMs: this.bookTtlMs,
       path: obPath,
       parse: (raw) => PhoenixOrderbookResponseSchema.parse(raw),
@@ -551,7 +1018,8 @@ export class PhoenixPerpsClient {
 
     const markPricePromise = this.fetchWithCache({
       cached: this.markPriceCache.get(canonicalSymbol),
-      setCached: (entry) => this.markPriceCache.set(canonicalSymbol, entry),
+      setCached: (entry) =>
+        this.setBoundedSymbolCache(this.markPriceCache, canonicalSymbol, entry),
       ttlMs: this.bookTtlMs,
       path: mpPath,
       parse: (raw) => PhoenixMarkPriceResponseSchema.parse(raw),
@@ -561,7 +1029,12 @@ export class PhoenixPerpsClient {
       try {
         const frRes = await this.fetchWithCache({
           cached: this.fundingCache.get(canonicalSymbol),
-          setCached: (entry) => this.fundingCache.set(canonicalSymbol, entry),
+          setCached: (entry) =>
+            this.setBoundedSymbolCache(
+              this.fundingCache,
+              canonicalSymbol,
+              entry,
+            ),
           ttlMs: this.fundingTtlMs,
           path: frPath,
           parse: (raw) => PhoenixFundingRatesResponseSchema.parse(raw),
@@ -604,11 +1077,220 @@ export class PhoenixPerpsClient {
       }
     })();
 
-    const [obRes, mpRes, funding] = await Promise.all([
-      orderbookPromise,
-      markPricePromise,
-      fundingPromise,
-    ]);
+    const statsPromise: Promise<
+      | {
+          ok: true;
+          value: PhoenixLatestMarketStatsResponse;
+          fetchedAtMs: number;
+          fromCache: boolean;
+          stale: boolean;
+          warning: string | null;
+        }
+      | { ok: false; warning: string }
+    > = (async () => {
+      try {
+        const statsRes = await this.fetchOptionalWithRaceSafeCache({
+          cache: this.statsCache,
+          inFlightMap: this.statsInFlight,
+          canonicalSymbol,
+          ttlMs: this.statsTtlMs,
+          path: statsPath,
+          parse: (raw) => {
+            const parsed = PhoenixLatestMarketStatsResponseSchema.parse(raw);
+            if (!matchesCanonicalPhoenixSymbol(parsed.symbol, canonicalSymbol)) {
+              throw new PhoenixUpstreamError(
+                `Phoenix stats symbol mismatch: expected "${canonicalSymbol}" (or "${canonicalSymbol}-PERP"), received "${parsed.symbol}"`,
+                502,
+                statsPath,
+              );
+            }
+            const parsedTs = parseJsSafeUint64TimestampMs(parsed.timestamp_ms);
+            if (parsedTs === null) {
+              throw new PhoenixUpstreamError(
+                `Phoenix stats timestamp_ms out of safe UTC range`,
+                502,
+                statsPath,
+              );
+            }
+            return {
+              value: parsed,
+              sourceTimestampMs: parsedTs.timestamp_ms,
+            };
+          },
+        });
+        return {
+          ok: true,
+          value: statsRes.value,
+          fetchedAtMs: statsRes.fetchedAtMs,
+          fromCache: statsRes.fromCache,
+          stale: statsRes.stale,
+          warning: statsRes.warning,
+        };
+      } catch (statsErr) {
+        return {
+          ok: false,
+          warning: `Market stats feed unavailable: ${redactSecrets(statsErr instanceof Error ? statsErr.message : String(statsErr))}`,
+        };
+      }
+    })();
+
+    const fillsPromise: Promise<PerpsRecentFillsSummary> = (async () => {
+      try {
+        const fillsRes = await this.fetchOptionalWithRaceSafeCache({
+          cache: this.fillsCache,
+          inFlightMap: this.fillsInFlight,
+          canonicalSymbol,
+          ttlMs: this.fillsTtlMs,
+          path: fillsPath,
+          parse: (raw, fetchedAtMs) => {
+            const parsed: PhoenixFillsResponse =
+              PhoenixFillsResponseSchema.parse(raw);
+            for (const fill of parsed.data) {
+              if (
+                !matchesCanonicalPhoenixSymbol(
+                  fill.marketSymbol,
+                  canonicalSymbol,
+                )
+              ) {
+                throw new PhoenixUpstreamError(
+                  `Phoenix fills cross-symbol mismatch: expected "${canonicalSymbol}" (or "${canonicalSymbol}-PERP"), received "${fill.marketSymbol}"`,
+                  502,
+                  fillsPath,
+                );
+              }
+            }
+            const summary = summarizeRecentPhoenixFills(parsed.data, {
+              hasMore: parsed.hasMore,
+              freshnessStatus: "live",
+              fromCache: false,
+              fetchedAtUtc: new Date(fetchedAtMs).toISOString(),
+              warning: null,
+            });
+            if (
+              Buffer.byteLength(JSON.stringify(summary), "utf-8") >=
+              MAX_FILLS_SUMMARY_BYTES
+            ) {
+              throw new PhoenixUpstreamError(
+                "Summarized Phoenix fills exceeded byte budget",
+                502,
+                fillsPath,
+              );
+            }
+            const sourceTsMs =
+              summary.window_end_utc !== null
+                ? Date.parse(summary.window_end_utc)
+                : null;
+            return {
+              value: summary,
+              sourceTimestampMs:
+                sourceTsMs !== null && Number.isFinite(sourceTsMs)
+                  ? sourceTsMs
+                  : null,
+            };
+          },
+        });
+        return cloneRecentFillsSummary(fillsRes.value, {
+          fromCache: fillsRes.fromCache,
+          freshnessStatus: fillsRes.stale
+            ? "stale"
+            : fillsRes.value.status === "unavailable"
+              ? "unavailable"
+              : "live",
+          warning: fillsRes.warning ?? fillsRes.value.warning,
+        });
+      } catch (fillsErr) {
+        return buildUnavailableRecentFillsSummary(
+          `Recent fills feed unavailable: ${redactSecrets(fillsErr instanceof Error ? fillsErr.message : String(fillsErr))}`,
+        );
+      }
+    })();
+
+    const [obRes, mpRes, funding, statsOutcome, recentFills] =
+      await Promise.all([
+        orderbookPromise,
+        markPricePromise,
+        fundingPromise,
+        statsPromise,
+        fillsPromise,
+      ]);
+
+    const marketStats: PerpsMarketStatsSummary = (() => {
+      if (!statsOutcome.ok) {
+        return buildUnavailableMarketStatsSummary(statsOutcome.warning);
+      }
+      const rawStats = statsOutcome.value;
+      const parsedTs = parseJsSafeUint64TimestampMs(rawStats.timestamp_ms);
+      // Reject non-positive reference prices defensively (M4A-06)
+      if (
+        !(Number.isFinite(rawStats.mark_price) && rawStats.mark_price > 0) ||
+        !(Number.isFinite(rawStats.oracle_price) && rawStats.oracle_price > 0) ||
+        !(
+          Number.isFinite(rawStats.prev_day_mark_price) &&
+          rawStats.prev_day_mark_price > 0
+        )
+      ) {
+        return buildUnavailableMarketStatsSummary(
+          "Market stats feed unavailable: upstream reference price is non-positive or non-finite",
+        );
+      }
+      // open_interest is already in human base units (CompactJsonFloat); NEVER scale by baseLotsDecimals.
+      const snapshotMarkPrice = mpRes.value.markPrice.price;
+      const rawOiUsd =
+        Number.isFinite(rawStats.open_interest) &&
+        Number.isFinite(snapshotMarkPrice) &&
+        snapshotMarkPrice > 0
+          ? rawStats.open_interest * snapshotMarkPrice
+          : Number.NaN;
+      const openInterestUsd = safeRoundFinite(rawOiUsd, 2);
+
+      return {
+        available: true,
+        status: "available",
+        freshness_status: statsOutcome.stale ? "stale" : "live",
+        from_cache: statsOutcome.fromCache,
+        fetched_at_utc: new Date(statsOutcome.fetchedAtMs).toISOString(),
+        stats_timestamp_ms: parsedTs ? parsedTs.timestamp_ms : null,
+        stats_timestamp_utc: parsedTs ? parsedTs.timestamp_utc : null,
+        upstream_symbol: rawStats.symbol,
+        mark_price: rawStats.mark_price,
+        oracle_price: rawStats.oracle_price,
+        prev_day_mark_price: rawStats.prev_day_mark_price,
+        open_interest_base: Number.isFinite(rawStats.open_interest)
+          ? rawStats.open_interest
+          : null,
+        open_interest_usd: openInterestUsd,
+        day_volume_base: Number.isFinite(rawStats.day_volume_base)
+          ? rawStats.day_volume_base
+          : null,
+        day_volume_usd: Number.isFinite(rawStats.day_volume_usd)
+          ? rawStats.day_volume_usd
+          : null,
+        current_funding_rate: Number.isFinite(rawStats.current_funding_rate)
+          ? rawStats.current_funding_rate
+          : null,
+        eight_hour_funding_rate: Number.isFinite(
+          rawStats.eight_hour_funding_rate,
+        )
+          ? rawStats.eight_hour_funding_rate
+          : null,
+        annualized_funding_rate: Number.isFinite(
+          rawStats.annualized_funding_rate,
+        )
+          ? rawStats.annualized_funding_rate
+          : null,
+        circulating_supply:
+          typeof rawStats.circulating_supply === "number" &&
+          Number.isFinite(rawStats.circulating_supply)
+            ? rawStats.circulating_supply
+            : null,
+        market_cap:
+          typeof rawStats.market_cap === "number" &&
+          Number.isFinite(rawStats.market_cap)
+            ? rawStats.market_cap
+            : null,
+        warning: statsOutcome.warning,
+      };
+    })();
 
     // Aggregate duplicate price tuples, drop invalid/overflow entries, and sort canonically
     const bidNorm = normalizeOrderbookLevelsWithDiagnostics(
@@ -758,6 +1440,8 @@ export class PhoenixPerpsClient {
       bid_levels_count: bids.length,
       ask_levels_count: asks.length,
       funding,
+      market_stats: marketStats,
+      recent_fills: recentFills,
       risk_parameters: {
         max_leverage: maxLev,
         initial_margin_rate_pct: initialMarginRatePct,
@@ -789,6 +1473,8 @@ export class PhoenixPerpsClient {
           obPath,
           mpPath,
           frPath,
+          statsPath,
+          fillsPath,
         ],
         slot_skew: slotSkewDiag.slot_skew,
         mixed_feed_freshness: slotSkewDiag.mixed_feed_freshness,

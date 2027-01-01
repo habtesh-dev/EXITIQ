@@ -361,7 +361,7 @@
 
           <!-- 5-Column Spacious Hairline-Divided Market Telemetry Strip -->
           <div id="perps-market-bar" class="perps-telemetry-bar v2-market-metrics">
-            <p class="empty-inline" style="padding:14px 20px;">Loading live Phoenix perpetual order book, mark price, and funding…</p>
+            <p class="empty-inline" style="padding:14px 20px;">Loading live Phoenix perpetual order book, mark price, funding, and optional market stats…</p>
           </div>
         </section>
 
@@ -502,7 +502,8 @@
                   Select any active Phoenix perpetual market above, choose Long or Short, enter a notional size,
                   and click <strong>Analyze Exit</strong>. EXITIQ walks the live Phoenix order book to report
                   four-component closing-cost attribution, visible liquidity structure, size sensitivity, adverse stress
-                  scenarios, and illustrative single-position liquidation estimates.
+                  scenarios, illustrative single-position liquidation estimates, and optional market statistics and
+                  observed recent-fill context.
                 </p>
               </div>
             </div>
@@ -520,7 +521,7 @@
             <h1 id="markets-page-heading">Market Explorer</h1>
             <p class="v4-page-lead">
               Search and inspect active Phoenix perpetual markets using live read-only REST data (<code>perp-api.phoenix.trade</code>).
-              Only verified API fields are displayed — zero fabricated volume or open-interest figures.
+              Live order-book depth, optional market statistics, and bounded recent-fill summaries are displayed with explicit <code>Unavailable</code> fallbacks — never fabricated.
             </p>
           </div>
           <div class="v4-page-header-actions">

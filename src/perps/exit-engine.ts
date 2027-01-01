@@ -1,7 +1,14 @@
 import {
+  MAX_FILLS_SUMMARY_BYTES,
+  truncateUtf8Safe,
+} from "./fills-analyzer.js";
+import {
   PERPS_ASSESSMENT_SCHEMA_VERSION,
   PERPS_EXECUTION_DISCLAIMER,
+  PERPS_FILLS_SIGN_CONVENTION_NOTE,
   PERPS_MARGIN_DISCLAIMER,
+  PERPS_OI_HEADROOM_SCOPE_NOTE,
+  PERPS_RECENT_FILLS_DISCLOSURE,
   PERPS_STRESS_DISCLAIMER,
   MAX_BASE_LOTS_DECIMALS_ABS,
   PerpsExitAssessmentRequestSchema,
@@ -20,11 +27,17 @@ import {
   type PerpsCoverageTrustStatus,
   type PerpsDiscardedCountStatus,
   type PerpsExitAssessmentRequest,
+  type PerpsFillsDirectionInferenceStatus,
+  type PerpsFillsSignedConventionObservation,
+  type PerpsFreshnessStatus,
   type PerpsIllustrativeLiquidationPriceStatus,
   type PerpsLeverageTier,
   type PerpsMarketSnapshot,
+  type PerpsMarketStatsSummary,
   type PerpsMeasurementReasonCode,
   type PerpsOpenInterestCapStatus,
+  type PerpsRecentFillSweep,
+  type PerpsRecentFillsSummary,
   type PerpsTierSelectionStatus,
   type PerpsUniformTickGridStatus,
   type PhoenixOrderbookLevel,
@@ -1321,6 +1334,75 @@ export interface ExitResilienceDimension {
   explanation: string;
 }
 
+export interface PerpsMarketStatsContext {
+  available: boolean;
+  status: "available" | "unavailable";
+  freshness_status: PerpsFreshnessStatus;
+  fetched_at_utc: string | null;
+  stats_timestamp_utc: string | null;
+  oracle_price: number | null;
+  /** Open interest in human base units (never scaled by `baseLotsDecimals`). */
+  open_interest_base: number | null;
+  open_interest_usd: number | null;
+  /** 24h volume in human base units (never scaled by `baseLotsDecimals`). */
+  day_volume_base: number | null;
+  day_volume_usd: number | null;
+  /** `(position_base / open_interest_base) * 100`, or `null` when unavailable or denominator is zero. */
+  position_pct_of_open_interest: number | null;
+  /** `(notional_usd / day_volume_usd) * 100`, or `null` when unavailable or denominator is zero. */
+  position_pct_of_day_volume: number | null;
+  /** `(open_interest_base / open_interest_cap_base_units) * 100`, or `null` when unavailable or denominator is zero. */
+  current_market_oi_utilization_pct: number | null;
+  /** `max(0, open_interest_cap_base_units - open_interest_base)` in human base units, or `null` when unavailable. */
+  remaining_market_oi_headroom_base: number | null;
+  /** Remaining market-wide OI headroom valued in USD at snapshot mark price, or `null` when unavailable. */
+  remaining_market_oi_headroom_usd: number | null;
+  oi_headroom_scope_note: string;
+  warning: string | null;
+}
+
+export interface PerpsRecentFillsContext {
+  available: boolean;
+  status: "available" | "empty" | "unavailable";
+  freshness_status: PerpsFreshnessStatus;
+  fetched_at_utc: string | null;
+  sample_limit: 200;
+  has_more: boolean | null;
+  raw_fills_count: number;
+  discarded_rows_count: number;
+  mixed_direction_tx_count: number;
+  /** Explicit empirical direction-inference status (never an authoritative OpenAPI contract claim); any non-`EMPIRICAL_OPPOSITE_SIGN_INFERENCE` state forces directional counts to `null` and sweep `taker_side` to `"unknown"`. */
+  direction_inference_status: PerpsFillsDirectionInferenceStatus;
+  signed_direction_convention_observed: PerpsFillsSignedConventionObservation;
+  sign_convention_note: string;
+  window_start_utc: string | null;
+  window_end_utc: string | null;
+  window_span_seconds: number | null;
+  closing_direction_taker_side: "taker_sell" | "taker_buy";
+  /** Empirically inferred closing-direction `PlaceMarketOrder` count, or `null` when direction inference is unavailable (never converted to `0`). */
+  closing_direction_order_count: number | null;
+  /** Empirically inferred opposite-direction `PlaceMarketOrder` count, or `null` when direction inference is unavailable (never converted to `0`). */
+  opposite_direction_order_count: number | null;
+  market_order_count: number;
+  median_market_order_usd: number | null;
+  max_market_order_usd: number | null;
+  total_market_order_volume_usd: number | null;
+  multi_level_sweep_count: number;
+  max_observed_intra_tx_sweep_bps: number | null;
+  uncross_crank_fills_count: number;
+  uncross_crank_volume_usd: number | null;
+  liquidation_fills_count: number;
+  liquidation_volume_usd: number | null;
+  other_instruction_fills_count: number;
+  /** `notional_usd / max_market_order_usd`, or `null` when unavailable or zero. */
+  position_vs_max_recent_fill_multiple: number | null;
+  /** `notional_usd / median_market_order_usd`, or `null` when unavailable or zero. */
+  position_vs_median_recent_fill_multiple: number | null;
+  top_recent_sweeps: PerpsRecentFillSweep[];
+  disclosure: string;
+  warning: string | null;
+}
+
 export interface PerpsExitAssessmentResult {
   schema_version: typeof PERPS_ASSESSMENT_SCHEMA_VERSION;
   assessment_kind: "PERPS_EXIT_INTELLIGENCE";
@@ -1401,6 +1483,10 @@ export interface PerpsExitAssessmentResult {
     margin: string;
     stress: string;
   };
+  /** Optional additive M4 market-statistics context (`GET /v1/market/{symbol}/stats/latest`). Omitted on pre-M4 snapshots without `market_stats`. */
+  market_stats_context?: PerpsMarketStatsContext;
+  /** Optional additive M4 recent-fills market-activity context (`GET /v1/trades/{symbol}/fills?limit=200`). Omitted on pre-M4 snapshots without `recent_fills`. */
+  recent_fills_context?: PerpsRecentFillsContext;
 }
 
 /**
@@ -4081,7 +4167,247 @@ export function evaluatePerpsExitResilience(
                 : `${slotSummaryPrefix}, visible ${concentration.closing_side} depth (${depthSummaryPhrase}) covers only ${baseWalk.coverage_pct}% (${fmtBaseOpt(baseWalk.filled_base_size)} of ${fmtBaseOpt(baseWalk.target_base_size)} ${snapshot.symbol}) of a hypothetical $${req.notional_usd.toLocaleString("en-US")} ${req.side.toUpperCase()} close — leaving ${baseWalk.unfilled_share_pct}% (~${fmtUsdOpt(baseWalk.unfilled_notional_usd_at_mark)} at mark) unfilled across all ${closingLevels.length} visible level(s). Reported VWAP ($${baseWalk.vwap_close_price}) and friction reflect the filled slice only.`) +
     sanitizationNote;
 
-  return {
+  const buildMarketStatsContext = (
+    stats: PerpsMarketStatsSummary,
+  ): PerpsMarketStatsContext => {
+    const isAvail = stats.available && stats.status === "available";
+    const oraclePrice =
+      isAvail &&
+      typeof stats.oracle_price === "number" &&
+      Number.isFinite(stats.oracle_price) &&
+      stats.oracle_price > 0
+        ? stats.oracle_price
+        : null;
+    const openInterestBase =
+      isAvail &&
+      typeof stats.open_interest_base === "number" &&
+      Number.isFinite(stats.open_interest_base) &&
+      stats.open_interest_base >= 0
+        ? stats.open_interest_base
+        : null;
+    const dayVolumeBase =
+      isAvail &&
+      typeof stats.day_volume_base === "number" &&
+      Number.isFinite(stats.day_volume_base) &&
+      stats.day_volume_base >= 0
+        ? stats.day_volume_base
+        : null;
+    const dayVolumeUsd =
+      isAvail &&
+      typeof stats.day_volume_usd === "number" &&
+      Number.isFinite(stats.day_volume_usd) &&
+      stats.day_volume_usd >= 0
+        ? roundTo(stats.day_volume_usd, 2)
+        : null;
+
+    // Value open interest in USD at validated snapshot mark price (overflow-guarded, zero baseLotsDecimals scaling)
+    const openInterestUsd =
+      openInterestBase !== null && validMarkPrice !== null
+        ? roundTo(openInterestBase * validMarkPrice, 2)
+        : null;
+
+    const validPositionBase =
+      !baseSizeOverflowed && Number.isFinite(baseSize) && baseSize > 0
+        ? baseSize
+        : null;
+
+    const positionPctOfOi =
+      validPositionBase !== null &&
+      openInterestBase !== null &&
+      openInterestBase > 0
+        ? roundTo((validPositionBase / openInterestBase) * 100, 2)
+        : null;
+
+    const positionPctOfDayVolume =
+      isAvail &&
+      typeof stats.day_volume_usd === "number" &&
+      Number.isFinite(stats.day_volume_usd) &&
+      stats.day_volume_usd > 0
+        ? roundTo((req.notional_usd / stats.day_volume_usd) * 100, 2)
+        : null;
+
+    const capBaseUnits =
+      marketLimits.open_interest_cap_status === "VALID" ||
+      marketLimits.open_interest_cap_status === "ZERO_CAP"
+        ? marketLimits.open_interest_cap_base_units
+        : null;
+
+    const currentMarketOiUtilizationPct =
+      openInterestBase !== null && capBaseUnits !== null && capBaseUnits > 0
+        ? roundTo((openInterestBase / capBaseUnits) * 100, 2)
+        : null;
+
+    const rawRemainingHeadroomBase =
+      openInterestBase !== null && capBaseUnits !== null
+        ? capBaseUnits - openInterestBase
+        : Number.NaN;
+    const remainingMarketOiHeadroomBase = Number.isFinite(
+      rawRemainingHeadroomBase,
+    )
+      ? roundBaseMetric(Math.max(0, rawRemainingHeadroomBase))
+      : null;
+
+    const remainingMarketOiHeadroomUsd =
+      remainingMarketOiHeadroomBase !== null && validMarkPrice !== null
+        ? roundTo(remainingMarketOiHeadroomBase * validMarkPrice, 2)
+        : null;
+
+    return {
+      available: isAvail,
+      status: isAvail ? "available" : "unavailable",
+      freshness_status: stats.freshness_status,
+      fetched_at_utc: stats.fetched_at_utc,
+      stats_timestamp_utc: stats.stats_timestamp_utc,
+      oracle_price: oraclePrice,
+      open_interest_base: openInterestBase,
+      open_interest_usd: openInterestUsd,
+      day_volume_base: dayVolumeBase,
+      day_volume_usd: dayVolumeUsd,
+      position_pct_of_open_interest: positionPctOfOi,
+      position_pct_of_day_volume: positionPctOfDayVolume,
+      current_market_oi_utilization_pct: currentMarketOiUtilizationPct,
+      remaining_market_oi_headroom_base: remainingMarketOiHeadroomBase,
+      remaining_market_oi_headroom_usd: remainingMarketOiHeadroomUsd,
+      oi_headroom_scope_note: PERPS_OI_HEADROOM_SCOPE_NOTE,
+      warning: stats.warning,
+    };
+  };
+
+  const buildRecentFillsContext = (
+    fills: PerpsRecentFillsSummary,
+  ): PerpsRecentFillsContext => {
+    const closingDirectionSide: "taker_sell" | "taker_buy" =
+      req.side === "long" ? "taker_sell" : "taker_buy";
+
+    // M4A-01 / ACC-01: Unknown/unverified direction must remain null (never converted to 0)
+    // and empirical opposite-sign inference is never labeled as verified.
+    const hasEmpiricalInference =
+      fills.direction_inference_status === "EMPIRICAL_OPPOSITE_SIGN_INFERENCE" &&
+      fills.market_order_count > 0 &&
+      typeof fills.taker_sell_order_count === "number" &&
+      Number.isSafeInteger(fills.taker_sell_order_count) &&
+      fills.taker_sell_order_count >= 0 &&
+      typeof fills.taker_buy_order_count === "number" &&
+      Number.isSafeInteger(fills.taker_buy_order_count) &&
+      fills.taker_buy_order_count >= 0;
+
+    const effectiveDirectionInferenceStatus: PerpsFillsDirectionInferenceStatus =
+      hasEmpiricalInference
+        ? "EMPIRICAL_OPPOSITE_SIGN_INFERENCE"
+        : fills.market_order_count === 0
+          ? "NONE"
+          : "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION";
+
+    const closingDirectionOrderCount: number | null = hasEmpiricalInference
+      ? closingDirectionSide === "taker_sell"
+        ? fills.taker_sell_order_count
+        : fills.taker_buy_order_count
+      : null;
+    const oppositeDirectionOrderCount: number | null = hasEmpiricalInference
+      ? closingDirectionSide === "taker_sell"
+        ? fills.taker_buy_order_count
+        : fills.taker_sell_order_count
+      : null;
+
+    const positionVsMaxRecentFillMultiple =
+      fills.available &&
+      fills.status === "available" &&
+      typeof fills.max_market_order_usd === "number" &&
+      Number.isFinite(fills.max_market_order_usd) &&
+      fills.max_market_order_usd > 0
+        ? roundTo(req.notional_usd / fills.max_market_order_usd, 2)
+        : null;
+
+    const positionVsMedianRecentFillMultiple =
+      fills.available &&
+      fills.status === "available" &&
+      typeof fills.median_market_order_usd === "number" &&
+      Number.isFinite(fills.median_market_order_usd) &&
+      fills.median_market_order_usd > 0
+        ? roundTo(req.notional_usd / fills.median_market_order_usd, 2)
+        : null;
+
+    const ctx: PerpsRecentFillsContext = {
+      available: fills.available,
+      status: fills.status,
+      freshness_status: fills.freshness_status,
+      fetched_at_utc: fills.fetched_at_utc,
+      sample_limit: fills.sample_limit,
+      has_more: fills.has_more,
+      raw_fills_count: fills.raw_fills_count,
+      discarded_rows_count: fills.discarded_rows_count,
+      mixed_direction_tx_count: fills.mixed_direction_tx_count,
+      direction_inference_status: effectiveDirectionInferenceStatus,
+      signed_direction_convention_observed:
+        fills.signed_direction_convention_observed,
+      sign_convention_note:
+        fills.sign_convention_note || PERPS_FILLS_SIGN_CONVENTION_NOTE,
+      window_start_utc: fills.window_start_utc,
+      window_end_utc: fills.window_end_utc,
+      window_span_seconds: fills.window_span_seconds,
+      closing_direction_taker_side: closingDirectionSide,
+      closing_direction_order_count: closingDirectionOrderCount,
+      opposite_direction_order_count: oppositeDirectionOrderCount,
+      market_order_count: fills.market_order_count,
+      median_market_order_usd: fills.median_market_order_usd,
+      max_market_order_usd: fills.max_market_order_usd,
+      total_market_order_volume_usd: fills.total_market_order_volume_usd,
+      multi_level_sweep_count: fills.multi_level_sweep_count,
+      max_observed_intra_tx_sweep_bps: hasEmpiricalInference
+        ? fills.max_observed_intra_tx_sweep_bps
+        : null,
+      uncross_crank_fills_count: fills.uncross_crank_fills_count,
+      uncross_crank_volume_usd: fills.uncross_crank_volume_usd,
+      liquidation_fills_count: fills.liquidation_fills_count,
+      liquidation_volume_usd: fills.liquidation_volume_usd,
+      other_instruction_fills_count: fills.other_instruction_fills_count,
+      position_vs_max_recent_fill_multiple: positionVsMaxRecentFillMultiple,
+      position_vs_median_recent_fill_multiple:
+        positionVsMedianRecentFillMultiple,
+      top_recent_sweeps: fills.top_recent_sweeps.slice(0, 5).map((sweep) =>
+        hasEmpiricalInference
+          ? { ...sweep }
+          : {
+              ...sweep,
+              taker_side: "unknown",
+              touch_price: null,
+              intra_tx_sweep_bps: null,
+            },
+      ),
+      disclosure: PERPS_RECENT_FILLS_DISCLOSURE,
+      warning: fills.warning,
+    };
+
+    // Enforce the strict < 3,072 UTF-8 byte ceiling on the engine context too
+    const byteLen = () => Buffer.byteLength(JSON.stringify(ctx), "utf-8");
+    while (ctx.top_recent_sweeps.length > 0 && byteLen() >= MAX_FILLS_SUMMARY_BYTES) {
+      ctx.top_recent_sweeps.pop();
+    }
+    if (ctx.warning !== null && byteLen() >= MAX_FILLS_SUMMARY_BYTES) {
+      const originalWarning = ctx.warning;
+      const baseBytes = Buffer.byteLength(
+        JSON.stringify({ ...ctx, warning: null }),
+        "utf-8",
+      );
+      let budget = Math.max(0, MAX_FILLS_SUMMARY_BYTES - 1 - baseBytes);
+      for (let i = 0; i < 8 && budget > 0; i++) {
+        ctx.warning = truncateUtf8Safe(originalWarning, budget);
+        if (byteLen() < MAX_FILLS_SUMMARY_BYTES) break;
+        const over = byteLen() - (MAX_FILLS_SUMMARY_BYTES - 1);
+        budget = Math.max(0, budget - Math.max(over, 8));
+      }
+      if (byteLen() >= MAX_FILLS_SUMMARY_BYTES) {
+        ctx.warning = null;
+      }
+    }
+    if (byteLen() >= MAX_FILLS_SUMMARY_BYTES) {
+      ctx.fetched_at_utc = null;
+    }
+
+    return ctx;
+  };
+
+  const result: PerpsExitAssessmentResult = {
     schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
     assessment_kind: "PERPS_EXIT_INTELLIGENCE",
     source: "PHOENIX_PERPS_PUBLIC_REST_API",
@@ -4145,4 +4471,17 @@ export function evaluatePerpsExitResilience(
       stress: PERPS_STRESS_DISCLAIMER,
     },
   };
+
+  if (snapshot.market_stats !== undefined) {
+    result.market_stats_context = buildMarketStatsContext(
+      snapshot.market_stats,
+    );
+  }
+  if (snapshot.recent_fills !== undefined) {
+    result.recent_fills_context = buildRecentFillsContext(
+      snapshot.recent_fills,
+    );
+  }
+
+  return result;
 }

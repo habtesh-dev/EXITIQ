@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import type https from "node:https";
 import { resolve } from "node:path";
+import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import {
   SOL_MINT,
@@ -7,6 +10,10 @@ import {
   runQuoteValidationExperiment,
   serializeObservationsToCsv,
 } from "../src/experiments/quote-validation.js";
+import {
+  assertReadOnlyPhoenixEndpoint,
+  createDefaultIPv4Transport,
+} from "../src/perps/phoenix-client.js";
 import {
   JUPITER_SWAP_V2_ORDER_ENDPOINT,
   JupiterQuoteClient,
@@ -269,5 +276,352 @@ describe("EXITIQ Spike 01 — Security Guardrails", () => {
       expect(content).not.toContain("onlyDirectRoutes");
       expect(content).not.toContain("slippageBps");
     }
+  });
+});
+
+describe("EXITIQ M4-A — Phoenix C-1 Read-Only Transport & Static Security Guardrails", () => {
+  it("allows exactly the six read-only Phoenix endpoints with strict per-route query allowlisting", () => {
+    expect(assertReadOnlyPhoenixEndpoint("/v1/view/exchange/markets").href).toBe(
+      "https://perp-api.phoenix.trade/v1/view/exchange/markets",
+    );
+    expect(assertReadOnlyPhoenixEndpoint("/v1/view/orderbook/SOL").href).toBe(
+      "https://perp-api.phoenix.trade/v1/view/orderbook/SOL",
+    );
+    expect(
+      assertReadOnlyPhoenixEndpoint("/v1/market/SOL/mark-price").href,
+    ).toBe("https://perp-api.phoenix.trade/v1/market/SOL/mark-price");
+    expect(assertReadOnlyPhoenixEndpoint("/v1/funding/SOL/rates").href).toBe(
+      "https://perp-api.phoenix.trade/v1/funding/SOL/rates",
+    );
+    expect(
+      assertReadOnlyPhoenixEndpoint("/v1/market/SOL/stats/latest").href,
+    ).toBe("https://perp-api.phoenix.trade/v1/market/SOL/stats/latest");
+    const fillsUrl = assertReadOnlyPhoenixEndpoint(
+      "/v1/trades/SOL/fills?limit=200",
+    );
+    expect(fillsUrl.href).toBe(
+      "https://perp-api.phoenix.trade/v1/trades/SOL/fills?limit=200",
+    );
+    expect(fillsUrl.pathname).toBe("/v1/trades/SOL/fills");
+    expect(fillsUrl.search).toBe("?limit=200");
+  });
+
+  it("blocks URL smuggling, query tampering, alternate limits, and forbidden route segments", () => {
+    const attackPaths = [
+      // Missing or tampered query on fills
+      "/v1/trades/SOL/fills",
+      "/v1/trades/SOL/fills?",
+      "/v1/trades/SOL/fills?limit=100",
+      "/v1/trades/SOL/fills?limit=1000",
+      "/v1/trades/SOL/fills?limit=200&limit=200",
+      "/v1/trades/SOL/fills?limit=200&limit=999",
+      "/v1/trades/SOL/fills?LIMIT=200",
+      "/v1/trades/SOL/fills?Limit=200",
+      "/v1/trades/SOL/fills?limit=200&foo=bar",
+      "/v1/trades/SOL/fills?limit=200&cursor=abc",
+      "/v1/trades/SOL/fills?limit=200&startTime=1700000000000",
+      "/v1/trades/SOL/fills?limit=200&endTime=1700000000000",
+      "/v1/trades/SOL/fills?limit=200&",
+      "/v1/trades/SOL/fills?limit=+200",
+      "/v1/trades/SOL/fills?limit=200.0",
+      // Any query on the 5 non-fills routes
+      "/v1/view/exchange/markets?",
+      "/v1/view/exchange/markets?limit=200",
+      "/v1/view/orderbook/SOL?include_splines=true",
+      "/v1/market/SOL/mark-price?foo=bar",
+      "/v1/funding/SOL/rates?limit=200",
+      "/v1/market/SOL/stats/latest?limit=200",
+      // Protocol-relative and absolute URLs
+      "//evil.example/v1/view/exchange/markets",
+      "//perp-api.phoenix.trade/v1/view/exchange/markets",
+      "https://perp-api.phoenix.trade/v1/view/exchange/markets",
+      "https://evil.example/v1/trades/SOL/fills?limit=200",
+      "http://perp-api.phoenix.trade/v1/view/exchange/markets",
+      // Backslashes, percent-encoding, dot segments, double slashes
+      "\\v1\\view\\exchange\\markets",
+      "/v1/view/orderbook/SOL\\..",
+      "/v1/view/orderbook/%2e%2e/trade",
+      "/v1/trades/SOL%2ffills?limit=200",
+      "/v1/trades/SOL/fills?limit=200%26cursor=abc",
+      "/v1/view/orderbook/../trade",
+      "/v1/view/./exchange/markets",
+      "/v1//view/exchange/markets",
+      // Fragments, userinfo, whitespace, control characters
+      "/v1/trades/SOL/fills?limit=200#frag",
+      "/v1/view/orderbook/SOL#frag",
+      "/v1/view/orderbook/user@SOL",
+      "/v1/trades/SOL/fills?limit=200\r\nX-Injected: 1",
+      "/v1/trades/SOL/fills?limit=200\n",
+      "/v1/view/orderbook/SOL\0",
+      "/v1/view/orderbook/SOL ",
+      " /v1/view/exchange/markets",
+      // Forbidden segment-boundary routes
+      "/v1/execute",
+      "/v1/trade/order",
+      "/v1/ix/place-isolated-market-order",
+      "/v1/order/123",
+      "/v1/orders/123",
+      "/v1/cancel/123",
+      "/v1/withdraw",
+      "/v1/deposit",
+      "/v1/sign",
+      "/v1/wallet/pubkey",
+      "/v1/account/0",
+      "/v1/auth/login/wallet",
+      "/v1/users/abc/pnl",
+      "/v1/traders/abc/pnl",
+      // Oversized symbol (>24 chars)
+      `/v1/market/${"A".repeat(25)}/stats/latest`,
+      `/v1/trades/${"A".repeat(25)}/fills?limit=200`,
+    ];
+
+    for (const bad of attackPaths) {
+      expect(() => assertReadOnlyPhoenixEndpoint(bad), bad).toThrow(
+        SecurityGuardrailError,
+      );
+    }
+  });
+
+  it("transmits full pathname + search in actual https.request options and blocks 3xx redirects", async () => {
+    const capturedOptions: Array<Record<string, unknown>> = [];
+
+    const makeMockHttpsRequest = (statusCode: number, body: string) =>
+      ((
+        options: Record<string, unknown>,
+        callback?: (res: EventEmitter) => void,
+      ) => {
+        capturedOptions.push(options);
+        const req = new EventEmitter() as EventEmitter & {
+          end: () => void;
+          destroy: () => void;
+        };
+        req.destroy = () => {};
+        req.end = () => {
+          const res = new EventEmitter() as EventEmitter & {
+            statusCode?: number;
+            headers: Record<string, string>;
+            resume: () => void;
+            destroy: () => void;
+          };
+          res.statusCode = statusCode;
+          res.headers = { "content-type": "application/json" };
+          res.resume = () => {};
+          res.destroy = () => {};
+          callback?.(res);
+          if (statusCode >= 200 && statusCode < 300) {
+            res.emit("data", Buffer.from(body, "utf-8"));
+            res.emit("end");
+          }
+        };
+        return req;
+      }) as unknown as typeof https.request;
+
+    const okTransport = createDefaultIPv4Transport(
+      makeMockHttpsRequest(200, JSON.stringify({ data: [], hasMore: false })),
+    );
+    const fillsUrl = assertReadOnlyPhoenixEndpoint(
+      "/v1/trades/SOL/fills?limit=200",
+    );
+    const okRes = await okTransport(fillsUrl, 2_000);
+    expect(okRes.status).toBe(200);
+    expect(capturedOptions).toHaveLength(1);
+    expect(capturedOptions[0]?.path).toBe("/v1/trades/SOL/fills?limit=200");
+    expect(capturedOptions[0]?.method).toBe("GET");
+    expect(capturedOptions[0]?.family).toBe(4);
+    expect(capturedOptions[0]?.hostname).toBe("perp-api.phoenix.trade");
+    expect(capturedOptions[0]?.port).toBe(443);
+
+    const redirectTransport = createDefaultIPv4Transport(
+      makeMockHttpsRequest(302, ""),
+    );
+    await expect(redirectTransport(fillsUrl, 2_000)).rejects.toThrow(
+      SecurityGuardrailError,
+    );
+  });
+
+  it("M4A-06A: rejects preconstructed malicious URL objects before https.request is ever invoked", async () => {
+    let requestInvocations = 0;
+    const spyRequest = (() => {
+      requestInvocations += 1;
+      throw new Error("https.request must not be called for rejected URLs");
+    }) as unknown as typeof https.request;
+
+    const transport = createDefaultIPv4Transport(spyRequest);
+    const maliciousUrls = [
+      // userinfo / username
+      new URL("https://attacker@perp-api.phoenix.trade/v1/trades/SOL/fills?limit=200"),
+      // username + password
+      new URL("https://user:secretpass@perp-api.phoenix.trade/v1/trades/SOL/fills?limit=200"),
+      // alternate port
+      new URL("https://perp-api.phoenix.trade:8443/v1/trades/SOL/fills?limit=200"),
+      // fragment
+      new URL("https://perp-api.phoenix.trade/v1/trades/SOL/fills?limit=200#frag"),
+      // alternate host
+      new URL("https://evil.example/v1/trades/SOL/fills?limit=200"),
+      // HTTP protocol
+      new URL("http://perp-api.phoenix.trade/v1/view/exchange/markets"),
+      // unexpected query parameter
+      new URL("https://perp-api.phoenix.trade/v1/trades/SOL/fills?limit=500"),
+      new URL("https://perp-api.phoenix.trade/v1/market/SOL/stats/latest?foo=bar"),
+      // malformed / forbidden path
+      new URL("https://perp-api.phoenix.trade/v1/trade/order"),
+    ];
+
+    for (const badUrl of maliciousUrls) {
+      await expect(transport(badUrl, 2_000), badUrl.href).rejects.toThrow(
+        SecurityGuardrailError,
+      );
+    }
+    expect(requestInvocations).toBe(0);
+  });
+
+  it("M4A-05 / ACC-03: TypeScript compiler lexer strips genuine comments while preserving strings, templates, regex literals, and regex character classes", () => {
+    /**
+     * Spec-compliant TypeScript compiler comment stripper using the already-installed
+     * `typescript` devDependency (`ts.createSourceFile` + comment trivia ranges).
+     * Properly distinguishes comments from single/double strings, template literals,
+     * nested `${...}` expressions, division operators, regex literals, and regex
+     * character classes such as `[//]` and `[/*]`.
+     */
+    const stripTypeScriptComments = (
+      source: string,
+      fileName = "input.ts",
+    ): string => {
+      const sf = ts.createSourceFile(
+        fileName,
+        source,
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.TS,
+      );
+      const commentRanges: Array<{ pos: number; end: number }> = [];
+      const seen = new Set<string>();
+      const addRange = (range: ts.CommentRange): void => {
+        const key = `${range.pos}:${range.end}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          commentRanges.push({ pos: range.pos, end: range.end });
+        }
+      };
+
+      const visit = (node: ts.Node): void => {
+        const leading = ts.getLeadingCommentRanges(source, node.pos);
+        if (leading) {
+          for (const r of leading) addRange(r);
+        }
+        const trailing = ts.getTrailingCommentRanges(source, node.end);
+        if (trailing) {
+          for (const r of trailing) addRange(r);
+        }
+        for (const child of node.getChildren(sf)) {
+          visit(child);
+        }
+      };
+      visit(sf);
+
+      commentRanges.sort((a, b) => a.pos - b.pos);
+      let out = "";
+      let cursor = 0;
+      for (const r of commentRanges) {
+        if (r.pos < cursor) continue;
+        out += source.slice(cursor, r.pos);
+        out += " ";
+        cursor = r.end;
+      }
+      out += source.slice(cursor);
+      return out;
+    };
+
+    // Regression fixtures proving string, template, and regex bypass attempts are caught
+    const urlFollowedByEvil = `const u = "https://perp-api.phoenix.trade"; sendTransaction(tx);`;
+    expect(stripTypeScriptComments(urlFollowedByEvil)).toMatch(
+      /sendTransaction/,
+    );
+
+    const fakeBlockCommentStrings = `const a = "/*"; sendTransaction(tx); const b = "*/";`;
+    expect(stripTypeScriptComments(fakeBlockCommentStrings)).toMatch(
+      /sendTransaction/,
+    );
+
+    const escapedQuoteFixture = `const s = 'escaped \\' quote // not a comment'; signTransaction(tx);`;
+    expect(stripTypeScriptComments(escapedQuoteFixture)).toMatch(
+      /signTransaction/,
+    );
+
+    const escapedBackslashFixture = `const s = "trailing \\\\"; // real comment\nconst k = Keypair.fromSecretKey(buf);`;
+    const strippedBackslash = stripTypeScriptComments(escapedBackslashFixture);
+    expect(strippedBackslash).not.toContain("real comment");
+    expect(strippedBackslash).toMatch(/Keypair\.fromSecretKey/);
+
+    const templateFixture =
+      "const t = `https://example.com ${/* ok comment */ 'x'}`; signAllTransactions(txs);";
+    const strippedTemplate = stripTypeScriptComments(templateFixture);
+    expect(strippedTemplate).not.toContain("ok comment");
+    expect(strippedTemplate).toMatch(/signAllTransactions/);
+
+    // ACC-03 regex literal & regex character-class fixtures (`[//]`, `[/*]`, escaped slashes)
+    const regexDoubleSlashClass = `const re = /[//]/; sendTransaction(tx);`;
+    expect(stripTypeScriptComments(regexDoubleSlashClass)).toMatch(
+      /sendTransaction/,
+    );
+
+    const regexBlockCommentClass = `const re1 = /[/*]/; sendTransaction(tx); const re2 = /[*/]/;`;
+    expect(stripTypeScriptComments(regexBlockCommentClass)).toMatch(
+      /sendTransaction/,
+    );
+
+    const regexEscapedSlashes = `const re = /\\/\\*/; signTransaction(tx); const re2 = /\\*\\//;`;
+    expect(stripTypeScriptComments(regexEscapedSlashes)).toMatch(
+      /signTransaction/,
+    );
+
+    const divisionAndComment = `const ratio = a / b; // genuine comment\nconst ok = 1;`;
+    const strippedDiv = stripTypeScriptComments(divisionAndComment);
+    expect(strippedDiv).not.toContain("genuine comment");
+    expect(strippedDiv).toContain("const ratio = a / b;");
+
+    const genuineCommentsOnly = `// sendTransaction\n/* privateKey */\nconst ok = 1;`;
+    const strippedGenuine = stripTypeScriptComments(genuineCommentsOnly);
+    expect(strippedGenuine).not.toMatch(/sendTransaction|privateKey/);
+    expect(strippedGenuine).toContain("const ok = 1;");
+
+    // Scan actual M4-A production modules with the real TypeScript compiler lexer
+    const perpsFiles = [
+      "src/perps/fills-analyzer.ts",
+      "src/perps/phoenix-client.ts",
+      "src/perps/phoenix.schema.ts",
+      "src/perps/exit-engine.ts",
+    ];
+    const forbiddenCodePatterns = [
+      /sendTransaction/i,
+      /signTransaction/i,
+      /signAllTransactions/i,
+      /VersionedTransaction/i,
+      /Keypair\.fromSecretKey/i,
+      /bs58/i,
+      /seedPhrase/i,
+      /mnemonic/i,
+      /\bprivateKey\b/i,
+      /method:\s*["']POST["']/i,
+      /method:\s*["']PUT["']/i,
+      /method:\s*["']DELETE["']/i,
+    ];
+
+    for (const relPath of perpsFiles) {
+      const rawContent = readFileSync(resolve(PROJECT_ROOT, relPath), "utf-8");
+      const codeOnly = stripTypeScriptComments(rawContent, relPath);
+      for (const pattern of forbiddenCodePatterns) {
+        expect(codeOnly, `${relPath} matched ${pattern}`).not.toMatch(pattern);
+      }
+    }
+
+    // fills-analyzer.ts must remain strictly pure (no network/filesystem I/O, no wallet/signing/custody code)
+    const analyzerCodeOnly = stripTypeScriptComments(
+      readFileSync(resolve(PROJECT_ROOT, "src/perps/fills-analyzer.ts"), "utf-8"),
+      "src/perps/fills-analyzer.ts",
+    );
+    expect(analyzerCodeOnly).not.toMatch(
+      /node:https|node:http|node:fs|\bfetch\(|wallet|custody|signMessage|executeOrder/i,
+    );
   });
 });

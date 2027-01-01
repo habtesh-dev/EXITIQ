@@ -20,7 +20,7 @@ EXITIQ strictly separates three distinct operating modes in both code and UI so 
 
 | Module / View | Data Mode | Live Network Calls | Dimensions Model | Persistence Scope |
 |---|---|---|---|---|
-| **Perps Exit (Live)** & **Markets** (`/`, `/?view=markets`) | **Live Read-Only Phoenix Perpetuals REST API** (`https://perp-api.phoenix.trade`) | Yes — 4 allowlisted HTTPS `GET` endpoints (`115` active markets / `56` crypto) | **5 Exit Resilience Dimensions** (no 0–100 score) | Dual-mode: local SQLite (`npm run mvp:start`) or browser `localStorage` on Vercel |
+| **Perps Exit (Live)** & **Markets** (`/`, `/?view=markets`) | **Live Read-Only Phoenix Perpetuals REST API** (`https://perp-api.phoenix.trade`) | Yes — 6 allowlisted HTTPS `GET` endpoints (dynamically discovered active markets) | **5 Exit Resilience Dimensions** (no 0–100 score) | Dual-mode: local SQLite (`npm run mvp:start`) or browser `localStorage` on Vercel |
 | **Spot Exit** (`/?view=assessment`) | **Offline Deterministic Simulator** (`SIMULATED_MOCK_DATA`) | None (`0` live Jupiter, RPC, or Pyth calls) | **8 Evidence-Quality Dimensions** (no 0–100 score) | Dual-mode: local SQLite locally or browser `localStorage` on Vercel |
 | **Historical Research** (`/?view=historical`) | **Immutable Historical Archive** (`HISTORICAL_EXPERIMENT_ARCHIVE`, `2026-12-05 UTC`) | None (loaded from immutable `data/spike02d_*.json`) | Empirical `Spike 02D` (`180/180` HTTP `200`, `39/40` `FkaLnX`) | Read-only immutable JSON/CSV datasets |
 
@@ -41,13 +41,19 @@ Hardened Read-Only HTTP Router (src/mvp/server.ts)
   └── Hosted Entrypoint: api/[...route].ts + vercel.json (Vercel Node 22 stateless, zero disk writes)
                 │
                 ├──► PhoenixPerpsClient (src/perps/phoenix-client.ts)
-                │      • Allowlisted HTTPS GET only → https://perp-api.phoenix.trade
+                │      • Allowlisted HTTPS GET only (6 routes, C-1 query-safe) → https://perp-api.phoenix.trade
                 │      • Strict Zod schemas (src/perps/phoenix.schema.ts), 3xx refused, 2 MiB cap
-                │      • Explicit LIVE / STALE CACHE / UNAVAILABLE (HTTP 503) state machine
+                │      • Explicit LIVE / CACHED / STALE CACHE / UNAVAILABLE state machine + non-fatal optional feeds
+                │
+                ├──► Recent Fills Analyzer (src/perps/fills-analyzer.ts)
+                │      • Bounded limit=200 sample summarized to < 3 KB (no raw fills persisted)
+                │      • Segregates PlaceMarketOrder, UncrossCrank, LiquidateViaMarketOrder & unknown instructions
+                │      • Empirical direction inference with fail-closed unavailable/unknown states
                 │
                 ├──► Deterministic Perps Exit Engine (src/perps/exit-engine.ts)
-                │      • Long → Bids ↓ | Short → Asks ↑ book walk, VWAP, friction, depth ladder,
-                │        Top-1/3/5 concentration, 0.25×–4× size curve, 3 stress shocks, 5 dimensions
+                │      • Long → Bids ↓ | Short → Asks ↑ book walk, 4-component cost attribution, depth ladder,
+                │        Top-1/3/5 concentration, uniform 1-tick grid detection, 0.25×–4× size curve,
+                │        3 stress shocks, illustrative single-position liquidation & optional M4 stats/fills context
                 │
                 └──► Preserved Offline Spot & Spike 02D Modules
                        • src/mvp/simulator.ts, assessment-service.ts, rfq-intelligence.ts, historical-02d.ts
@@ -64,14 +70,22 @@ Hardened Read-Only HTTP Router (src/mvp/server.ts)
 EXITIQ connects **read-only** to the **Phoenix Perpetuals Public REST API** (`https://perp-api.phoenix.trade`) — requiring **zero API keys, zero wallet connection, and zero execution endpoints**.
 
 ### Allowlisted Upstream Endpoints (`src/perps/phoenix-client.ts`)
-Every outbound request is gated by `assertReadOnlyPhoenixEndpoint()` (HTTPS `GET` only, hostname allowlist, `3xx` redirect refusal, `2 MiB` response ceiling, `8s` timeout, execution/account path blocklist):
+Every outbound request is gated by `assertReadOnlyPhoenixEndpoint(path)` (pre-parse path validation and canonical `URL` construction) and `createDefaultIPv4Transport()` (direct `URL`-object verification, HTTPS `GET` only, hostname allowlist, exact path regex and query allowlist, `3xx` redirect refusal, `2 MiB` response ceiling, `8s` timeout, execution/account/traversal blocklist):
 
-| Upstream Endpoint | Purpose | Cache TTL |
-|---|---|---:|
-| `GET /v1/view/exchange/markets` | Active market catalog (`115` active markets / `56` crypto), `maxLeverage`, `takerFee`, `riskFactors.maintenanceBps`, `fundingIntervalSeconds` | `60s` |
-| `GET /v1/view/orderbook/{symbol}` | Slot-anchored CLOB resting `[price, baseSize]` Bids and Asks | `5s` |
-| `GET /v1/market/{symbol}/mark-price` | Slot-anchored mark price (`markPrice.price`, `markPrice.slot`) | `5s` |
-| `GET /v1/funding/{symbol}/rates` | Per-symbol hourly funding history (non-fatal if unavailable; excludes oversized `2.42 MB` `/v1/funding/overview`) | `30s` |
+| Upstream Endpoint | Purpose | Optional / Core | Cache TTL |
+|---|---|---|---:|
+| `GET /v1/view/exchange/markets` | Dynamic active market catalog, `maxLeverage`, leverage tiers, market-wide OI caps, `takerFee`, `tickSize`, `riskFactors.maintenanceBps`, `fundingIntervalSeconds` | Core | `60s` |
+| `GET /v1/view/orderbook/{symbol}` | Slot-anchored CLOB resting `[price, baseSize]` Bids and Asks | Core | `5s` |
+| `GET /v1/market/{symbol}/mark-price` | Slot-anchored mark price (`markPrice.price`, `markPrice.slot`) | Core | `5s` |
+| `GET /v1/funding/{symbol}/rates` | Per-symbol hourly funding history (excludes oversized `2.42 MB` `/v1/funding/overview`) | Optional (non-fatal) | `30s` |
+| `GET /v1/market/{symbol}/stats/latest` | Live market statistics: mark price, oracle price, previous-day mark price, human-unit open interest, 24-hour USD/base volume, and current/8-hour/annualized funding rates | Optional (non-fatal) | `15s` |
+| `GET /v1/trades/{symbol}/fills?limit=200` | Bounded latest-200 fills sample summarized into observed historical fill context (`< 3 KB`; exact `limit=200` query only) | Optional (non-fatal) | `15s` |
+
+### Optional Live Market Statistics & Observed Recent Fills (M4)
+- **Optional Market Statistics (Separate from Core Exit Calculations):** Displays mark price, oracle price, previous-day mark price, open interest in human-readable base units (never scaled by `baseLotsDecimals`), 24-hour USD and base volume, current/8-hour/annualized funding rates, and position-relative / market-wide OI utilization and headroom context. Missing, `null`, or invalid numeric fields render as `Unavailable` (never fabricated zeros) and never modify core order-book exit calculations.
+- **Observed Recent Fills Context (Bounded Sample, Non-Predictive):** Summarizes the latest `limit=200` fills into a compact `< 3,072`-byte summary (raw fill arrays are intentionally excluded from API responses, UI rendering, SQLite, and browser `localStorage`). Segregates `PlaceMarketOrder`, `UncrossCrank`, `LiquidateViaMarketOrder`, and unknown/other instruction types, reports up to 5 bounded `top_recent_sweeps`, and frames all numbers strictly as **observed historical activity** — never a complete trade history, liquidity prediction, or execution guarantee.
+- **Limits of Empirical Direction Inference:** Phoenix's published OpenAPI does not formally guarantee `baseQty`/`quoteQty` sign conventions on `/v1/trades/{symbol}/fills`. Taker-side classification (`direction_inference_status: "EMPIRICAL_OPPOSITE_SIGN_INFERENCE"`) is explicitly disclosed as empirical and unverified. When signs are ambiguous or unverified (`UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION` or `NONE`), directional counts, sweep `taker_side`, `touch_price`, and `intra_tx_sweep_bps` fail closed to `Unavailable` / `Unknown` rather than `0` or a fabricated direction.
+- **Freshness & Optional-Feed Behavior:** Core snapshots and optional feeds explicitly distinguish `LIVE`, `CACHED` (`from_cache: true`), `STALE CACHE` (with visible warning banners — stale data is never labeled live), and `UNAVAILABLE`. If `/stats/latest` or `/fills?limit=200` fails or times out, EXITIQ surfaces an explicit `UNAVAILABLE` notice for that panel while keeping core order-book exit assessments fully operational.
 
 ### Why EXITIQ Matters for Solana Perpetuals
 Solana CLOB perpetuals like Phoenix publish transparent, slot-anchored resting order books, yet actual closing friction diverges sharply across markets, sizes, and directions. In independent live production verification (`2026-12-08T14:01:25Z` on `https://exitiq-alpha.vercel.app`, `0`-delta verified against raw order books):
@@ -153,10 +167,11 @@ All environment variables are optional and validated at startup (see [.env.examp
 | `EXITIQ_RATE_LIMIT_MAX_TRACKED_IPS` | `1000` | Upper bound on tracked client-IP entries per limiter bucket. |
 
 ### Latest Verified Automated Test & Build Status
-- `node --check public/app.js` & `node --check public/dashboard-utils.js` — **PASS** (`0` syntax errors).
-- `npm run typecheck` (`tsc --noEmit`) — **PASS** (`0` TypeScript errors).
-- `npm run build` (`tsc`) — **PASS**.
-- `npm test` (`vitest run`) — **`13 / 13` test files, `116 / 116` tests passing** (`11` Perps client/engine/security/stale/outage/label tests + `5` Vercel stateless/proxy/health regression tests + `100` preserved Spot/Historical/Security/Phase 2/Phase 3B tests).
+Run the full sequential verification suite:
+- `npm run typecheck` (`tsc --noEmit`) — TypeScript strict typecheck.
+- `npm run build` (`tsc`) — Production compilation.
+- `node --check public/app.js` & `node --check public/dashboard-utils.js` — Frontend syntax validation.
+- `npm test` (`vitest run`) — Covers deterministic Phoenix order-book walking, M1–M3 coverage/collateral/cost-attribution/grid/liquidation math, M4 C-1 query-safe transport, market statistics, bounded recent-fills analysis, empirical direction-inference fail-closed rules, security headers/XSS escaping, frontend DOM rendering & async response ordering, Vercel stateless/proxy handling, and preserved Spot & Historical Spike 02D suites.
 - Historical datasets — **`18 / 18`** Spike 01–02D files in `data/` preserved bit-for-bit unchanged.
 
 ---
@@ -166,8 +181,9 @@ All environment variables are optional and validated at startup (see [.env.examp
 | Method & Path | Data Mode | Purpose & Notes |
 |---|---|---|
 | `GET /api/perps/markets` | **Live Read-Only (Phoenix)** | Lists active Phoenix perpetual markets (`max_leverage`, `taker_fee_bps`, `maintenance_bps_of_initial`, Solana slot, freshness). |
-| `GET /api/perps/market/:symbol` | **Live Read-Only (Phoenix)** | Fetches live order book, mark price, bid/ask depth, funding rates, and risk parameters for one symbol (returns `400` on invalid format, `404` if unknown, `503` on cold-cache outage). |
-| `POST /api/perps/assessments` | **Live Read-Only (Phoenix)** | Runs hypothetical Long/Short book walk, depth ladder, concentration, `0.25×–4×` sensitivity, 3 stress scenarios, and 5 resilience dimensions; optional `?save=1` saves locally in SQLite (or returns stateless browser-storage metadata on Vercel). Rejects unknown fields (`400`), non-JSON (`415`), >64 KiB bodies (`413`), and foreign origins (`403`). |
+| `GET /api/perps/market/:symbol` | **Live Read-Only (Phoenix)** | Fetches live order book, mark price, bid/ask depth, funding rates, risk parameters, and optional M4 `market_stats` + compact `recent_fills` summaries for one symbol (returns `400` on invalid format, `404` if unknown, `503` on cold-cache core outage). |
+| `POST /api/perps/assessments` | **Live Read-Only (Phoenix)** | Runs hypothetical Long/Short book walk, 4-component cost attribution, depth ladder, concentration, uniform 1-tick grid detection, `0.25×–4×` sensitivity, 3 stress scenarios, illustrative single-position liquidation, 5 resilience dimensions, and optional `market_stats_context` / `recent_fills_context`. Rejects unknown fields (`400`), non-JSON (`415`), >64 KiB bodies (`413`), and foreign origins (`403`). |
+| `POST /api/perps/assessments/:id/save` | **Exact-Slot Persistence** | Persists an already-computed assessment from the bounded server cache to local SQLite without re-fetching Phoenix or shifting Solana slots (returns `409` with `BROWSER_LOCAL_STORAGE_DEMO` in stateless Vercel mode). |
 | `GET /api/perps/assessments` / `/:id` | **Local SQLite / Stateless Meta** | Lists or retrieves saved Perps snapshots locally (`LOCAL_SQLITE_SNAPSHOTS`); returns stateless browser-storage metadata (`BROWSER_LOCAL_STORAGE_DEMO`) on Vercel. |
 | `GET /api/assets` | **Offline Simulated (Spot)** | Supported v0.1 Spot pairs (`JUP`, `RAY`, `JitoSOL` → `USDC`), rejected tokens (`ORCA`), and simulated scenario profiles. |
 | `POST /api/assessments` | **Offline Simulated (Spot)** | Runs offline deterministic Spot exit-sensitivity assessment (persists to SQLite locally or returns browser-storage metadata on Vercel). |
@@ -181,9 +197,11 @@ All execution-like routes (`/execute`, `/build`, `/submit`, `/sign`, `/wallet`) 
 
 ## 8. Explicit Boundaries, Limitations & Non-Claims
 
-- **Strictly Read-Only — Zero Execution:** EXITIQ never connects wallets, accesses private keys, builds/signs transactions, or submits orders.
-- **Displayed Order-Book Depth ≠ Guaranteed Fill:** Resting Phoenix order-book levels are point-in-time read-only snapshots. Orders can be cancelled, modified, or repriced before execution; real fills also face queue priority, latency, MEV, and sudden liquidity withdrawal.
-- **Live Public REST API vs. Direct Solana RPC:** Live perpetual data comes from Phoenix's slot-stamped public REST API (`perp-api.phoenix.trade`), not direct raw Solana validator RPC account ingestion.
+- **Strictly Read-Only Analytics — Zero Execution:** EXITIQ is a pre-trade analytical tool, not an execution venue or order router. It never connects wallets, accesses private keys, builds/signs transactions, or submits orders.
+- **Displayed Order-Book Depth & Recent Fills ≠ Guaranteed Execution or Liquidity Prediction:** Resting Phoenix order-book levels are point-in-time read-only snapshots, and recent fills are bounded (`limit=200`) historical observations — not complete market history, not liquidity forecasts, and not guaranteed fills. Orders can be cancelled, modified, or repriced before execution; real fills also face queue priority, latency, MEV, and sudden liquidity withdrawal.
+- **Empirical Fill-Direction Interpretation Is Not Guaranteed by Phoenix's OpenAPI:** Because Phoenix's documented OpenAPI does not formally guarantee `baseQty`/`quoteQty` sign conventions, inferred taker direction on recent fills is empirical and labeled unverified. Ambiguous or unverified samples display `Unavailable` / `Unknown` rather than `0` or a guessed direction.
+- **Optional Feeds Fail Closed Independently:** Live market statistics (`/stats/latest`) and recent fills (`/fills?limit=200`) are optional context kept separate from core exit-risk calculations. Unavailable or invalid figures display as `Unavailable` (never fabricated zeros), and stale cached data displays explicit stale-cache warnings and is never labeled live.
+- **Live Public REST API vs. Direct Solana RPC:** Live perpetual data comes from Phoenix's slot-stamped public REST API (`perp-api.phoenix.trade`), not direct raw Solana validator RPC account ingestion, WebSockets, or Geyser feeds.
 - **Illustrative Single-Position Margin ≠ Official Phoenix Liquidation Price:** Official Phoenix liquidations depend on unified cross-margin Account Health across all positions, collateral haircuts, unsettled funding, and open orders. EXITIQ's stress margin figure is an illustrative single-position estimate only.
 - **Stress Scenarios Are Hypothetical:** Explicit adverse price moves (`±5%`, `±12%`, `±20%`) and depth haircuts (`-25%`, `-50%`, `-75%`) are analytical stress tests, not market predictions.
 - **Single-Venue Live Scope Today:** Live perpetuals coverage currently supports **Phoenix Perpetuals** only. Spot Exit is offline simulated (`SIMULATED_MOCK_DATA`), and Historical Research is an immutable `2026-12-05 UTC` archive.
@@ -212,7 +230,7 @@ All execution-like routes (`/execute`, `/build`, `/submit`, `/sign`, `/wallet`) 
 
 1. **Default Landing (`https://exitiq-alpha.vercel.app`):** Show live Phoenix `SOL` telemetry (`LIVE`, Solana slot, Bid/Ask depth balance bar, mark price, funding), VWAP & friction KPIs, `PRIMARY RISK` callout, `0.25×–4×` Size Sensitivity chart, Live Order Book, and Adverse Stress snapshot.
 2. **Switch Direction & Scale Size:** Toggle `Short` and scale notional (`$100k` → `$500k`) to show closing liquidity switching between `Resting Bids (Sell)` and `Resting Asks (Buy)`, non-linear closing-cost growth, and directional adverse stress (`-12%` Long vs. `+12%` Short).
-3. **Market Explorer (`Markets`):** Search `JUP` across `115` live active Phoenix markets, inspect live spread/depth/funding, and click **`Analyze an Exit on JUP →`** to contrast thinner ecosystem liquidity against `SOL`.
+3. **Market Explorer (`Markets`):** Search `JUP` across dynamically loaded active Phoenix markets, inspect live spread/depth/funding/optional market stats & recent fills, and click **`Analyze an Exit on JUP →`** to contrast thinner ecosystem liquidity against `SOL`.
 4. **Traceable Resilience (`Exit Resilience`):** Show all 5 structured dimension cards (`Observed`, `Why it matters`, `Evidence`, `Limitation`) with **`NO 0–100 SCORE`**.
 5. **Save & Reassess (`Save Snapshot` → `Reassess & Compare` → `Saved`):** Save to explicitly disclosed browser `localStorage` (`BROWSER LOCAL STORAGE · THIS DEVICE ONLY · NOT CLOUD STORAGE`), run the 7-metric change-detection diff, and briefly highlight the separated **Spot Exit (Simulated)** and **Historical Research (Spike 02D)** tabs.
 

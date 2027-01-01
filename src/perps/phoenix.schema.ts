@@ -3,11 +3,13 @@ import { z } from "zod";
 /**
  * Verified read-only Zod schemas for Phoenix Perpetuals REST API
  * (`https://perp-api.phoenix.trade`), validated directly against live
- * responses from:
+ * responses and the official OpenAPI 3.1.0 specification for:
  *   - GET /v1/view/exchange/markets
  *   - GET /v1/view/orderbook/{symbol}
  *   - GET /v1/market/{symbol}/mark-price
  *   - GET /v1/funding/{symbol}/rates
+ *   - GET /v1/market/{symbol}/stats/latest
+ *   - GET /v1/trades/{symbol}/fills?limit=200
  */
 
 export const PHOENIX_PERPS_BASE_URL = "https://perp-api.phoenix.trade";
@@ -248,6 +250,124 @@ export const PhoenixFundingRatesResponseSchema = z
 export type PhoenixFundingRatesResponse = z.infer<
   typeof PhoenixFundingRatesResponseSchema
 >;
+
+/**
+ * Unsigned 64-bit integer string (`JsSafeU64` in Phoenix OpenAPI 3.1.0),
+ * up to 20 decimal digits (u64 max is `18446744073709551615`).
+ */
+export const PhoenixJsSafeU64StringSchema = z
+  .string()
+  .regex(/^\d{1,20}$/, "Expected unsigned integer string (JsSafeU64)");
+
+/**
+ * Official REST contract for `GET /v1/market/{symbol}/stats/latest`
+ * (`LatestMarketStatsResponse` in Phoenix OpenAPI 3.1.0).
+ *
+ * - Flat object with required `snake_case` fields.
+ * - `open_interest` and `day_volume_base` are `CompactJsonFloat` in human base units
+ *   (NEVER scaled by `baseLotsDecimals`).
+ * - `timestamp_ms` is a `JsSafeU64` string representing Unix epoch milliseconds.
+ * - Neither `mid_price` nor `slot` is present on this REST response.
+ */
+export const PhoenixLatestMarketStatsResponseSchema = z
+  .object({
+    symbol: z.string().min(1),
+    timestamp_ms: PhoenixJsSafeU64StringSchema,
+    mark_price: z.number().finite().positive(),
+    oracle_price: z.number().finite().positive(),
+    prev_day_mark_price: z.number().finite().positive(),
+    open_interest: z.number().finite().nonnegative(),
+    day_volume_usd: z.number().finite().nonnegative(),
+    day_volume_base: z.number().finite().nonnegative(),
+    current_funding_rate: z.number().finite(),
+    eight_hour_funding_rate: z.number().finite(),
+    annualized_funding_rate: z.number().finite(),
+    circulating_supply: z.number().finite().nullable().optional(),
+    market_cap: z.number().finite().nullable().optional(),
+  })
+  .passthrough();
+
+export type PhoenixLatestMarketStatsResponse = z.infer<
+  typeof PhoenixLatestMarketStatsResponseSchema
+>;
+
+/**
+ * Official REST contract for individual fill records inside
+ * `GET /v1/trades/{symbol}/fills` (`FillRecord` in Phoenix OpenAPI 3.1.0).
+ *
+ * `instructionType` is intentionally kept open-ended (`string`) because
+ * Phoenix's OpenAPI specification does not define a closed enum.
+ */
+export const PhoenixFillRecordSchema = z
+  .object({
+    marketSymbol: z.string().min(1),
+    baseQty: z.string().min(1),
+    quoteQty: z.string().min(1),
+    price: z.string().min(1),
+    timestamp: z.string().min(1),
+    transactionSignature: z.string().min(1),
+    instructionType: z.string().min(1),
+  })
+  .passthrough();
+
+export type PhoenixFillRecord = z.infer<typeof PhoenixFillRecordSchema>;
+
+/**
+ * Official REST contract for `GET /v1/trades/{symbol}/fills`
+ * (`FillsResponse` in Phoenix OpenAPI 3.1.0).
+ */
+export const PhoenixFillsResponseSchema = z
+  .object({
+    data: z.array(PhoenixFillRecordSchema),
+    hasMore: z.boolean(),
+    nextCursor: z.string().nullable().optional(),
+    prevCursor: z.string().nullable().optional(),
+  })
+  .passthrough();
+
+export type PhoenixFillsResponse = z.infer<typeof PhoenixFillsResponseSchema>;
+
+const MAX_DATE_EPOCH_MS_BIGINT = 8_640_000_000_000_000n;
+const MAX_UINT64_BIGINT = 18_446_744_073_709_551_615n;
+
+/**
+ * Safely parses a Phoenix `JsSafeU64` Unix millisecond timestamp string into
+ * a validated JS safe integer and ISO-8601 UTC string.
+ * Returns `null` when out of safe/Date bounds or malformed.
+ */
+export function parseJsSafeUint64TimestampMs(
+  raw: unknown,
+): { timestamp_ms: number; timestamp_utc: string } | null {
+  if (typeof raw !== "string" || !/^\d{1,20}$/.test(raw)) {
+    return null;
+  }
+  let parsed: bigint;
+  try {
+    parsed = BigInt(raw);
+  } catch {
+    return null;
+  }
+  if (
+    parsed < 0n ||
+    parsed > MAX_UINT64_BIGINT ||
+    parsed > MAX_DATE_EPOCH_MS_BIGINT ||
+    parsed > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    return null;
+  }
+  const ms = Number(parsed);
+  if (!Number.isSafeInteger(ms)) {
+    return null;
+  }
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) {
+    return null;
+  }
+  return {
+    timestamp_ms: ms,
+    timestamp_utc: date.toISOString(),
+  };
+}
 
 /**
  * Strict request schema for POST /api/perps/assessments.
@@ -887,6 +1007,105 @@ export interface PerpsFundingSummary {
   warning: string | null;
 }
 
+export const PERPS_OI_HEADROOM_SCOPE_NOTE =
+  "The published OI cap and remaining headroom are market-wide shared limits across all traders, not individual trader opening capacity.";
+
+export const PERPS_RECENT_FILLS_DISCLOSURE =
+  "Recent historical fills provide market-activity context only — they do not validate hypothetical book-walk estimates because pre-trade order books at past fill timestamps are not exposed by Phoenix REST, and public fills do not identify FIFO vs. Spline liquidity or counterparty counts.";
+
+export const PERPS_FILLS_SIGN_CONVENTION_NOTE =
+  "Taker sell/buy direction is an unverified empirical inference (not formally guaranteed by Phoenix OpenAPI, which documents baseQty and quoteQty only as human-readable strings). Directional counts and sweep sides are inferred only when negative baseQty values and 100% opposite-sign baseQty/quoteQty pairs are observed (<0 inferred sell, >0 inferred buy); otherwise directional fields remain null/unknown.";
+
+export type PerpsFillsSignedConventionObservation =
+  | "BOTH_SIGNS_OBSERVED"
+  | "NEGATIVE_ONLY"
+  | "POSITIVE_ONLY_UNVERIFIED_SIGN_CONVENTION"
+  | "NONE";
+
+export type PerpsFillsDirectionInferenceStatus =
+  | "EMPIRICAL_OPPOSITE_SIGN_INFERENCE"
+  | "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION"
+  | "NONE";
+
+export interface PerpsMarketStatsSummary {
+  available: boolean;
+  status: "available" | "unavailable";
+  freshness_status: PerpsFreshnessStatus;
+  from_cache: boolean;
+  fetched_at_utc: string | null;
+  stats_timestamp_ms: number | null;
+  stats_timestamp_utc: string | null;
+  upstream_symbol: string | null;
+  mark_price: number | null;
+  oracle_price: number | null;
+  prev_day_mark_price: number | null;
+  /** Open interest in human base units (NEVER scaled by `baseLotsDecimals`). */
+  open_interest_base: number | null;
+  /** Open interest valued in USD at snapshot mark price (`null` on overflow/unavailable). */
+  open_interest_usd: number | null;
+  /** 24-hour trading volume in human base units (NEVER scaled by `baseLotsDecimals`). */
+  day_volume_base: number | null;
+  /** 24-hour trading volume in USD. */
+  day_volume_usd: number | null;
+  current_funding_rate: number | null;
+  eight_hour_funding_rate: number | null;
+  annualized_funding_rate: number | null;
+  circulating_supply: number | null;
+  market_cap: number | null;
+  warning: string | null;
+}
+
+export interface PerpsRecentFillSweep {
+  transaction_signature: string;
+  taker_side: "taker_sell" | "taker_buy" | "unknown";
+  notional_usd: number;
+  base_size: number;
+  vwap_price: number;
+  touch_price: number | null;
+  fill_count: number;
+  distinct_price_levels: number;
+  intra_tx_sweep_bps: number | null;
+  timestamp_utc: string;
+}
+
+export interface PerpsRecentFillsSummary {
+  available: boolean;
+  status: "available" | "empty" | "unavailable";
+  freshness_status: PerpsFreshnessStatus;
+  from_cache: boolean;
+  fetched_at_utc: string | null;
+  sample_limit: 200;
+  has_more: boolean | null;
+  raw_fills_count: number;
+  discarded_rows_count: number;
+  mixed_direction_tx_count: number;
+  /** Explicit empirical direction-inference status (never a contractually verified claim; Phoenix OpenAPI does not formally guarantee baseQty/quoteQty sign conventions). */
+  direction_inference_status: PerpsFillsDirectionInferenceStatus;
+  signed_direction_convention_observed: PerpsFillsSignedConventionObservation;
+  sign_convention_note: string;
+  window_start_utc: string | null;
+  window_end_utc: string | null;
+  window_span_seconds: number | null;
+  market_order_count: number;
+  /** Empirically inferred taker sell `PlaceMarketOrder` count, or `null` when direction inference is unavailable. */
+  taker_sell_order_count: number | null;
+  /** Empirically inferred taker buy `PlaceMarketOrder` count, or `null` when direction inference is unavailable. */
+  taker_buy_order_count: number | null;
+  median_market_order_usd: number | null;
+  max_market_order_usd: number | null;
+  total_market_order_volume_usd: number | null;
+  multi_level_sweep_count: number;
+  max_observed_intra_tx_sweep_bps: number | null;
+  uncross_crank_fills_count: number;
+  uncross_crank_volume_usd: number | null;
+  liquidation_fills_count: number;
+  liquidation_volume_usd: number | null;
+  other_instruction_fills_count: number;
+  top_recent_sweeps: PerpsRecentFillSweep[];
+  disclosure: string;
+  warning: string | null;
+}
+
 export interface PerpsMarketSnapshot {
   schema_version: typeof PERPS_ASSESSMENT_SCHEMA_VERSION;
   source: "PHOENIX_PERPS_PUBLIC_REST_API";
@@ -912,6 +1131,10 @@ export interface PerpsMarketSnapshot {
   bid_levels_count: number;
   ask_levels_count: number;
   funding: PerpsFundingSummary;
+  /** Optional live market statistics summary from `GET /v1/market/{symbol}/stats/latest` (non-fatal). */
+  market_stats?: PerpsMarketStatsSummary;
+  /** Optional compact `< 3 KB` recent fills summary from `GET /v1/trades/{symbol}/fills?limit=200` (non-fatal; never contains raw fill rows). */
+  recent_fills?: PerpsRecentFillsSummary;
   risk_parameters: {
     max_leverage: number;
     /** Initial margin rate (`(1 / max_leverage) * 100`), or `null` if arithmetic overflows. */

@@ -49,6 +49,13 @@
     perpsSnapshot: null,
     perpsAssessment: null,
     perpsLastSubmittedSignature: null,
+    perpsTelemetryRequestSeq: 0,
+    perpsAssessmentRequestSeq: 0,
+    perpsFormSubmitSeq: 0,
+    perpsSavedOpenSeq: 0,
+    perpsReassessSeq: 0,
+    perpsAssessmentInFlight: false,
+    perpsRefreshInFlight: false,
     perpsOrderbookMode: "ladder", // "ladder" | "bands"
     perpsChartMetric: "friction_bps", // "friction_bps" | "cost_usd" | "coverage_pct"
     perpsWorkbenchTab: "overview", // "overview" | "liquidity" | "sensitivity" | "stress" | "resilience"
@@ -59,6 +66,7 @@
     marketsCategory: "all",
     marketsInspectedSymbol: "SOL",
     marketsInspectedSnapshot: null,
+    marketsInspectorRequestSeq: 0,
     savedPerpsList: [],
     savedSelectedIds: [],
     savedComparison: null,
@@ -157,6 +165,172 @@
     return (
       typeof value === "number" && Number.isSafeInteger(value) && value >= 0
     );
+  }
+
+  function isNullablePositiveBrowserNumber(value) {
+    return value === null || (isFiniteBrowserNumber(value) && value > 0);
+  }
+
+  function isNullableNonNegativeBrowserNumber(value) {
+    return value === null || (isFiniteBrowserNumber(value) && value >= 0);
+  }
+
+  function isNullableNonNegativeSafeBrowserInt(value) {
+    return value === null || isNonNegativeSafeBrowserInt(value);
+  }
+
+  const DANGEROUS_BROWSER_OBJECT_KEYS = new Set([
+    "__proto__",
+    "constructor",
+    "prototype",
+  ]);
+  const MAX_BROWSER_FILLS_SUMMARY_BYTES = 3072;
+  const ALLOWED_BROWSER_MARKET_STATS_CONTEXT_KEYS = new Set([
+    "available",
+    "status",
+    "freshness_status",
+    "fetched_at_utc",
+    "stats_timestamp_utc",
+    "oracle_price",
+    "open_interest_base",
+    "open_interest_usd",
+    "day_volume_base",
+    "day_volume_usd",
+    "position_pct_of_open_interest",
+    "position_pct_of_day_volume",
+    "current_market_oi_utilization_pct",
+    "remaining_market_oi_headroom_base",
+    "remaining_market_oi_headroom_usd",
+    "oi_headroom_scope_note",
+    "warning",
+  ]);
+  const VALID_BROWSER_DIRECTION_INFERENCE_STATUSES = new Set([
+    "EMPIRICAL_OPPOSITE_SIGN_INFERENCE",
+    "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION",
+    "NONE",
+  ]);
+  const ALLOWED_BROWSER_RECENT_FILLS_CONTEXT_KEYS = new Set([
+    "available",
+    "status",
+    "freshness_status",
+    "fetched_at_utc",
+    "sample_limit",
+    "has_more",
+    "raw_fills_count",
+    "discarded_rows_count",
+    "mixed_direction_tx_count",
+    "direction_inference_status",
+    "signed_direction_convention_observed",
+    "sign_convention_note",
+    "window_start_utc",
+    "window_end_utc",
+    "window_span_seconds",
+    "closing_direction_taker_side",
+    "closing_direction_order_count",
+    "opposite_direction_order_count",
+    "market_order_count",
+    "median_market_order_usd",
+    "max_market_order_usd",
+    "total_market_order_volume_usd",
+    "multi_level_sweep_count",
+    "max_observed_intra_tx_sweep_bps",
+    "uncross_crank_fills_count",
+    "uncross_crank_volume_usd",
+    "liquidation_fills_count",
+    "liquidation_volume_usd",
+    "other_instruction_fills_count",
+    "position_vs_max_recent_fill_multiple",
+    "position_vs_median_recent_fill_multiple",
+    "top_recent_sweeps",
+    "disclosure",
+    "warning",
+  ]);
+  const ALLOWED_BROWSER_RECENT_FILL_SWEEP_KEYS = new Set([
+    "transaction_signature",
+    "taker_side",
+    "notional_usd",
+    "base_size",
+    "vwap_price",
+    "touch_price",
+    "fill_count",
+    "distinct_price_levels",
+    "intra_tx_sweep_bps",
+    "timestamp_utc",
+  ]);
+
+  function isGenuinePlainObjectPrototype(proto) {
+    if (proto === null || typeof proto !== "object") return false;
+    if (proto === Object.prototype) return true;
+    if (Object.getPrototypeOf(proto) !== null) return false;
+    const ctor = Object.prototype.hasOwnProperty.call(proto, "constructor")
+      ? proto.constructor
+      : null;
+    if (
+      typeof ctor !== "function" ||
+      ctor.name !== "Object" ||
+      ctor.prototype !== proto ||
+      typeof proto.hasOwnProperty !== "function" ||
+      typeof proto.toString !== "function"
+    ) {
+      return false;
+    }
+    try {
+      return Function.prototype.toString.call(ctor).includes("[native code]");
+    } catch {
+      return false;
+    }
+  }
+
+  function hasOnlyAllowedBrowserOwnKeys(obj, allowed) {
+    if (!isPlainBrowserRecord(obj)) return false;
+    if (Object.prototype.toString.call(obj) !== "[object Object]") {
+      return false;
+    }
+    const proto = Object.getPrototypeOf(obj);
+    if (!isGenuinePlainObjectPrototype(proto)) {
+      return false;
+    }
+    for (const dangerous of DANGEROUS_BROWSER_OBJECT_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(obj, dangerous)) {
+        return false;
+      }
+    }
+    for (const key of Reflect.ownKeys(obj)) {
+      if (
+        typeof key !== "string" ||
+        DANGEROUS_BROWSER_OBJECT_KEYS.has(key) ||
+        !allowed.has(key)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function getUtf8ByteLength(text) {
+    if (typeof TextEncoder === "function") {
+      return new TextEncoder().encode(text).length;
+    }
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code <= 0x7f) {
+        bytes += 1;
+      } else if (code <= 0x7ff) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
   }
 
   /**
@@ -376,6 +550,246 @@
         !isPlainBrowserRecord(mm) ||
         typeof mm.status !== "string" ||
         !isNullableFiniteBrowserNumber(mm.estimated_buffer_above_maintenance_usd)
+      ) {
+        return false;
+      }
+    }
+
+    // Optional additive M4 market_stats_context (omitted on v1.0/v1.1/M3 snapshots)
+    if (value.market_stats_context !== undefined) {
+      const msc = value.market_stats_context;
+      if (!isPlainBrowserRecord(msc)) return false;
+      if (
+        !hasOnlyAllowedBrowserOwnKeys(
+          msc,
+          ALLOWED_BROWSER_MARKET_STATS_CONTEXT_KEYS,
+        )
+      ) {
+        return false;
+      }
+      if (typeof msc.available !== "boolean") return false;
+      if (msc.status !== "available" && msc.status !== "unavailable") {
+        return false;
+      }
+      if (
+        typeof msc.freshness_status !== "string" ||
+        !VALID_BROWSER_FRESHNESS_STATUSES.has(msc.freshness_status)
+      ) {
+        return false;
+      }
+      if (
+        msc.fetched_at_utc !== null &&
+        typeof msc.fetched_at_utc !== "string"
+      ) {
+        return false;
+      }
+      if (
+        msc.stats_timestamp_utc !== null &&
+        typeof msc.stats_timestamp_utc !== "string"
+      ) {
+        return false;
+      }
+      if (
+        !isNullablePositiveBrowserNumber(msc.oracle_price) ||
+        !isNullableNonNegativeBrowserNumber(msc.open_interest_base) ||
+        !isNullableNonNegativeBrowserNumber(msc.open_interest_usd) ||
+        !isNullableNonNegativeBrowserNumber(msc.day_volume_base) ||
+        !isNullableNonNegativeBrowserNumber(msc.day_volume_usd) ||
+        !isNullableNonNegativeBrowserNumber(
+          msc.position_pct_of_open_interest,
+        ) ||
+        !isNullableNonNegativeBrowserNumber(msc.position_pct_of_day_volume) ||
+        !isNullableNonNegativeBrowserNumber(
+          msc.current_market_oi_utilization_pct,
+        ) ||
+        !isNullableNonNegativeBrowserNumber(
+          msc.remaining_market_oi_headroom_base,
+        ) ||
+        !isNullableNonNegativeBrowserNumber(
+          msc.remaining_market_oi_headroom_usd,
+        )
+      ) {
+        return false;
+      }
+      if (typeof msc.oi_headroom_scope_note !== "string") return false;
+      if (msc.warning !== null && typeof msc.warning !== "string") return false;
+    }
+
+    // Optional additive M4 recent_fills_context (omitted on v1.0/v1.1/M3 snapshots)
+    if (value.recent_fills_context !== undefined) {
+      const rfc = value.recent_fills_context;
+      if (!isPlainBrowserRecord(rfc)) return false;
+      if (
+        !hasOnlyAllowedBrowserOwnKeys(
+          rfc,
+          ALLOWED_BROWSER_RECENT_FILLS_CONTEXT_KEYS,
+        )
+      ) {
+        return false;
+      }
+      if (typeof rfc.available !== "boolean") return false;
+      if (
+        rfc.status !== "available" &&
+        rfc.status !== "empty" &&
+        rfc.status !== "unavailable"
+      ) {
+        return false;
+      }
+      if (
+        typeof rfc.freshness_status !== "string" ||
+        !VALID_BROWSER_FRESHNESS_STATUSES.has(rfc.freshness_status)
+      ) {
+        return false;
+      }
+      if (
+        rfc.fetched_at_utc !== null &&
+        typeof rfc.fetched_at_utc !== "string"
+      ) {
+        return false;
+      }
+      if (rfc.sample_limit !== 200) return false;
+      if (rfc.has_more !== null && typeof rfc.has_more !== "boolean") {
+        return false;
+      }
+      if (
+        typeof rfc.direction_inference_status !== "string" ||
+        !VALID_BROWSER_DIRECTION_INFERENCE_STATUSES.has(
+          rfc.direction_inference_status,
+        )
+      ) {
+        return false;
+      }
+      const isEmpiricalDirectionInference =
+        rfc.direction_inference_status === "EMPIRICAL_OPPOSITE_SIGN_INFERENCE";
+      if (
+        !isNonNegativeSafeBrowserInt(rfc.raw_fills_count) ||
+        !isNonNegativeSafeBrowserInt(rfc.discarded_rows_count) ||
+        !isNonNegativeSafeBrowserInt(rfc.mixed_direction_tx_count) ||
+        !isNullableNonNegativeSafeBrowserInt(
+          rfc.closing_direction_order_count,
+        ) ||
+        !isNullableNonNegativeSafeBrowserInt(
+          rfc.opposite_direction_order_count,
+        ) ||
+        !isNonNegativeSafeBrowserInt(rfc.market_order_count) ||
+        !isNonNegativeSafeBrowserInt(rfc.multi_level_sweep_count) ||
+        !isNonNegativeSafeBrowserInt(rfc.uncross_crank_fills_count) ||
+        !isNonNegativeSafeBrowserInt(rfc.liquidation_fills_count) ||
+        !isNonNegativeSafeBrowserInt(rfc.other_instruction_fills_count)
+      ) {
+        return false;
+      }
+      if (
+        !isEmpiricalDirectionInference &&
+        (rfc.closing_direction_order_count !== null ||
+          rfc.opposite_direction_order_count !== null ||
+          rfc.max_observed_intra_tx_sweep_bps !== null)
+      ) {
+        return false;
+      }
+      if (
+        rfc.closing_direction_taker_side !== "taker_sell" &&
+        rfc.closing_direction_taker_side !== "taker_buy"
+      ) {
+        return false;
+      }
+      if (
+        rfc.signed_direction_convention_observed !== "BOTH_SIGNS_OBSERVED" &&
+        rfc.signed_direction_convention_observed !== "NEGATIVE_ONLY" &&
+        rfc.signed_direction_convention_observed !==
+          "POSITIVE_ONLY_UNVERIFIED_SIGN_CONVENTION" &&
+        rfc.signed_direction_convention_observed !== "NONE"
+      ) {
+        return false;
+      }
+      if (typeof rfc.sign_convention_note !== "string") return false;
+      if (
+        (rfc.window_start_utc !== null &&
+          typeof rfc.window_start_utc !== "string") ||
+        (rfc.window_end_utc !== null && typeof rfc.window_end_utc !== "string")
+      ) {
+        return false;
+      }
+      if (
+        rfc.window_span_seconds !== null &&
+        !isNonNegativeSafeBrowserInt(rfc.window_span_seconds)
+      ) {
+        return false;
+      }
+      if (
+        !isNullableNonNegativeBrowserNumber(rfc.median_market_order_usd) ||
+        !isNullableNonNegativeBrowserNumber(rfc.max_market_order_usd) ||
+        !isNullableNonNegativeBrowserNumber(
+          rfc.total_market_order_volume_usd,
+        ) ||
+        !isNullableNonNegativeBrowserNumber(
+          rfc.max_observed_intra_tx_sweep_bps,
+        ) ||
+        !isNullableNonNegativeBrowserNumber(rfc.uncross_crank_volume_usd) ||
+        !isNullableNonNegativeBrowserNumber(rfc.liquidation_volume_usd) ||
+        !isNullableNonNegativeBrowserNumber(
+          rfc.position_vs_max_recent_fill_multiple,
+        ) ||
+        !isNullableNonNegativeBrowserNumber(
+          rfc.position_vs_median_recent_fill_multiple,
+        )
+      ) {
+        return false;
+      }
+      if (
+        !Array.isArray(rfc.top_recent_sweeps) ||
+        rfc.top_recent_sweeps.length > 5
+      ) {
+        return false;
+      }
+      for (const sweep of rfc.top_recent_sweeps) {
+        if (
+          !isPlainBrowserRecord(sweep) ||
+          !hasOnlyAllowedBrowserOwnKeys(
+            sweep,
+            ALLOWED_BROWSER_RECENT_FILL_SWEEP_KEYS,
+          ) ||
+          !isNonEmptyBrowserString(sweep.transaction_signature) ||
+          (sweep.taker_side !== "taker_sell" &&
+            sweep.taker_side !== "taker_buy" &&
+            sweep.taker_side !== "unknown") ||
+          !(isFiniteBrowserNumber(sweep.notional_usd) && sweep.notional_usd > 0) ||
+          !(isFiniteBrowserNumber(sweep.base_size) && sweep.base_size > 0) ||
+          !(isFiniteBrowserNumber(sweep.vwap_price) && sweep.vwap_price > 0) ||
+          !isNullablePositiveBrowserNumber(sweep.touch_price) ||
+          !(
+            isNonNegativeSafeBrowserInt(sweep.fill_count) &&
+            sweep.fill_count >= 1
+          ) ||
+          !(
+            isNonNegativeSafeBrowserInt(sweep.distinct_price_levels) &&
+            sweep.distinct_price_levels >= 1
+          ) ||
+          !isNullableNonNegativeBrowserNumber(sweep.intra_tx_sweep_bps) ||
+          !isNonEmptyBrowserString(sweep.timestamp_utc)
+        ) {
+          return false;
+        }
+        if (
+          !isEmpiricalDirectionInference &&
+          (sweep.taker_side !== "unknown" ||
+            sweep.touch_price !== null ||
+            sweep.intra_tx_sweep_bps !== null)
+        ) {
+          return false;
+        }
+      }
+      if (typeof rfc.disclosure !== "string") return false;
+      if (rfc.warning !== null && typeof rfc.warning !== "string") return false;
+      let serializedRfc;
+      try {
+        serializedRfc = JSON.stringify(rfc);
+      } catch {
+        return false;
+      }
+      if (
+        typeof serializedRfc !== "string" ||
+        getUtf8ByteLength(serializedRfc) >= MAX_BROWSER_FILLS_SUMMARY_BYTES
       ) {
         return false;
       }
@@ -2368,14 +2782,47 @@
     return `${sign}${n.toFixed(2)} bps`;
   }
 
-  function freshnessBadgeHtml(status, ageSeconds) {
+  function freshnessBadgeHtml(status, ageSeconds, fromCache = false) {
+    const safeAge = isFiniteBrowserNumber(ageSeconds) && ageSeconds >= 0
+      ? Math.round(ageSeconds)
+      : null;
+    const ageSuffix = safeAge !== null ? ` · ${esc(String(safeAge))}s ago` : "";
     if (status === "live") {
-      return `<span class="badge badge-live-perps">LIVE · ${esc(String(ageSeconds ?? 0))}s ago</span>`;
+      if (fromCache === true) {
+        return `<span class="badge badge-cached" data-freshness-state="cached">CACHED${ageSuffix}</span>`;
+      }
+      return `<span class="badge badge-live-perps" data-freshness-state="live">LIVE${ageSuffix}</span>`;
     }
     if (status === "stale") {
-      return `<span class="badge badge-sim">STALE CACHE · ${esc(String(ageSeconds ?? 0))}s ago</span>`;
+      return `<span class="badge badge-sim" data-freshness-state="stale">STALE CACHE${ageSuffix}</span>`;
     }
-    return `<span class="badge badge-unavailable">UNAVAILABLE</span>`;
+    return `<span class="badge badge-unavailable" data-freshness-state="unavailable">UNAVAILABLE</span>`;
+  }
+
+  function formatPerpsFeedFreshnessBadgeHtml(feed, fallbackFromCache = null) {
+    if (!isPlainBrowserRecord(feed)) {
+      return `<span class="badge badge-unavailable" data-freshness-state="unavailable">UNAVAILABLE</span>`;
+    }
+    const status = feed.freshness_status;
+    const isUnavailable =
+      feed.available !== true || feed.status === "unavailable";
+    if (isUnavailable || status === "unavailable") {
+      return `<span class="badge badge-unavailable" data-freshness-state="unavailable">UNAVAILABLE</span>`;
+    }
+    const fromCache =
+      typeof feed.from_cache === "boolean"
+        ? feed.from_cache
+        : fallbackFromCache === true;
+    if (status === "stale") {
+      return `<span class="badge badge-sim" data-freshness-state="stale">STALE CACHE</span>`;
+    }
+    if (status === "live") {
+      if (fromCache) {
+        return `<span class="badge badge-cached" data-freshness-state="cached">CACHED</span>`;
+      }
+      return `<span class="badge badge-live-perps" data-freshness-state="live">LIVE</span>`;
+    }
+    return `<span class="badge badge-unavailable" data-freshness-state="unavailable">UNAVAILABLE</span>`;
   }
 
   function perpsDimensionBadgeClass(status) {
@@ -2971,8 +3418,21 @@
         if (recalcBtn) {
           recalcBtn.addEventListener("click", async () => {
             const p = buildPerpsPayloadFromForm();
-            state.perpsSelectedSymbol = p.symbol;
-            await loadPerpsMarketTelemetry(p.symbol);
+            const submitSeq = ++state.perpsFormSubmitSeq;
+            state.perpsSavedOpenSeq += 1;
+            state.perpsReassessSeq += 1;
+            const targetSym = p.symbol;
+            state.perpsSelectedSymbol = targetSym;
+            const expectedTelSeq = state.perpsTelemetryRequestSeq + 1;
+            const snap = await loadPerpsMarketTelemetry(targetSym);
+            if (
+              !snap ||
+              state.perpsTelemetryRequestSeq !== expectedTelSeq ||
+              state.perpsSelectedSymbol !== targetSym ||
+              submitSeq !== state.perpsFormSubmitSeq
+            ) {
+              return;
+            }
             await submitPerpsAssessment(p);
           });
         }
@@ -3071,19 +3531,65 @@
 
     if (el.perpsMarketFreshnessMeta) {
       el.perpsMarketFreshnessMeta.innerHTML = `
-        ${freshnessBadgeHtml(df.freshness_status, df.age_seconds)}
+        ${freshnessBadgeHtml(df.freshness_status, df.age_seconds, df.from_cache === true)}
         <span><code>perp-api.phoenix.trade</code></span>
         <span>Slot <strong>#${esc(String(snapshot.orderbook_slot))}</strong></span>
         <span>${esc(fmtTimeUtcShort(df.fetched_at_utc))}</span>
       `;
     }
 
+    const telemetryWarnings = [];
+    if (isNonEmptyBrowserString(df.upstream_warning)) {
+      telemetryWarnings.push(df.upstream_warning);
+    }
+    if (isNonEmptyBrowserString(df.slot_skew_warning)) {
+      telemetryWarnings.push(df.slot_skew_warning);
+    }
+    const telemetryStatsStripHtml = (() => {
+      const ms = isPlainBrowserRecord(snapshot.market_stats)
+        ? snapshot.market_stats
+        : null;
+      if (!ms) return "";
+      const sym = isNonEmptyBrowserString(snapshot.symbol)
+        ? snapshot.symbol
+        : "";
+      const isAvail = ms.available === true && ms.status === "available";
+      const oracleStr = isAvail ? formatM4StrictPrice(ms.oracle_price) : "Unavailable";
+      const oiBaseStr = isAvail
+        ? formatM4StrictBaseUnits(ms.open_interest_base, sym)
+        : "Unavailable";
+      const volUsdStr = isAvail
+        ? formatM4StrictCompactUsd(ms.day_volume_usd)
+        : "Unavailable";
+      const staleNote =
+        ms.freshness_status === "stale" || !isAvail
+          ? isNonEmptyBrowserString(ms.warning)
+            ? `<span class="muted-caption">${esc(ms.warning)}</span>`
+            : ""
+          : "";
+      return `
+        <div class="m4-telemetry-stats-strip" data-m4-telemetry-stats>
+          <div class="m4-telemetry-stats-items">
+            <span>Optional Market Stats:</span>
+            <span>Oracle <strong>${esc(oracleStr)}</strong></span>
+            <span>Open Interest <strong>${esc(oiBaseStr)}</strong></span>
+            <span>24h Vol <strong>${esc(volUsdStr)}</strong></span>
+          </div>
+          <div class="m4-telemetry-stats-meta">
+            ${formatPerpsFeedFreshnessBadgeHtml(ms)}
+            ${staleNote}
+          </div>
+        </div>
+      `;
+    })();
+
     el.perpsMarketBar.innerHTML = `
-      ${
-        df.upstream_warning
-          ? `<div class="alert-banner alert-warn" style="margin:12px 20px 0;">${esc(df.upstream_warning)}</div>`
-          : ""
-      }
+      ${telemetryWarnings
+        .map(
+          (w) =>
+            `<div class="alert-banner alert-warn" style="margin:12px 20px 0;">${esc(w)}</div>`,
+        )
+        .join("")}
       <div class="v2-metrics-grid-5">
         <div class="v2-metric-col v2-metric-mark">
           <span class="v2-metric-label">Live Mark Price · ${esc(snapshot.symbol)}</span>
@@ -3112,6 +3618,7 @@
           <span class="v2-metric-sub">${esc(formatPerpsSpreadConditionLabel(snapshot.spread_bps))} · MMR ${parseFiniteNumber(risk.implied_single_position_mmr_pct) !== null ? `${esc(String(parseFiniteNumber(risk.implied_single_position_mmr_pct)))}%` : "Unavailable"}</span>
         </div>
       </div>
+      ${telemetryStatsStripHtml}
     `;
   }
 
@@ -3961,6 +4468,642 @@
     `;
   }
 
+  // ========================================================================
+  // M4-B: OPTIONAL PHOENIX MARKET STATISTICS & OBSERVED RECENT FILLS UI
+  // ========================================================================
+
+  function formatM4StrictPrice(value) {
+    const n = readStrictFiniteNumber(value);
+    if (n === null || n <= 0) return "Unavailable";
+    return fmtPrice(n);
+  }
+
+  function formatM4StrictCompactUsd(value) {
+    const n = readStrictFiniteNumber(value);
+    if (n === null || n < 0) return "Unavailable";
+    return fmtCompactUsd(n);
+  }
+
+  function formatM4StrictUsd(value, maxFrac = 2) {
+    const n = readStrictFiniteNumber(value);
+    if (n === null || n < 0) return "Unavailable";
+    return fmtUsd(n, maxFrac);
+  }
+
+  function formatM4StrictBaseUnits(value, symbol = "") {
+    const n = readStrictFiniteNumber(value);
+    if (n === null || n < 0) return "Unavailable";
+    const baseText = fmtBaseSize(n);
+    return symbol ? `${baseText} ${symbol}` : baseText;
+  }
+
+  function formatM4StrictFundingPct(rateDecimal, decimals = 4) {
+    const n = readStrictFiniteNumber(rateDecimal);
+    if (n === null) return "Unavailable";
+    const pct = n * 100;
+    if (!Number.isFinite(pct)) return "Unavailable";
+    const sign = pct > 0 ? "+" : "";
+    return `${sign}${pct.toFixed(decimals)}%`;
+  }
+
+  function formatM4StrictPct(value, decimals = 2) {
+    const n = readStrictFiniteNumber(value);
+    if (n === null || n < 0) return "Unavailable";
+    return `${n.toFixed(decimals)}%`;
+  }
+
+  function formatM4StrictMultiple(value) {
+    const n = readStrictFiniteNumber(value);
+    if (n === null || n < 0) return "Unavailable";
+    return `${n.toFixed(2)}×`;
+  }
+
+  function formatM4StrictBps(value) {
+    const n = readStrictFiniteNumber(value);
+    if (n === null || n < 0) return "Unavailable";
+    return `${n.toFixed(2)} bps`;
+  }
+
+  function formatM4StrictInt(value) {
+    if (!isNonNegativeSafeBrowserInt(value)) return "Unavailable";
+    return value.toLocaleString();
+  }
+
+  function formatM4WindowSpan(seconds) {
+    if (!isNonNegativeSafeBrowserInt(seconds)) return "Unavailable";
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) {
+      const m = Math.floor(seconds / 60);
+      const s = seconds % 60;
+      return s > 0 ? `${m}m ${s}s` : `${m}m`;
+    }
+    if (seconds < 86400) {
+      const h = Math.floor(seconds / 3600);
+      const m = Math.floor((seconds % 3600) / 60);
+      return m > 0 ? `${h}h ${m}m` : `${h}h`;
+    }
+    const d = Math.floor(seconds / 86400);
+    const h = Math.floor((seconds % 86400) / 3600);
+    return h > 0 ? `${d}d ${h}h` : `${d}d`;
+  }
+
+  function formatM4SafeTxSig(sig) {
+    if (!isNonEmptyBrowserString(sig)) return "Unavailable";
+    const trimmed = sig.trim();
+    if (trimmed.length <= 14) return trimmed;
+    return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
+  }
+
+  function renderPerpsMarketStatsHtml(
+    statsContext,
+    snapshotMarketStats = null,
+    ctx = null,
+  ) {
+    const msc = isPlainBrowserRecord(statsContext) ? statsContext : null;
+    const sms = isPlainBrowserRecord(snapshotMarketStats)
+      ? snapshotMarketStats
+      : null;
+
+    if (!msc && !sms) {
+      return `
+        <section class="v2-subcard m4-section-card" data-m4-section="market-stats" data-m4-stats-legacy>
+          <div class="v2-subcard-head">
+            <div>
+              <h4>Optional Phoenix Market Statistics</h4>
+              <span class="muted-caption">Separate from core order-book exit calculations · Not recorded in this legacy snapshot.</span>
+            </div>
+            <span class="badge badge-neutral" data-m4-stats-freshness>NOT RECORDED</span>
+          </div>
+          <div class="v2-subcard-body">
+            <div class="m4-unavailable-box">
+              Optional live market statistics (oracle price, open interest, 24-hour volume, and funding rates) were not recorded in this historical snapshot. Core exit-risk calculations above remain complete.
+            </div>
+          </div>
+        </section>
+      `;
+    }
+
+    const sym =
+      (isPlainBrowserRecord(ctx) && isNonEmptyBrowserString(ctx.symbol)
+        ? ctx.symbol
+        : null) ||
+      (sms && isNonEmptyBrowserString(sms.upstream_symbol)
+        ? sms.upstream_symbol
+        : "");
+
+    const primaryFeed = msc || sms;
+    const fallbackFromCache =
+      sms && typeof sms.from_cache === "boolean" ? sms.from_cache : null;
+    const isAvailable =
+      primaryFeed.available === true && primaryFeed.status === "available";
+    const freshnessStatus = primaryFeed.freshness_status || "unavailable";
+    const isStale = freshnessStatus === "stale";
+    const warningText =
+      (msc && isNonEmptyBrowserString(msc.warning) ? msc.warning : null) ||
+      (sms && isNonEmptyBrowserString(sms.warning) ? sms.warning : null);
+    const statsTsUtc =
+      (msc && isNonEmptyBrowserString(msc.stats_timestamp_utc)
+        ? msc.stats_timestamp_utc
+        : null) ||
+      (sms && isNonEmptyBrowserString(sms.stats_timestamp_utc)
+        ? sms.stats_timestamp_utc
+        : null);
+
+    // Only read snapshot-only stats fields when available on snapshot stats (or passed directly on primary feed)
+    const smsAvail = sms && sms.available === true && sms.status === "available";
+    const readStatsField = (key, fallbackVal = null) => {
+      if (!isAvailable) return null;
+      if (smsAvail && sms[key] !== undefined) return sms[key];
+      if (msc && msc[key] !== undefined) return msc[key];
+      return fallbackVal;
+    };
+    const markPriceVal = formatM4StrictPrice(
+      readStatsField(
+        "mark_price",
+        isPlainBrowserRecord(ctx) ? ctx.mark_price : null,
+      ),
+    );
+    const oraclePriceVal = formatM4StrictPrice(
+      isAvailable
+        ? msc && msc.oracle_price !== undefined
+          ? msc.oracle_price
+          : smsAvail
+            ? sms.oracle_price
+            : null
+        : null,
+    );
+    const prevDayMarkVal = formatM4StrictPrice(
+      readStatsField("prev_day_mark_price"),
+    );
+    const oiBaseRaw = isAvailable
+      ? msc && msc.open_interest_base !== undefined
+        ? msc.open_interest_base
+        : smsAvail
+          ? sms.open_interest_base
+          : null
+      : null;
+    const oiUsdRaw = isAvailable
+      ? msc && msc.open_interest_usd !== undefined
+        ? msc.open_interest_usd
+        : smsAvail
+          ? sms.open_interest_usd
+          : null
+      : null;
+    const volUsdRaw = isAvailable
+      ? msc && msc.day_volume_usd !== undefined
+        ? msc.day_volume_usd
+        : smsAvail
+          ? sms.day_volume_usd
+          : null
+      : null;
+    const volBaseRaw = isAvailable
+      ? msc && msc.day_volume_base !== undefined
+        ? msc.day_volume_base
+        : smsAvail
+          ? sms.day_volume_base
+          : null
+      : null;
+
+    const oiBaseVal = formatM4StrictBaseUnits(oiBaseRaw, sym);
+    const oiUsdSub =
+      formatM4StrictCompactUsd(oiUsdRaw) !== "Unavailable"
+        ? `≈ ${formatM4StrictCompactUsd(oiUsdRaw)} at mark · Human base units`
+        : "Human base units (no lot scaling)";
+    const volUsdVal = formatM4StrictCompactUsd(volUsdRaw);
+    const volBaseVal = formatM4StrictBaseUnits(volBaseRaw, sym);
+    const currFundingVal = formatM4StrictFundingPct(
+      readStatsField("current_funding_rate"),
+      4,
+    );
+    const eightHrFundingVal = formatM4StrictFundingPct(
+      readStatsField("eight_hour_funding_rate"),
+      4,
+    );
+    const annFundingVal = formatM4StrictFundingPct(
+      readStatsField("annualized_funding_rate"),
+      2,
+    );
+
+    const statCell = (key, label, valueText, subText) => `
+      <div class="m4-stat-cell">
+        <span class="m4-stat-label">${esc(label)}</span>
+        <strong class="m4-stat-val${valueText === "Unavailable" ? " is-unavailable" : ""}" data-m4-stat="${esc(key)}">${esc(valueText)}</strong>
+        ${subText ? `<span class="m4-stat-sub">${esc(subText)}</span>` : ""}
+      </div>
+    `;
+
+    const warningHtml =
+      isStale || warningText
+        ? `<div class="m4-warning-banner" role="status" data-m4-stats-warning><strong>${isStale ? "Stale Market Statistics Cache:" : "Market Statistics Notice:"}</strong> ${esc(warningText || "Serving cached Phoenix market statistics; upstream refresh failed. Do not treat stale statistics as current live data.")}</div>`
+        : "";
+
+    const bodyHtml = !isAvailable
+      ? `
+        <div class="m4-unavailable-box" data-m4-stats-unavailable>
+          <strong>Optional market statistics unavailable.</strong>
+          ${warningText ? ` ${esc(warningText)}` : " Live Phoenix market stats could not be retrieved for this snapshot."}
+          Core order-book exit cost, coverage, concentration, and stress calculations above are unaffected — unavailable statistics are never shown as zero.
+        </div>
+      `
+      : `
+        ${warningHtml}
+        <div class="m4-stats-grid">
+          ${statCell("mark-price", "Mark Price", markPriceVal, "Stats feed mark reference")}
+          ${statCell("oracle-price", "Oracle Price", oraclePriceVal, "Phoenix oracle reference")}
+          ${statCell("prev-day-mark-price", "Prev. Day Mark Price", prevDayMarkVal, "24h prior mark reference")}
+          ${statCell("open-interest-base", "Open Interest (Base)", oiBaseVal, oiUsdSub)}
+          ${statCell("day-volume-usd", "24h Volume (USD)", volUsdVal, "Rolling 24-hour notional")}
+          ${statCell("day-volume-base", "24h Volume (Base)", volBaseVal, "Human base units")}
+          ${statCell("current-funding-rate", "Current Funding Rate", currFundingVal, "Per funding interval")}
+          ${statCell("eight-hour-funding-rate", "8-Hour Funding Rate", eightHrFundingVal, "8h equivalent rate")}
+          ${statCell("annualized-funding-rate", "Annualized Funding Rate", annFundingVal, "Annualized rate")}
+        </div>
+        ${
+          msc
+            ? `
+              <div class="m4-context-strip" data-m4-stats-context>
+                ${statCell(
+                  "position-pct-oi",
+                  "Position % of Open Interest",
+                  formatM4StrictPct(msc.position_pct_of_open_interest, 2),
+                  "Hypothetical size vs. market OI",
+                )}
+                ${statCell(
+                  "position-pct-day-volume",
+                  "Position % of 24h Volume",
+                  formatM4StrictPct(msc.position_pct_of_day_volume, 2),
+                  "Hypothetical notional vs. 24h USD vol",
+                )}
+                ${statCell(
+                  "market-oi-headroom",
+                  "Market-Wide OI Utilization / Headroom",
+                  formatM4StrictPct(msc.current_market_oi_utilization_pct, 2),
+                  formatM4StrictBaseUnits(
+                    msc.remaining_market_oi_headroom_base,
+                    sym,
+                  ) !== "Unavailable"
+                    ? `Rem. headroom: ${formatM4StrictBaseUnits(msc.remaining_market_oi_headroom_base, sym)}${formatM4StrictCompactUsd(msc.remaining_market_oi_headroom_usd) !== "Unavailable" ? ` (${formatM4StrictCompactUsd(msc.remaining_market_oi_headroom_usd)})` : ""}`
+                    : "Market-wide headroom unavailable",
+                )}
+              </div>
+              ${
+                isNonEmptyBrowserString(msc.oi_headroom_scope_note)
+                  ? `<p class="m4-disclosure-note" data-m4-oi-scope-note><strong>Market-Wide OI Scope:</strong> ${esc(msc.oi_headroom_scope_note)}</p>`
+                  : ""
+              }
+            `
+            : ""
+        }
+        <p class="m4-disclosure-note">
+          <strong>Optional Context Only:</strong> Market statistics come from read-only Phoenix REST (<code>/v1/market/{symbol}/stats/latest</code>${statsTsUtc ? ` · Stats timestamp: ${esc(statsTsUtc)}` : ""}) and do not alter core order-book exit-risk calculations.
+        </p>
+      `;
+
+    return `
+      <section class="v2-subcard m4-section-card" data-m4-section="market-stats">
+        <div class="v2-subcard-head">
+          <div>
+            <h4>Optional Phoenix Market Statistics</h4>
+            <span class="muted-caption">Read-only market context · Separate from core order-book exit calculations</span>
+          </div>
+          <div class="m4-head-badges">
+            <span class="tag-sm tag-clean">OPTIONAL CONTEXT</span>
+            <span data-m4-stats-freshness>${formatPerpsFeedFreshnessBadgeHtml(primaryFeed, fallbackFromCache)}</span>
+          </div>
+        </div>
+        <div class="v2-subcard-body">
+          ${bodyHtml}
+        </div>
+      </section>
+    `;
+  }
+
+  function renderPerpsRecentFillsHtml(
+    fillsContext,
+    snapshotRecentFills = null,
+    ctx = null,
+  ) {
+    const rfc = isPlainBrowserRecord(fillsContext) ? fillsContext : null;
+    const srf = isPlainBrowserRecord(snapshotRecentFills)
+      ? snapshotRecentFills
+      : null;
+
+    if (!rfc && !srf) {
+      return `
+        <section class="v2-subcard m4-section-card" data-m4-section="recent-fills" data-m4-fills-legacy>
+          <div class="v2-subcard-head">
+            <div>
+              <h4>Observed Recent Fills Context</h4>
+              <span class="muted-caption">Observed historical fill activity (not a prediction) · Not recorded in this legacy snapshot.</span>
+            </div>
+            <span class="badge badge-neutral" data-m4-fills-freshness>NOT RECORDED</span>
+          </div>
+          <div class="v2-subcard-body">
+            <div class="m4-unavailable-box">
+              Bounded recent-fills analysis was not recorded in this historical snapshot. Core exit-risk calculations above remain complete.
+            </div>
+          </div>
+        </section>
+      `;
+    }
+
+    const sym =
+      isPlainBrowserRecord(ctx) && isNonEmptyBrowserString(ctx.symbol)
+        ? ctx.symbol
+        : "";
+    const feed = rfc || srf;
+    const fallbackFromCache =
+      srf && typeof srf.from_cache === "boolean" ? srf.from_cache : null;
+    const status = feed.status || "unavailable";
+    const isUnavailable = feed.available !== true || status === "unavailable";
+    const isEmpty = !isUnavailable && status === "empty";
+    const freshnessStatus = feed.freshness_status || "unavailable";
+    const isStale = freshnessStatus === "stale";
+    const warningText = isNonEmptyBrowserString(feed.warning)
+      ? feed.warning
+      : null;
+
+    const dirStatus =
+      typeof feed.direction_inference_status === "string"
+        ? feed.direction_inference_status
+        : "UNAVAILABLE_UNVERIFIED_SIGN_CONVENTION";
+    const isEmpiricalDir =
+      dirStatus === "EMPIRICAL_OPPOSITE_SIGN_INFERENCE";
+
+    let dirBadgeCls = "badge-neutral";
+    let dirBadgeLabel = "DIRECTION UNAVAILABLE (UNVERIFIED SIGN CONVENTION)";
+    if (isEmpiricalDir) {
+      dirBadgeCls = "badge-exploratory";
+      dirBadgeLabel = "EMPIRICAL DIRECTION INFERENCE (UNVERIFIED)";
+    } else if (dirStatus === "NONE") {
+      dirBadgeCls = "badge-neutral";
+      dirBadgeLabel = "NO DIRECTIONAL MARKET ORDERS";
+    }
+
+    const signConventionNote = isNonEmptyBrowserString(feed.sign_convention_note)
+      ? feed.sign_convention_note
+      : "Phoenix's documented OpenAPI does not formally guarantee baseQty/quoteQty sign conventions. Any inferred taker direction is empirical and unverified; unavailable directions are never fabricated.";
+
+    const disclosureText = isNonEmptyBrowserString(feed.disclosure)
+      ? feed.disclosure
+      : "Observed historical fill activity from a bounded Phoenix REST sample (limit=200) — not a complete trade history, not a liquidity prediction, and not an execution guarantee.";
+
+    const statCell = (key, label, valueText, subText) => `
+      <div class="m4-stat-cell">
+        <span class="m4-stat-label">${esc(label)}</span>
+        <strong class="m4-stat-val${valueText === "Unavailable" || valueText === "Unavailable (Unknown)" ? " is-unavailable" : ""}" data-m4-fill="${esc(key)}">${esc(valueText)}</strong>
+        ${subText ? `<span class="m4-stat-sub">${esc(subText)}</span>` : ""}
+      </div>
+    `;
+
+    const warningHtml =
+      isStale || warningText
+        ? `<div class="m4-warning-banner" role="status" data-m4-fills-warning><strong>${isStale ? "Stale Recent Fills Cache:" : "Recent Fills Notice:"}</strong> ${esc(warningText || "Serving cached recent fills summary; upstream refresh failed. Do not treat stale observations as live activity.")}</div>`
+        : "";
+
+    let bodyHtml;
+    if (isUnavailable) {
+      bodyHtml = `
+        <div class="m4-unavailable-box" data-m4-fills-unavailable>
+          <strong>Optional recent-fills feed unavailable.</strong>
+          ${warningText ? ` ${esc(warningText)}` : " Live Phoenix recent fills could not be retrieved for this snapshot."}
+          Core order-book exit assessment above remains unaffected — unavailable fill counts and volumes are never shown as zero.
+        </div>
+      `;
+    } else if (isEmpty) {
+      bodyHtml = `
+        ${warningHtml}
+        <div class="m4-unavailable-box" data-m4-fills-empty>
+          <strong>No valid fills observed in the bounded sample</strong> (limit ${esc(String(feed.sample_limit ?? 200))}, raw rows: ${esc(formatM4StrictInt(feed.raw_fills_count))}, discarded: ${esc(formatM4StrictInt(feed.discarded_rows_count))}).
+          This reflects only the bounded recent REST sample — it does not imply zero all-time market activity.
+        </div>
+        <div class="m4-direction-banner" data-m4-direction-disclosure>
+          <div>
+            <span class="badge ${dirBadgeCls}" data-m4-direction-badge>${esc(dirBadgeLabel)}</span>
+            <p style="margin:6px 0 0;">${esc(signConventionNote)}</p>
+          </div>
+        </div>
+        <p class="m4-disclosure-note" data-m4-fills-disclosure><strong>Observed Activity Disclosure:</strong> ${esc(disclosureText)}</p>
+      `;
+    } else {
+      const closingSideLabel =
+        rfc && rfc.closing_direction_taker_side === "taker_buy"
+          ? "Taker Buy (Short Close)"
+          : "Taker Sell (Long Close)";
+      const closingDirCountVal = isEmpiricalDir
+        ? rfc
+          ? formatM4StrictInt(rfc.closing_direction_order_count)
+          : formatM4StrictInt(feed.taker_sell_order_count)
+        : "Unavailable (Unknown)";
+      const oppositeDirCountVal = isEmpiricalDir
+        ? rfc
+          ? formatM4StrictInt(rfc.opposite_direction_order_count)
+          : formatM4StrictInt(feed.taker_buy_order_count)
+        : "Unavailable (Unknown)";
+
+      const maxSweepBpsVal = isEmpiricalDir
+        ? formatM4StrictBps(feed.max_observed_intra_tx_sweep_bps)
+        : "Unavailable";
+
+      const boundedSweeps = Array.isArray(feed.top_recent_sweeps)
+        ? feed.top_recent_sweeps.slice(0, 5)
+        : [];
+
+      const sweepsRowsHtml =
+        boundedSweeps.length > 0
+          ? boundedSweeps
+              .map((sw) => {
+                if (!isPlainBrowserRecord(sw)) return "";
+                const sideText =
+                  isEmpiricalDir && sw.taker_side === "taker_sell"
+                    ? "Taker Sell (Empirical)"
+                    : isEmpiricalDir && sw.taker_side === "taker_buy"
+                      ? "Taker Buy (Empirical)"
+                      : "Unknown";
+                const touchText = isEmpiricalDir
+                  ? formatM4StrictPrice(sw.touch_price)
+                  : "Unavailable";
+                const sweepBpsText = isEmpiricalDir
+                  ? formatM4StrictBps(sw.intra_tx_sweep_bps)
+                  : "Unavailable";
+                const rawSig = isNonEmptyBrowserString(sw.transaction_signature)
+                  ? sw.transaction_signature
+                  : "";
+                return `
+                  <tr data-m4-sweep-row>
+                    <td class="mono" title="${esc(rawSig)}">${esc(formatM4SafeTxSig(rawSig))}</td>
+                    <td>${esc(sideText)}</td>
+                    <td class="mono num-col">${esc(formatM4StrictUsd(sw.notional_usd, 0))}</td>
+                    <td class="mono num-col">${esc(formatM4StrictBaseUnits(sw.base_size, sym))}</td>
+                    <td class="mono num-col">${esc(formatM4StrictPrice(sw.vwap_price))}</td>
+                    <td class="mono num-col">${esc(touchText)}</td>
+                    <td class="mono num-col">${esc(formatM4StrictInt(sw.distinct_price_levels))} lvls / ${esc(formatM4StrictInt(sw.fill_count))} fills</td>
+                    <td class="mono num-col">${esc(sweepBpsText)}</td>
+                    <td class="mono">${esc(fmtTimeUtcShort(sw.timestamp_utc))}</td>
+                  </tr>
+                `;
+              })
+              .join("")
+          : "";
+
+      const sampleScopeNote =
+        feed.has_more === true
+          ? `Bounded latest ${feed.sample_limit ?? 200} fills sample (more older fills exist — not complete trading history)`
+          : `Bounded latest ${feed.sample_limit ?? 200} fills sample (not complete historical trading activity)`;
+
+      bodyHtml = `
+        ${warningHtml}
+        <div class="m4-stats-grid">
+          ${statCell(
+            "market-order-count",
+            "PlaceMarketOrder Tx Count",
+            formatM4StrictInt(feed.market_order_count),
+            `Multi-level sweeps: ${formatM4StrictInt(feed.multi_level_sweep_count)}`,
+          )}
+          ${statCell(
+            "median-market-order-usd",
+            "Median / Max Market Order",
+            `${formatM4StrictUsd(feed.median_market_order_usd, 0)} / ${formatM4StrictUsd(feed.max_market_order_usd, 0)}`,
+            `Total Mkt Order Vol: ${formatM4StrictCompactUsd(feed.total_market_order_volume_usd)}`,
+          )}
+          ${statCell(
+            "max-sweep-bps",
+            "Max Observed Intra-Tx Sweep",
+            maxSweepBpsVal,
+            isEmpiricalDir
+              ? "Empirical touch-to-VWAP sweep"
+              : "Suppressed (unverified direction)",
+          )}
+          ${
+            rfc
+              ? statCell(
+                  "position-vs-fill-multiples",
+                  "Position vs. Recent Fills",
+                  `${formatM4StrictMultiple(rfc.position_vs_max_recent_fill_multiple)} max · ${formatM4StrictMultiple(rfc.position_vs_median_recent_fill_multiple)} med`,
+                  "Hypothetical notional vs. observed fills",
+                )
+              : statCell(
+                  "window-span",
+                  "Sample Window Span",
+                  formatM4WindowSpan(feed.window_span_seconds),
+                  `${fmtTimeUtcShort(feed.window_start_utc)} → ${fmtTimeUtcShort(feed.window_end_utc)}`,
+                )
+          }
+          ${statCell(
+            "closing-direction-orders",
+            rfc ? `Inferred ${closingSideLabel}` : "Inferred Taker Sells",
+            closingDirCountVal,
+            isEmpiricalDir
+              ? "Empirical opposite-sign inference (unverified)"
+              : "Direction unavailable — never shown as 0",
+          )}
+          ${statCell(
+            "opposite-direction-orders",
+            rfc ? "Inferred Opposite-Side Orders" : "Inferred Taker Buys",
+            oppositeDirCountVal,
+            isEmpiricalDir
+              ? "Empirical opposite-sign inference (unverified)"
+              : "Direction unavailable — never shown as 0",
+          )}
+        </div>
+
+        <div class="m4-segregation-grid" data-m4-instruction-segregation>
+          ${statCell(
+            "seg-market-order",
+            "PlaceMarketOrder",
+            formatM4StrictInt(feed.market_order_count),
+            `Vol: ${formatM4StrictCompactUsd(feed.total_market_order_volume_usd)}`,
+          )}
+          ${statCell(
+            "seg-uncross-crank",
+            "UncrossCrank",
+            formatM4StrictInt(feed.uncross_crank_fills_count),
+            `Vol: ${formatM4StrictCompactUsd(feed.uncross_crank_volume_usd)}`,
+          )}
+          ${statCell(
+            "seg-liquidation",
+            "LiquidateViaMarketOrder",
+            formatM4StrictInt(feed.liquidation_fills_count),
+            `Vol: ${formatM4StrictCompactUsd(feed.liquidation_volume_usd)}`,
+          )}
+          ${statCell(
+            "seg-other-instruction",
+            "Other / Unknown Instruction",
+            formatM4StrictInt(feed.other_instruction_fills_count),
+            `Discarded: ${formatM4StrictInt(feed.discarded_rows_count)} · Mixed-dir tx: ${formatM4StrictInt(feed.mixed_direction_tx_count)}`,
+          )}
+        </div>
+
+        <div class="m4-direction-banner" data-m4-direction-disclosure>
+          <div>
+            <span class="badge ${dirBadgeCls}" data-m4-direction-badge>${esc(dirBadgeLabel)}</span>
+            <p style="margin:6px 0 0;">${esc(signConventionNote)}</p>
+          </div>
+        </div>
+
+        ${
+          sweepsRowsHtml
+            ? `
+              <div class="m4-sweeps-wrap" data-m4-sweeps-table>
+                <div class="m4-sweeps-head">
+                  <h5>Top Observed Recent Market-Order Sweeps (Bounded Top ${boundedSweeps.length} of Max 5)</h5>
+                  <span class="muted-caption">${esc(sampleScopeNote)}</span>
+                </div>
+                <div class="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Tx Signature</th>
+                        <th>Inferred Taker Side</th>
+                        <th class="num-col">Notional</th>
+                        <th class="num-col">Base Size</th>
+                        <th class="num-col">VWAP</th>
+                        <th class="num-col">Touch</th>
+                        <th class="num-col">Levels / Fills</th>
+                        <th class="num-col">Intra-Tx Sweep</th>
+                        <th>Time UTC</th>
+                      </tr>
+                    </thead>
+                    <tbody>${sweepsRowsHtml}</tbody>
+                  </table>
+                </div>
+              </div>
+            `
+            : `<p class="muted-caption" style="margin-top:8px;">No summarized multi-fill/market-order sweeps in this bounded sample (${esc(sampleScopeNote)}).</p>`
+        }
+
+        <div class="v2-meta-inline" style="margin-top:8px;">
+          <span>Sample Scope: <strong>${esc(sampleScopeNote)}</strong></span>
+          <span>Window: <strong>${esc(formatM4WindowSpan(feed.window_span_seconds))}</strong></span>
+          <span>Raw Sample Rows: <strong>${esc(formatM4StrictInt(feed.raw_fills_count))}</strong></span>
+          <span>Discarded Rows: <strong>${esc(formatM4StrictInt(feed.discarded_rows_count))}</strong></span>
+        </div>
+
+        <p class="m4-disclosure-note" data-m4-fills-disclosure>
+          <strong>Observed Historical Activity Only (Not a Prediction):</strong> ${esc(disclosureText)} Raw fill arrays are intentionally excluded from summaries and persistence.
+        </p>
+      `;
+    }
+
+    return `
+      <section class="v2-subcard m4-section-card" data-m4-section="recent-fills">
+        <div class="v2-subcard-head">
+          <div>
+            <h4>Observed Recent Fills Context</h4>
+            <span class="muted-caption">Historical Phoenix fill summary (limit 200) · Observed activity only, not a prediction</span>
+          </div>
+          <div class="m4-head-badges">
+            <span class="tag-sm tag-diag">OBSERVED ACTIVITY · NOT A PREDICTION</span>
+            <span data-m4-fills-freshness>${formatPerpsFeedFreshnessBadgeHtml(feed, fallbackFromCache)}</span>
+          </div>
+        </div>
+        <div class="v2-subcard-body">
+          ${bodyHtml}
+        </div>
+      </section>
+    `;
+  }
+
   function buildPerpsPlainTextSummary(result) {
     const pos = result.position;
     const exec = result.exit_execution_estimate;
@@ -4035,7 +5178,95 @@
       `Disclaimer: ${result.disclaimers.execution}`,
       `Margin Note: ${result.disclaimers.margin}`,
     ];
+    if (isPlainBrowserRecord(result.market_stats_context)) {
+      const msc = result.market_stats_context;
+      if (msc.available === true && msc.status === "available") {
+        lines.push(
+          `Optional Market Stats (${String(msc.freshness_status || "unavailable").toUpperCase()}): Oracle ${formatM4StrictPrice(msc.oracle_price)} | Open Interest ${formatM4StrictBaseUnits(msc.open_interest_base, result.market_context.symbol)} (${formatM4StrictCompactUsd(msc.open_interest_usd)}) | 24h Volume ${formatM4StrictCompactUsd(msc.day_volume_usd)}`,
+        );
+      } else {
+        lines.push(
+          `Optional Market Stats: UNAVAILABLE (${msc.warning || "optional feed unavailable"})`,
+        );
+      }
+    }
+    if (isPlainBrowserRecord(result.recent_fills_context)) {
+      const rfc = result.recent_fills_context;
+      if (rfc.available === true && rfc.status === "available") {
+        lines.push(
+          `Observed Recent Fills (${String(rfc.freshness_status || "unavailable").toUpperCase()}, bounded limit=${rfc.sample_limit}): PlaceMarketOrder=${formatM4StrictInt(rfc.market_order_count)}, UncrossCrank=${formatM4StrictInt(rfc.uncross_crank_fills_count)}, Liquidations=${formatM4StrictInt(rfc.liquidation_fills_count)}, Other=${formatM4StrictInt(rfc.other_instruction_fills_count)} | Direction Inference: ${rfc.direction_inference_status} (empirical, not contractually guaranteed)`,
+        );
+      } else {
+        lines.push(
+          `Observed Recent Fills: ${String(rfc.status || "unavailable").toUpperCase()} (${rfc.warning || "optional feed notice"})`,
+        );
+      }
+    }
     return lines.join("\n");
+  }
+
+  function canEnrichAssessmentFromLiveSnapshot(snap, result, contextKey) {
+    if (state.perpsViewingSavedMeta) return false;
+    if (!isPlainBrowserRecord(snap) || !isPlainBrowserRecord(result)) {
+      return false;
+    }
+    const ctx = result.market_context;
+    if (!isPlainBrowserRecord(ctx)) return false;
+    if (
+      !isNonEmptyBrowserString(snap.symbol) ||
+      !isNonEmptyBrowserString(ctx.symbol) ||
+      snap.symbol !== ctx.symbol
+    ) {
+      return false;
+    }
+    if (
+      !isNonNegativeSafeBrowserInt(snap.orderbook_slot) ||
+      !isNonNegativeSafeBrowserInt(ctx.orderbook_slot) ||
+      snap.orderbook_slot !== ctx.orderbook_slot
+    ) {
+      return false;
+    }
+    const assessContext = result[contextKey];
+    if (!isPlainBrowserRecord(assessContext)) {
+      return false;
+    }
+    if (contextKey === "market_stats_context") {
+      const snapStats = snap.market_stats;
+      if (!isPlainBrowserRecord(snapStats)) return false;
+      if (
+        snapStats.available !== assessContext.available ||
+        snapStats.status !== assessContext.status
+      ) {
+        return false;
+      }
+      if (
+        isNonEmptyBrowserString(snapStats.stats_timestamp_utc) &&
+        isNonEmptyBrowserString(assessContext.stats_timestamp_utc) &&
+        snapStats.stats_timestamp_utc !== assessContext.stats_timestamp_utc
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (contextKey === "recent_fills_context") {
+      const snapFills = snap.recent_fills;
+      if (!isPlainBrowserRecord(snapFills)) return false;
+      if (
+        snapFills.available !== assessContext.available ||
+        snapFills.status !== assessContext.status
+      ) {
+        return false;
+      }
+      if (
+        isNonEmptyBrowserString(snapFills.window_end_utc) &&
+        isNonEmptyBrowserString(assessContext.window_end_utc) &&
+        snapFills.window_end_utc !== assessContext.window_end_utc
+      ) {
+        return false;
+      }
+      return true;
+    }
+    return false;
   }
 
   function renderPerpsAssessment(result) {
@@ -4162,6 +5393,20 @@
       state.perpsSnapshot && state.perpsSnapshot.symbol === ctx.symbol
         ? state.perpsSnapshot
         : null;
+    const matchingMarketStats = canEnrichAssessmentFromLiveSnapshot(
+      matchingSnap,
+      result,
+      "market_stats_context",
+    )
+      ? matchingSnap.market_stats
+      : null;
+    const matchingRecentFills = canEnrichAssessmentFromLiveSnapshot(
+      matchingSnap,
+      result,
+      "recent_fills_context",
+    )
+      ? matchingSnap.recent_fills
+      : null;
 
     const buildChartSectionHtml = (includeTable) => `
       <div>
@@ -4344,7 +5589,7 @@
               </div>
               <div class="v2-prov-cell">
                 <span>Freshness Status</span>
-                <strong>${esc(String(df.freshness_status || "live").toUpperCase())} (${esc(String(df.age_seconds ?? 0))}s age)</strong>
+                <strong>${esc(String(df.freshness_status || "unavailable").toUpperCase())}${df.from_cache === true && df.freshness_status === "live" ? " (CACHED)" : ""} (${esc(String(df.age_seconds ?? 0))}s age)</strong>
               </div>
               <div class="v2-prov-cell">
                 <span>Snapshot Timestamp</span>
@@ -4356,7 +5601,11 @@
               </div>
               <div class="v2-prov-cell">
                 <span>Solana Mark-Price Slot</span>
-                <strong>#${esc(String(ctx.mark_price_slot))}</strong>
+                <strong>${ctx.mark_price_slot !== null && ctx.mark_price_slot !== undefined ? `#${esc(String(ctx.mark_price_slot))}` : "Unavailable"}</strong>
+              </div>
+              <div class="v2-prov-cell">
+                <span>Cross-Slot Skew</span>
+                <strong>${isNonNegativeSafeBrowserInt(df.slot_skew) ? `${esc(String(df.slot_skew))} slots` : "Not recorded"}</strong>
               </div>
               <div class="v2-prov-cell">
                 <span>Endpoints Queried</span>
@@ -4425,6 +5674,10 @@
           ${risksHtml}
         </div>
 
+        ${renderPerpsMarketStatsHtml(result.market_stats_context, matchingMarketStats, ctx)}
+
+        ${renderPerpsRecentFillsHtml(result.recent_fills_context, matchingRecentFills, ctx)}
+
         <div class="perps-disclaimer-box">
           <div><strong>Execution Boundary:</strong> ${esc(result.disclaimers.execution)}</div>
           <div><strong>Phoenix Cross-Margin Disclosure:</strong> ${esc(result.disclaimers.margin)}</div>
@@ -4456,8 +5709,32 @@
       `
       : "";
 
+    const freshnessWarningsHtml = (() => {
+      const notices = [];
+      if (df.freshness_status === "stale") {
+        notices.push(
+          isNonEmptyBrowserString(df.upstream_warning)
+            ? df.upstream_warning
+            : "Serving a stale cached Phoenix snapshot; upstream refresh failed. Do not treat stale figures as current live liquidity.",
+        );
+      } else if (isNonEmptyBrowserString(df.upstream_warning)) {
+        notices.push(df.upstream_warning);
+      }
+      if (isNonEmptyBrowserString(df.slot_skew_warning)) {
+        notices.push(df.slot_skew_warning);
+      }
+      if (notices.length === 0) return "";
+      return notices
+        .map(
+          (msg) =>
+            `<div class="alert-banner alert-warn" role="status" data-m4-assessment-warning>${esc(msg)}</div>`,
+        )
+        .join("");
+    })();
+
     el.perpsResultsView.innerHTML = `
       ${savedBannerHtml}
+      ${freshnessWarningsHtml}
       <!-- A. Decision-First EXIT SUMMARY Masthead (Always Visible) -->
       <section class="v2-surface v2-exec-card">
         <div class="v2-exec-head">
@@ -4467,7 +5744,7 @@
           </div>
           <div class="summary-actions v4-report-actions">
             <span class="badge ${verdict.cls}">${esc(verdict.label)}</span>
-            ${freshnessBadgeHtml(df.freshness_status, df.age_seconds)}
+            ${freshnessBadgeHtml(df.freshness_status, df.age_seconds, df.from_cache === true)}
             <button type="button" id="perps-reassess-btn" class="btn btn-secondary btn-compact" title="Fetch a fresh live Phoenix snapshot for this exact position and compare what changed">
               Reassess &amp; Compare
             </button>
@@ -4682,6 +5959,9 @@
 
     const handleReassessClick = async (btnEl) => {
       const originalBtnLabel = btnEl ? btnEl.textContent : "";
+      const reassessSeq = ++state.perpsReassessSeq;
+      state.perpsSavedOpenSeq += 1;
+      state.perpsFormSubmitSeq += 1;
       if (btnEl) {
         btnEl.disabled = true;
         btnEl.textContent = "Reassessing Live…";
@@ -4692,7 +5972,7 @@
         : `Previous Snapshot (Slot #${baseline.market_context.orderbook_slot})`;
       const payload = buildPayloadFromAssessment(baseline);
       if (!payload) {
-        if (btnEl) {
+        if (reassessSeq === state.perpsReassessSeq && btnEl) {
           btnEl.disabled = false;
           btnEl.textContent = originalBtnLabel || "Reassess Live";
         }
@@ -4706,8 +5986,25 @@
         }
         return;
       }
-      await loadPerpsMarketTelemetry(payload.symbol);
+      state.perpsSelectedSymbol = payload.symbol;
+      const expectedTelSeq = state.perpsTelemetryRequestSeq + 1;
+      const snap = await loadPerpsMarketTelemetry(payload.symbol);
+      if (
+        reassessSeq !== state.perpsReassessSeq ||
+        state.perpsTelemetryRequestSeq !== expectedTelSeq ||
+        !snap ||
+        state.perpsSelectedSymbol !== payload.symbol
+      ) {
+        if (reassessSeq === state.perpsReassessSeq && btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = originalBtnLabel || "Reassess Live";
+        }
+        return;
+      }
       const fresh = await submitPerpsAssessment(payload, { preserveComparison: true });
+      if (reassessSeq !== state.perpsReassessSeq) {
+        return;
+      }
       if (fresh) {
         state.perpsViewingSavedMeta = null;
         state.perpsComparison = {
@@ -4865,12 +6162,16 @@
   }
 
   async function loadPerpsMarketTelemetry(symbol) {
+    const reqSeq = ++state.perpsTelemetryRequestSeq;
+    const isSameSymbol =
+      state.perpsSnapshot && state.perpsSnapshot.symbol === symbol;
     if (el.perpsMarketBar) {
-      if (state.perpsSnapshot) {
-        // Keep existing telemetry layout intact during refresh to prevent layout shift (CLS)
+      if (isSameSymbol) {
+        // Keep existing telemetry layout intact during same-symbol refresh to prevent layout shift (CLS)
         el.perpsMarketBar.classList.add("is-loading");
       } else {
-        el.perpsMarketBar.innerHTML = `<p class="empty-inline">Fetching live Phoenix order book, mark price, and funding for <strong>${esc(symbol)}</strong>…</p>`;
+        el.perpsMarketBar.classList.remove("is-loading");
+        el.perpsMarketBar.innerHTML = `<p class="empty-inline">Fetching live Phoenix order book, mark price, funding, and optional market stats for <strong>${esc(symbol)}</strong>…</p>`;
       }
     }
     if (el.perpsRefreshBtn) {
@@ -4882,6 +6183,9 @@
         `/api/perps/market/${encodeURIComponent(symbol)}`,
       );
       const data = await safeParseJson(resp);
+      if (reqSeq !== state.perpsTelemetryRequestSeq) {
+        return null;
+      }
       if (!resp.ok || !data) {
         const msg = formatApiError(
           resp,
@@ -4896,12 +6200,15 @@
       }
       state.perpsSnapshot = data;
       updatePerpsBannerFromFreshness(
-        data.data_freshness?.freshness_status || "live",
+        data.data_freshness?.freshness_status || "unavailable",
       );
       renderPerpsTelemetryBar(data);
       syncPerpsFormIndicators();
       return data;
     } catch (err) {
+      if (reqSeq !== state.perpsTelemetryRequestSeq) {
+        return null;
+      }
       const msg =
         err instanceof Error
           ? `Unable to fetch Phoenix telemetry for ${symbol}: ${err.message}`
@@ -4912,12 +6219,14 @@
       );
       return null;
     } finally {
-      if (el.perpsMarketBar) {
-        el.perpsMarketBar.classList.remove("is-loading");
-      }
-      if (el.perpsRefreshBtn) {
-        el.perpsRefreshBtn.disabled = false;
-        el.perpsRefreshBtn.textContent = "Refresh Live";
+      if (reqSeq === state.perpsTelemetryRequestSeq) {
+        if (el.perpsMarketBar) {
+          el.perpsMarketBar.classList.remove("is-loading");
+        }
+        if (el.perpsRefreshBtn) {
+          el.perpsRefreshBtn.disabled = false;
+          el.perpsRefreshBtn.textContent = "Refresh Live";
+        }
       }
     }
   }
@@ -5540,14 +6849,18 @@
   }
 
   async function inspectExplorerMarket(symbol) {
+    const reqSeq = ++state.marketsInspectorRequestSeq;
     state.marketsInspectedSymbol = symbol;
     renderMarketsExplorerTable();
     if (!el.marketsInspectorBody) return;
-    el.marketsInspectorBody.innerHTML = `<p class="empty-inline">Fetching live Phoenix order book, mark price, and funding for <strong>${esc(symbol)}</strong>…</p>`;
+    el.marketsInspectorBody.innerHTML = `<p class="empty-inline">Fetching live Phoenix order book, mark price, funding, and optional stats for <strong>${esc(symbol)}</strong>…</p>`;
 
     try {
       const resp = await fetch(`/api/perps/market/${encodeURIComponent(symbol)}`);
       const snap = await safeParseJson(resp);
+      if (reqSeq !== state.marketsInspectorRequestSeq) {
+        return;
+      }
       if (!resp.ok || !snap) {
         const msg = formatApiError(resp, snap, `Unable to fetch live Phoenix snapshot for ${symbol}`);
         el.marketsInspectorBody.innerHTML = `
@@ -5580,14 +6893,130 @@
           ? `Est. ${funding.annualized_rate_pct_est}% APR`
           : funding.warning || "Non-fatal funding feed notice";
 
+      const shownWarnings = new Set();
+      const collectUniqueWarning = (text) => {
+        if (!isNonEmptyBrowserString(text)) return null;
+        const trimmed = text.trim();
+        if (shownWarnings.has(trimmed)) return null;
+        shownWarnings.add(trimmed);
+        return trimmed;
+      };
+
+      const coreWarnings = [];
+      if (df.freshness_status === "stale") {
+        const w = collectUniqueWarning(
+          isNonEmptyBrowserString(df.upstream_warning)
+            ? df.upstream_warning
+            : "Serving a stale cached Phoenix snapshot; upstream refresh failed.",
+        );
+        if (w) coreWarnings.push(w);
+      } else {
+        const w = collectUniqueWarning(df.upstream_warning);
+        if (w) coreWarnings.push(w);
+      }
+      const skewWarn = collectUniqueWarning(df.slot_skew_warning);
+      if (skewWarn) coreWarnings.push(skewWarn);
+
+      const inspectorCoreWarningsHtml = coreWarnings
+        .map(
+          (w) =>
+            `<div class="alert-banner alert-warn" role="status" data-m4-inspector-warning>${esc(w)}</div>`,
+        )
+        .join("");
+
+      const ms = isPlainBrowserRecord(snap.market_stats)
+        ? snap.market_stats
+        : null;
+      const msAvail = ms && ms.available === true && ms.status === "available";
+      const msWarningText =
+        ms && msAvail
+          ? collectUniqueWarning(
+              isNonEmptyBrowserString(ms.warning)
+                ? ms.warning
+                : ms.freshness_status === "stale"
+                  ? "Serving stale cached Phoenix market statistics; upstream refresh failed."
+                  : null,
+            )
+          : null;
+      const inspectorStatsHtml = ms
+        ? `
+          <div class="m4-inspector-section" data-m4-inspector-stats>
+            <div class="m4-inspector-section-head">
+              <span>Optional Market Statistics</span>
+              ${formatPerpsFeedFreshnessBadgeHtml(ms)}
+            </div>
+            ${
+              msAvail
+                ? `
+                  ${
+                    msWarningText
+                      ? `<div class="m4-warning-banner" role="status" data-m4-inspector-stats-warning>${esc(msWarningText)}</div>`
+                      : ""
+                  }
+                  <div class="v4-inspector-grid">
+                    <div class="v4-inspector-cell">
+                      <span>Oracle Price</span>
+                      <strong>${esc(formatM4StrictPrice(ms.oracle_price))}</strong>
+                      <small>Prev day mark: ${esc(formatM4StrictPrice(ms.prev_day_mark_price))}</small>
+                    </div>
+                    <div class="v4-inspector-cell">
+                      <span>Open Interest (Base)</span>
+                      <strong>${esc(formatM4StrictBaseUnits(ms.open_interest_base, snap.symbol))}</strong>
+                      <small>${esc(formatM4StrictCompactUsd(ms.open_interest_usd))} · 24h Vol ${esc(formatM4StrictCompactUsd(ms.day_volume_usd))}</small>
+                    </div>
+                  </div>
+                `
+                : `<p class="muted-caption">${esc(ms.warning || "Optional market statistics unavailable for this snapshot.")}</p>`
+            }
+          </div>
+        `
+        : "";
+
+      const rf = isPlainBrowserRecord(snap.recent_fills)
+        ? snap.recent_fills
+        : null;
+      const rfAvail = rf && rf.available === true && rf.status === "available";
+      const rfWarningText =
+        rf && (rfAvail || rf.status === "empty")
+          ? collectUniqueWarning(
+              isNonEmptyBrowserString(rf.warning)
+                ? rf.warning
+                : rf.freshness_status === "stale"
+                  ? "Serving stale cached Phoenix recent fills; upstream refresh failed."
+                  : null,
+            )
+          : null;
+      const inspectorFillsHtml = rf
+        ? `
+          <div class="m4-inspector-section" data-m4-inspector-fills>
+            <div class="m4-inspector-section-head">
+              <span>Observed Recent Fills (Limit 200)</span>
+              ${formatPerpsFeedFreshnessBadgeHtml(rf)}
+            </div>
+            ${
+              rfWarningText
+                ? `<div class="m4-warning-banner" role="status" data-m4-inspector-fills-warning>${esc(rfWarningText)}</div>`
+                : ""
+            }
+            ${
+              rfAvail
+                ? `<p class="muted-caption">Market orders: <strong>${esc(formatM4StrictInt(rf.market_order_count))}</strong> · Median ${esc(formatM4StrictUsd(rf.median_market_order_usd, 0))} · UncrossCrank ${esc(formatM4StrictInt(rf.uncross_crank_fills_count))} · Liquidations ${esc(formatM4StrictInt(rf.liquidation_fills_count))} · Direction: ${esc(rf.direction_inference_status === "EMPIRICAL_OPPOSITE_SIGN_INFERENCE" ? "Empirical (unverified)" : "Unavailable")}</p>`
+                : `<p class="muted-caption">${esc(rf.status === "empty" ? "No recent fills in bounded 200-row sample." : rf.warning || "Optional recent fills feed unavailable.")}</p>`
+            }
+          </div>
+        `
+        : "";
+
       el.marketsInspectorBody.innerHTML = `
         <div class="v4-inspector-head">
           <div>
             <span class="v2-kicker">${esc(snap.market?.name || snap.symbol)} Perpetual</span>
             <h3>${esc(snap.symbol)} · ${esc(fmtPrice(snap.mark_price))}</h3>
           </div>
-          ${freshnessBadgeHtml(df.freshness_status, df.age_seconds)}
+          ${freshnessBadgeHtml(df.freshness_status, df.age_seconds, df.from_cache === true)}
         </div>
+
+        ${inspectorCoreWarningsHtml}
 
         <div class="v4-inspector-grid">
           <div class="v4-inspector-cell">
@@ -5617,6 +7046,9 @@
           ${inspectorBalance.trackHtml}
         </div>
 
+        ${inspectorStatsHtml}
+        ${inspectorFillsHtml}
+
         <div class="v4-inspector-meta">
           <span>Max Leverage: <strong>${esc(String(snap.risk_parameters?.max_leverage))}x</strong></span>
           <span>Taker Fee: <strong>${parseFiniteNumber(snap.market?.taker_fee_bps) !== null ? `${esc(String(parseFiniteNumber(snap.market?.taker_fee_bps)))} bps` : "Unavailable"}</strong></span>
@@ -5628,7 +7060,7 @@
           Analyze an Exit on ${esc(snap.symbol)} →
         </button>
         <p class="submit-disclaimer">
-          Live public REST data from <code>perp-api.phoenix.trade</code>. Volume &amp; open interest are not fabricated.
+          Live public REST data from <code>perp-api.phoenix.trade</code>. Optional stats and recent fills fail closed to Unavailable — never fabricated.
         </p>
       `;
 
@@ -5643,12 +7075,15 @@
           if (el.perpsEntryInput) el.perpsEntryInput.value = "";
           await switchView("perps", { skipPerpsAutoInit: true, perpsTab: "overview" });
           const liveSnap = await loadPerpsMarketTelemetry(snap.symbol);
-          if (liveSnap) {
+          if (liveSnap && state.perpsSelectedSymbol === snap.symbol) {
             await submitPerpsAssessment(buildPerpsPayloadFromForm());
           }
         });
       }
     } catch (err) {
+      if (reqSeq !== state.marketsInspectorRequestSeq) {
+        return;
+      }
       el.marketsInspectorBody.innerHTML = `<div class="alert-banner alert-danger" role="alert">${esc(err instanceof Error ? err.message : "Failed to inspect market")}</div>`;
     }
   }
@@ -5872,12 +7307,18 @@
   }
 
   async function openSavedPerpsAssessment(savedId, runLiveReassessment = false, triggerBtn = null) {
+    const openSeq = ++state.perpsSavedOpenSeq;
+    state.perpsAssessmentRequestSeq += 1;
+    state.perpsFormSubmitSeq += 1;
+    state.perpsReassessSeq += 1;
+    const isCurrentOpen = () => openSeq === state.perpsSavedOpenSeq;
     if (triggerBtn) {
       triggerBtn.disabled = true;
       triggerBtn.textContent = "Reassessing…";
     }
     try {
       const rec = await fetchSavedPerpsRecord(savedId);
+      if (!isCurrentOpen()) return;
       if (!rec || !rec.assessment) {
         if (isBrowserStorageMode()) {
           showGlobalError("Saved snapshot was not found in this browser's localStorage.");
@@ -5887,9 +7328,9 @@
 
       const savedAssess = rec.assessment;
       const restoredPayload = buildPayloadFromAssessment(savedAssess);
-      applyAssessmentInputsToForm(savedAssess);
 
       if (!runLiveReassessment) {
+        applyAssessmentInputsToForm(savedAssess);
         state.perpsViewingSavedMeta = {
           saved_id: rec.saved_id,
           saved_at_utc: rec.saved_at_utc,
@@ -5902,7 +7343,9 @@
           : null;
         syncPerpsFormIndicators();
         await switchView("perps", { skipPerpsAutoInit: true, perpsTab: "overview" });
+        if (!isCurrentOpen()) return;
         await loadPerpsMarketTelemetry(savedAssess.market_context.symbol);
+        if (!isCurrentOpen()) return;
         renderPerpsAssessment(savedAssess);
         return;
       }
@@ -5914,9 +7357,21 @@
         );
         return;
       }
+      applyAssessmentInputsToForm(savedAssess);
       await switchView("perps", { skipPerpsAutoInit: true, perpsTab: "overview" });
-      await loadPerpsMarketTelemetry(restoredPayload.symbol);
+      if (!isCurrentOpen()) return;
+      const expectedTelSeq = state.perpsTelemetryRequestSeq + 1;
+      const snap = await loadPerpsMarketTelemetry(restoredPayload.symbol);
+      if (
+        !isCurrentOpen() ||
+        state.perpsTelemetryRequestSeq !== expectedTelSeq ||
+        !snap ||
+        state.perpsSelectedSymbol !== restoredPayload.symbol
+      ) {
+        return;
+      }
       const fresh = await submitPerpsAssessment(restoredPayload, { preserveComparison: true });
+      if (!isCurrentOpen()) return;
       if (fresh) {
         state.perpsViewingSavedMeta = null;
         state.perpsComparison = {
@@ -5931,7 +7386,7 @@
         });
       }
     } finally {
-      if (triggerBtn) {
+      if (triggerBtn && isCurrentOpen()) {
         triggerBtn.disabled = false;
         triggerBtn.textContent = "Reassess & Compare";
       }
@@ -6105,6 +7560,8 @@
   }
 
   async function submitPerpsAssessment(payload, opts = {}) {
+    const reqSeq = ++state.perpsAssessmentRequestSeq;
+    state.perpsAssessmentInFlight = true;
     if (el.perpsFormError) {
       el.perpsFormError.classList.add("hidden");
       el.perpsFormError.textContent = "";
@@ -6120,6 +7577,9 @@
         body: JSON.stringify(payload),
       });
       const data = await safeParseJson(resp);
+      if (reqSeq !== state.perpsAssessmentRequestSeq) {
+        return null;
+      }
       if (!resp.ok || !data) {
         const msg = formatApiError(
           resp,
@@ -6146,6 +7606,9 @@
       syncPerpsFormIndicators();
       return data;
     } catch (err) {
+      if (reqSeq !== state.perpsAssessmentRequestSeq) {
+        return null;
+      }
       const msg =
         err instanceof Error
           ? err.message
@@ -6156,9 +7619,12 @@
       }
       return null;
     } finally {
-      if (el.perpsRunBtn) {
-        el.perpsRunBtn.disabled = false;
-        el.perpsRunBtn.textContent = "Analyze Exit";
+      if (reqSeq === state.perpsAssessmentRequestSeq) {
+        state.perpsAssessmentInFlight = false;
+        if (el.perpsRunBtn) {
+          el.perpsRunBtn.disabled = false;
+          el.perpsRunBtn.textContent = "Analyze Exit";
+        }
       }
     }
   }
@@ -6279,25 +7745,61 @@
   }
   if (el.perpsRefreshBtn) {
     el.perpsRefreshBtn.addEventListener("click", async () => {
-      await loadPerpsMarketTelemetry(state.perpsSelectedSymbol);
-      if (state.perpsAssessment) {
-        await submitPerpsAssessment(buildPerpsPayloadFromForm());
+      if (state.perpsRefreshInFlight) return;
+      state.perpsRefreshInFlight = true;
+      state.perpsFormSubmitSeq += 1;
+      state.perpsReassessSeq += 1;
+      const targetSym = state.perpsSelectedSymbol;
+      const expectedTelSeq = state.perpsTelemetryRequestSeq + 1;
+      try {
+        const snap = await loadPerpsMarketTelemetry(targetSym);
+        if (
+          snap &&
+          state.perpsTelemetryRequestSeq === expectedTelSeq &&
+          state.perpsSelectedSymbol === targetSym &&
+          state.perpsAssessment &&
+          !state.perpsViewingSavedMeta
+        ) {
+          await submitPerpsAssessment(buildPerpsPayloadFromForm());
+        }
+      } finally {
+        state.perpsRefreshInFlight = false;
       }
     });
   }
   if (el.perpsMarketSelect) {
     el.perpsMarketSelect.addEventListener("change", async () => {
-      state.perpsSelectedSymbol = el.perpsMarketSelect.value;
+      const nextSym = el.perpsMarketSelect.value;
+      if (!nextSym) return;
+      state.perpsSelectedSymbol = nextSym;
+      state.perpsAssessmentRequestSeq += 1;
+      state.perpsFormSubmitSeq += 1;
+      state.perpsSavedOpenSeq += 1;
+      state.perpsReassessSeq += 1;
+      state.perpsAssessmentInFlight = false;
+      if (el.perpsRunBtn) {
+        el.perpsRunBtn.disabled = false;
+        el.perpsRunBtn.textContent = "Analyze Exit";
+      }
       if (el.perpsEntryInput) el.perpsEntryInput.value = "";
       syncPerpsFormIndicators();
-      await loadPerpsMarketTelemetry(state.perpsSelectedSymbol);
+      await loadPerpsMarketTelemetry(nextSym);
     });
   }
   for (const btn of document.querySelectorAll("[data-perp-sym]")) {
     btn.addEventListener("click", async () => {
       const sym = btn.dataset.perpSym;
-      if (!sym) return;
+      if (!sym || sym === state.perpsSelectedSymbol) return;
       state.perpsSelectedSymbol = sym;
+      state.perpsAssessmentRequestSeq += 1;
+      state.perpsFormSubmitSeq += 1;
+      state.perpsSavedOpenSeq += 1;
+      state.perpsReassessSeq += 1;
+      state.perpsAssessmentInFlight = false;
+      if (el.perpsRunBtn) {
+        el.perpsRunBtn.disabled = false;
+        el.perpsRunBtn.textContent = "Analyze Exit";
+      }
       if (el.perpsMarketSelect) el.perpsMarketSelect.value = sym;
       if (el.perpsEntryInput) el.perpsEntryInput.value = "";
       syncPerpsFormIndicators();
@@ -6344,16 +7846,32 @@
       e.preventDefault();
       if (el.perpsRunBtn && el.perpsRunBtn.disabled) return;
       const payload = buildPerpsPayloadFromForm();
+      const submitSeq = ++state.perpsFormSubmitSeq;
+      state.perpsSavedOpenSeq += 1;
+      state.perpsReassessSeq += 1;
       state.perpsSelectedSymbol = payload.symbol;
       if (el.perpsRunBtn) {
         el.perpsRunBtn.disabled = true;
         el.perpsRunBtn.textContent = "Fetching Live Phoenix Book…";
       }
       try {
-        await loadPerpsMarketTelemetry(payload.symbol);
+        const expectedTelSeq = state.perpsTelemetryRequestSeq + 1;
+        const snap = await loadPerpsMarketTelemetry(payload.symbol);
+        if (
+          submitSeq !== state.perpsFormSubmitSeq ||
+          state.perpsTelemetryRequestSeq !== expectedTelSeq ||
+          !snap ||
+          state.perpsSelectedSymbol !== payload.symbol
+        ) {
+          return;
+        }
         await submitPerpsAssessment(payload);
       } finally {
-        if (el.perpsRunBtn) {
+        if (
+          submitSeq === state.perpsFormSubmitSeq &&
+          !state.perpsAssessmentInFlight &&
+          el.perpsRunBtn
+        ) {
           el.perpsRunBtn.disabled = false;
           el.perpsRunBtn.textContent = "Analyze Exit";
         }
@@ -6662,10 +8180,19 @@
       renderUniformTickGridHtml,
       renderPerpsIllustrativeLiquidationHtml,
       renderOrderbookConcentrationHtml,
+      renderPerpsMarketStatsHtml,
+      renderPerpsRecentFillsHtml,
+      freshnessBadgeHtml,
+      formatPerpsFeedFreshnessBadgeHtml,
+      renderPerpsTelemetryBar,
+      loadPerpsMarketTelemetry,
+      submitPerpsAssessment,
+      inspectExplorerMarket,
       renderPerpsSizeSensitivitySvg,
       renderPerpsComparisonPanel,
       isValidBrowserPerpsAssessment,
       isValidBrowserPerpsRecord,
+      hasOnlyAllowedBrowserOwnKeys,
       readValidBrowserPerpsRecords,
       buildBrowserPerpsSummary,
       saveBrowserPerpsSnapshot,
