@@ -6,6 +6,7 @@ import { runSimulatedMvpAssessment } from "../src/mvp/assessment-service.js";
 import { evaluatePerpsExitResilience } from "../src/perps/exit-engine.js";
 import {
   PERPS_ASSESSMENT_SCHEMA_VERSION,
+  PerpsExitAssessmentRequestSchema,
   type PerpsMarketSnapshot,
 } from "../src/perps/phoenix.schema.js";
 import { SPIKE02D_USDC_MINT } from "../src/schemas/spike02d.schema.js";
@@ -2536,5 +2537,1009 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     );
     expect(formErrEl.innerHTML).toBe("");
     expect(domAssessment).toEqual(domAssessmentSnapshot);
+  });
+
+  it("B-02: preserves collateral_input_mode, explicit collateral, leverage, default_1x, entry_price, and legacy v1.0 fallback across save, reopen, and recalculation without silent mode switching", async () => {
+    const appSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/app.js"),
+      "utf-8",
+    );
+    const storageBacking = new Map<string, string>();
+    const postedPayloads: Array<Record<string, unknown>> = [];
+
+    const makeDummyEl = () => {
+      const classes = new Set<string>();
+      const listeners = new Map<
+        string,
+        Array<(...args: unknown[]) => unknown>
+      >();
+      return {
+        addEventListener: (
+          event: string,
+          fn: (...args: unknown[]) => unknown,
+        ) => {
+          const list = listeners.get(event) || [];
+          list.push(fn);
+          listeners.set(event, list);
+        },
+        removeEventListener: (
+          event: string,
+          fn: (...args: unknown[]) => unknown,
+        ) => {
+          const list = listeners.get(event) || [];
+          listeners.set(
+            event,
+            list.filter((item) => item !== fn),
+          );
+        },
+        triggerEvent: async (event: string, evArg?: unknown) => {
+          const list = listeners.get(event) || [];
+          for (const fn of list) {
+            await fn(evArg);
+          }
+        },
+        clearListeners: () => {
+          listeners.clear();
+        },
+        setAttribute: () => {},
+        getAttribute: () => null,
+        classList: {
+          add: (c: string) => {
+            classes.add(c);
+          },
+          remove: (c: string) => {
+            classes.delete(c);
+          },
+          toggle: (c: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c);
+              else classes.add(c);
+            } else if (force) {
+              classes.add(c);
+            } else {
+              classes.delete(c);
+            }
+          },
+          contains: (c: string) => classes.has(c),
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        style: {},
+        value: "",
+        textContent: "",
+        innerHTML: "",
+        disabled: false,
+        checked: false,
+      };
+    };
+
+    const trackedElements: Record<string, ReturnType<typeof makeDummyEl>> = {
+      "perps-market-select": makeDummyEl(),
+      "perps-side-long": makeDummyEl(),
+      "perps-side-short": makeDummyEl(),
+      "perps-notional-input": makeDummyEl(),
+      "perps-entry-input": makeDummyEl(),
+      "perps-leverage-input": makeDummyEl(),
+      "perps-collateral-input": makeDummyEl(),
+      "perps-form-error": makeDummyEl(),
+      "perps-stale-notice": makeDummyEl(),
+      "global-error-banner": makeDummyEl(),
+      "perps-results-view": makeDummyEl(),
+      "perps-reassess-btn": makeDummyEl(),
+      "perps-comparison-slot": makeDummyEl(),
+      "nav-saved-count": makeDummyEl(),
+      "perps-bar-saved-count": makeDummyEl(),
+      "saved-list-count": makeDummyEl(),
+    };
+    const mockServerSavedRecords = new Map<string, Record<string, unknown>>();
+
+    const snapshot: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 25,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+        slot: 530_100,
+      },
+      mark_price: 100,
+      mark_price_slot: 530_103,
+      orderbook_slot: 530_100,
+      best_bid: 99.9,
+      best_ask: 100.1,
+      mid_price: 100,
+      spread_bps: 20,
+      bids: [
+        [99.9, 2000],
+        [99.5, 4000],
+      ],
+      asks: [
+        [100.1, 2000],
+        [100.5, 4000],
+      ],
+      total_bid_depth_usd: 597_800,
+      total_ask_depth_usd: 602_200,
+      bid_levels_count: 2,
+      ask_levels_count: 2,
+      funding: {
+        available: true,
+        latest_rate_pct_per_interval: "0.0012",
+        annualized_rate_pct_est: "10.51",
+        latest_timestamp_utc: "2026-12-16T00:00:00.000Z",
+        interval_seconds: 3600,
+        sample_count: 1,
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: 25,
+        initial_margin_rate_pct: 4,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 2,
+        cancel_order_factor_bps: 7500,
+        backstop_factor_bps: 2000,
+        high_risk_factor_bps: 1000,
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.00005,
+        upnl_factor_bps: 10000,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-16T00:00:00.000Z",
+        age_seconds: 1,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [
+          "/v1/view/exchange/markets",
+          "/v1/view/orderbook/SOL",
+        ],
+        slot_skew: 3,
+        mixed_feed_freshness: false,
+        slot_skew_warning: null,
+      },
+    };
+
+    const appSandbox: Record<string, unknown> = {
+      EXITIQ_UI: dashboardUtils,
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      addEventListener: () => {},
+      scrollTo: () => {},
+      document: {
+        getElementById: (id: string) => trackedElements[id] || makeDummyEl(),
+        querySelector: () => makeDummyEl(),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      location: { origin: "http://127.0.0.1:3000", search: "", hash: "" },
+      localStorage: {
+        getItem: (key: string) =>
+          storageBacking.has(key) ? storageBacking.get(key)! : null,
+        setItem: (key: string, val: string) => {
+          storageBacking.set(key, String(val));
+        },
+        removeItem: (key: string) => {
+          storageBacking.delete(key);
+        },
+      },
+      fetch: async (
+        url: string,
+        init?: { method?: string; body?: string },
+      ) => {
+        if (url.startsWith("/api/perps/market/")) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => snapshot,
+          };
+        }
+        if (
+          url.startsWith("/api/perps/assessments/") &&
+          (!init || init.method === "GET")
+        ) {
+          const savedId = decodeURIComponent(
+            url.slice("/api/perps/assessments/".length),
+          );
+          const rec = mockServerSavedRecords.get(savedId);
+          return {
+            ok: Boolean(rec),
+            status: rec ? 200 : 404,
+            headers: { get: () => null },
+            json: async () => rec || { error: "Not found" },
+          };
+        }
+        if (url === "/api/perps/assessments" && init?.method === "POST") {
+          const parsedBody = JSON.parse(init.body || "{}") as Record<
+            string,
+            unknown
+          >;
+          postedPayloads.push(parsedBody);
+          const validatedReq =
+            PerpsExitAssessmentRequestSchema.parse(parsedBody);
+          const evaluated = evaluatePerpsExitResilience(validatedReq, snapshot);
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({
+              ...evaluated,
+              assessment_id: "99999999-1111-4222-8333-444444444444",
+            }),
+          };
+        }
+        throw new Error(`Unexpected fetch URL in B-02 test: ${url}`);
+      },
+      structuredClone,
+      URLSearchParams,
+      encodeURIComponent,
+      console,
+      setTimeout,
+      clearTimeout,
+      Intl,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      Date,
+      JSON,
+      Boolean,
+      RegExp,
+      Error,
+      Promise,
+      Set,
+      Map,
+    };
+    appSandbox.window = appSandbox;
+    appSandbox.globalThis = appSandbox;
+    vm.runInNewContext(appSource, appSandbox);
+
+    const perpsUi = appSandbox.EXITIQ_PERPS_UI as {
+      applyStorageModeFromServer: (mode: string) => void;
+      saveCurrentPerpsSnapshot: (
+        assessment: unknown,
+      ) => Promise<{ ok: boolean; saved_snapshot?: { saved_id: string } }>;
+      openSavedPerpsAssessment: (
+        savedId: string,
+        runLiveReassessment?: boolean,
+      ) => Promise<void>;
+      getBrowserPerpsRecordById: (savedId: string) => {
+        saved_id: string;
+        saved_at_utc: string;
+        assessment: Record<string, unknown>;
+      } | null;
+      isValidBrowserPerpsRecord: (record: unknown) => boolean;
+      buildPayloadFromAssessment: (
+        assess: unknown,
+      ) => Record<string, unknown> | null;
+      applyAssessmentInputsToForm: (assess: unknown) => boolean;
+      buildPerpsPayloadFromForm: () => Record<string, unknown>;
+      renderPerpsAssessment: (result: unknown) => void;
+      renderPerpsComparisonPanel: (
+        container: unknown,
+        comp: unknown,
+      ) => void;
+    };
+
+    perpsUi.applyStorageModeFromServer("BROWSER_LOCAL_STORAGE_DEMO");
+
+    // 1. Mode B (explicit_collateral) with entry_price=$120 at 5x implied leverage (same implied leverage as Mode A!)
+    //    Must NOT convert to leverage: 5; must preserve explicit_collateral + entry_price + t=0 equity=$0 + -5% equity=-$5,000
+    const modeBId = "10101010-1111-4222-8333-000000000001";
+    const modeBOriginal = {
+      ...evaluatePerpsExitResilience(
+        {
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          collateral_usd: 20_000,
+          entry_price: 120,
+        },
+        snapshot,
+      ),
+      assessment_id: modeBId,
+    };
+    const modeBSnapshotBefore = structuredClone(modeBOriginal);
+
+    expect(modeBOriginal.position.collateral_input_mode).toBe(
+      "explicit_collateral",
+    );
+    expect(modeBOriginal.position.current_estimated_equity_usd).toBe(0);
+    expect(modeBOriginal.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      -5_000,
+    );
+
+    const modeBSave = await perpsUi.saveCurrentPerpsSnapshot(modeBOriginal);
+    expect(modeBSave.ok).toBe(true);
+    const modeBReopened = perpsUi.getBrowserPerpsRecordById(modeBId);
+    expect(modeBReopened).not.toBeNull();
+    expect(perpsUi.isValidBrowserPerpsRecord(modeBReopened)).toBe(true);
+
+    const modeBPayload = perpsUi.buildPayloadFromAssessment(
+      modeBReopened!.assessment,
+    );
+    expect(modeBPayload).toEqual({
+      symbol: "SOL",
+      side: "long",
+      notional_usd: 100_000,
+      collateral_usd: 20_000,
+      entry_price: 120,
+    });
+    expect(modeBPayload).not.toHaveProperty("leverage");
+
+    // Reopen into form -> form inputs restore collateral + entry and clear leverage -> form payload matches verbatim
+    expect(
+      perpsUi.applyAssessmentInputsToForm(modeBReopened!.assessment),
+    ).toBe(true);
+    expect(trackedElements["perps-collateral-input"]!.value).toBe("20000");
+    expect(trackedElements["perps-leverage-input"]!.value).toBe("");
+    expect(trackedElements["perps-entry-input"]!.value).toBe("120");
+    expect(perpsUi.buildPerpsPayloadFromForm()).toEqual(modeBPayload);
+
+    // Recalculate against real backend schema + engine -> identical Mode B accounting
+    const modeBValidated = PerpsExitAssessmentRequestSchema.parse(modeBPayload);
+    const modeBRecalc = evaluatePerpsExitResilience(modeBValidated, snapshot);
+    expect(modeBRecalc.position.collateral_input_mode).toBe(
+      "explicit_collateral",
+    );
+    expect(modeBRecalc.position.collateral_usd).toBe(20_000);
+    expect(modeBRecalc.position.entry_price).toBe(120);
+    expect(modeBRecalc.position.current_estimated_equity_usd).toBe(0);
+    expect(modeBRecalc.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      -5_000,
+    );
+    expect(modeBRecalc).toEqual({
+      ...modeBSnapshotBefore,
+      assessment_id: undefined,
+    });
+    // Original assessment, identity, and slots completely unmutated
+    expect(modeBOriginal).toEqual(modeBSnapshotBefore);
+    expect(
+      (modeBReopened!.assessment.market_context as Record<string, unknown>)
+        .orderbook_slot,
+    ).toBe(530_100);
+    expect(
+      (modeBReopened!.assessment.market_context as Record<string, unknown>)
+        .mark_price_slot,
+    ).toBe(530_103);
+
+    // 2. Mode B boundary cases from canonical Spec §8: 0.5x over-collateralized ($200k) and 200x ($500)
+    //    Must pass PerpsExitAssessmentRequestSchema with HTTP 200 (never converting to leverage 0.5 or 200 -> HTTP 400!)
+    for (const [id, req] of [
+      [
+        "10101010-1111-4222-8333-000000000002",
+        {
+          symbol: "SOL" as const,
+          side: "short" as const,
+          notional_usd: 100_000,
+          collateral_usd: 200_000,
+        },
+      ],
+      [
+        "10101010-1111-4222-8333-000000000003",
+        {
+          symbol: "SOL" as const,
+          side: "long" as const,
+          notional_usd: 100_000,
+          collateral_usd: 500,
+        },
+      ],
+    ] as const) {
+      const assess = {
+        ...evaluatePerpsExitResilience(req, snapshot),
+        assessment_id: id,
+      };
+      expect((await perpsUi.saveCurrentPerpsSnapshot(assess)).ok).toBe(true);
+      const reopened = perpsUi.getBrowserPerpsRecordById(id)!;
+      const p = perpsUi.buildPayloadFromAssessment(reopened.assessment);
+      expect(p).toEqual({
+        symbol: req.symbol,
+        side: req.side,
+        notional_usd: req.notional_usd,
+        collateral_usd: req.collateral_usd,
+      });
+      expect(p).not.toHaveProperty("leverage");
+      expect(p).not.toHaveProperty("entry_price");
+      expect(perpsUi.applyAssessmentInputsToForm(reopened.assessment)).toBe(
+        true,
+      );
+      expect(trackedElements["perps-collateral-input"]!.value).toBe(
+        String(req.collateral_usd),
+      );
+      expect(trackedElements["perps-leverage-input"]!.value).toBe("");
+      expect(trackedElements["perps-entry-input"]!.value).toBe("");
+      expect(perpsUi.buildPerpsPayloadFromForm()).toEqual(p);
+      const recalc = evaluatePerpsExitResilience(
+        PerpsExitAssessmentRequestSchema.parse(p),
+        snapshot,
+      );
+      expect(recalc.position.collateral_input_mode).toBe("explicit_collateral");
+      expect(recalc.position.collateral_usd).toBe(req.collateral_usd);
+    }
+
+    // 3. Mode A (leverage) with entry_price=$120 at 5x leverage
+    //    Must preserve leverage: 5 + entry_price: 120, clear collateral input, and keep current equity=$20,000 / -5% equity=$15,000
+    const modeAId = "10101010-1111-4222-8333-000000000004";
+    const modeAOriginal = {
+      ...evaluatePerpsExitResilience(
+        {
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 100_000,
+          leverage: 5,
+          entry_price: 120,
+        },
+        snapshot,
+      ),
+      assessment_id: modeAId,
+    };
+    expect(modeAOriginal.position.collateral_input_mode).toBe("leverage");
+    expect(modeAOriginal.position.current_estimated_equity_usd).toBe(20_000);
+    expect(modeAOriginal.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      15_000,
+    );
+
+    expect((await perpsUi.saveCurrentPerpsSnapshot(modeAOriginal)).ok).toBe(
+      true,
+    );
+    const modeAReopened = perpsUi.getBrowserPerpsRecordById(modeAId)!;
+    const modeAPayload = perpsUi.buildPayloadFromAssessment(
+      modeAReopened.assessment,
+    );
+    expect(modeAPayload).toEqual({
+      symbol: "SOL",
+      side: "long",
+      notional_usd: 100_000,
+      leverage: 5,
+      entry_price: 120,
+    });
+    expect(modeAPayload).not.toHaveProperty("collateral_usd");
+    expect(perpsUi.applyAssessmentInputsToForm(modeAReopened.assessment)).toBe(
+      true,
+    );
+    expect(trackedElements["perps-leverage-input"]!.value).toBe("5");
+    expect(trackedElements["perps-collateral-input"]!.value).toBe("");
+    expect(trackedElements["perps-entry-input"]!.value).toBe("120");
+    expect(perpsUi.buildPerpsPayloadFromForm()).toEqual(modeAPayload);
+    const modeARecalc = evaluatePerpsExitResilience(
+      PerpsExitAssessmentRequestSchema.parse(modeAPayload),
+      snapshot,
+    );
+    expect(modeARecalc.position.collateral_input_mode).toBe("leverage");
+    expect(modeARecalc.position.current_estimated_equity_usd).toBe(20_000);
+    expect(modeARecalc.stress_scenarios[0]!.stressed_estimated_equity_usd).toBe(
+      15_000,
+    );
+
+    // Comparison panel must distinguish Mode B ($20k explicit collateral) from Mode A (5x leverage)
+    const compSlot = trackedElements["perps-comparison-slot"]!;
+    perpsUi.renderPerpsComparisonPanel(compSlot, {
+      baseline: modeBOriginal,
+      fresh: modeAOriginal,
+      baselineLabel: "Mode B",
+      freshLabel: "Mode A",
+    });
+    expect(compSlot.innerHTML).toContain("INPUTS DIFFER");
+    perpsUi.renderPerpsComparisonPanel(compSlot, {
+      baseline: modeBOriginal,
+      fresh: modeBRecalc,
+      baselineLabel: "Mode B Saved",
+      freshLabel: "Mode B Recalc",
+    });
+    expect(compSlot.innerHTML).toContain("IDENTICAL POSITION INPUTS");
+
+    // 4. default_1x round-trip: omits both leverage and collateral_usd so recalculation stays default_1x (not leverage: 1)
+    const default1xId = "10101010-1111-4222-8333-000000000005";
+    const default1xOriginal = {
+      ...evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 100_000 },
+        snapshot,
+      ),
+      assessment_id: default1xId,
+    };
+    expect(default1xOriginal.position.collateral_input_mode).toBe("default_1x");
+
+    expect((await perpsUi.saveCurrentPerpsSnapshot(default1xOriginal)).ok).toBe(
+      true,
+    );
+    const default1xReopened = perpsUi.getBrowserPerpsRecordById(default1xId)!;
+    const default1xPayload = perpsUi.buildPayloadFromAssessment(
+      default1xReopened.assessment,
+    );
+    expect(default1xPayload).toEqual({
+      symbol: "SOL",
+      side: "long",
+      notional_usd: 100_000,
+    });
+    expect(default1xPayload).not.toHaveProperty("leverage");
+    expect(default1xPayload).not.toHaveProperty("collateral_usd");
+    expect(default1xPayload).not.toHaveProperty("entry_price");
+
+    expect(
+      perpsUi.applyAssessmentInputsToForm(default1xReopened.assessment),
+    ).toBe(true);
+    expect(trackedElements["perps-leverage-input"]!.value).toBe("");
+    expect(trackedElements["perps-collateral-input"]!.value).toBe("");
+    expect(trackedElements["perps-entry-input"]!.value).toBe("");
+    expect(perpsUi.buildPerpsPayloadFromForm()).toEqual(default1xPayload);
+
+    const default1xRecalc = evaluatePerpsExitResilience(
+      PerpsExitAssessmentRequestSchema.parse(default1xPayload),
+      snapshot,
+    );
+    expect(default1xRecalc.position.collateral_input_mode).toBe("default_1x");
+    expect(default1xRecalc.position.collateral_usd).toBe(100_000);
+    expect(default1xRecalc.position.implied_leverage).toBe(1);
+
+    // 5. Real DOM reassessment dispatch via #perps-reassess-btn preserves Mode B over HTTP POST /api/perps/assessments
+    const reassessBtn = trackedElements["perps-reassess-btn"]!;
+    reassessBtn.clearListeners();
+    postedPayloads.length = 0;
+    perpsUi.renderPerpsAssessment(modeBReopened!.assessment);
+    await reassessBtn.triggerEvent("click");
+    await new Promise((resolveTick) => setTimeout(resolveTick, 0));
+    expect(postedPayloads).toHaveLength(1);
+    expect(postedPayloads[0]).toEqual({
+      symbol: "SOL",
+      side: "long",
+      notional_usd: 100_000,
+      collateral_usd: 20_000,
+      entry_price: 120,
+    });
+
+    // 6. Legacy v1.0 snapshots (missing collateral_input_mode and optional historical fields)
+    //    6a. Standard v1.0 with in-range implied_leverage=5 and missing entry_price_assumed_mark -> legacy leverage fallback, no fabricated entry_price
+    const legacyV10Standard = {
+      assessment_kind: "PERPS_EXIT_INTELLIGENCE",
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      read_only: true,
+      market: { symbol: "JUP", name: "Jupiter" },
+      market_context: {
+        symbol: "JUP",
+        mark_price: 0.2,
+        mark_price_slot: 478_289_901,
+        orderbook_slot: 478_289_900,
+        best_bid: 0.199,
+        best_ask: 0.201,
+        mid_price: 0.2,
+        spread_bps: 100,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-05T00:00:00.000Z",
+        age_seconds: 2,
+        freshness_status: "live",
+        from_cache: false,
+      },
+      position: {
+        side: "short",
+        closing_action: "BUY_FROM_ASKS",
+        notional_usd: 25_000,
+        base_size: 125_000,
+        collateral_usd: 5_000,
+        implied_leverage: 5,
+      },
+      exit_execution_estimate: {
+        coverage_pct: 100,
+        sufficient_visible_depth: true,
+        vwap_close_price: 0.2015,
+        total_estimated_exit_friction_bps: 78.5,
+        total_estimated_exit_friction_usd: 196.25,
+      },
+      depth_ladder: [],
+      orderbook_concentration: {
+        closing_side: "asks",
+        visible_levels_count: 10,
+        classification: "MODERATE_CONCENTRATION",
+        top_1_level_share_pct: 20,
+        top_3_levels_share_pct: 50,
+        top_5_levels_share_pct: 70,
+      },
+      size_sensitivity_curve: [],
+      stress_scenarios: [],
+      resilience_assessment: {
+        overall_liquidity_verdict: "SUFFICIENT_VISIBLE_BOOK_DEPTH",
+        plain_language_summary: "Legacy v1.0",
+        dimensions: [],
+        main_risks: [],
+      },
+      disclaimers: { execution: "e", margin: "m", stress: "s" },
+    };
+    const legacyV10Save = await perpsUi.saveCurrentPerpsSnapshot(
+      legacyV10Standard,
+    );
+    expect(legacyV10Save.ok).toBe(true);
+    const legacyPayload = perpsUi.buildPayloadFromAssessment(legacyV10Standard);
+    expect(legacyPayload).toEqual({
+      symbol: "JUP",
+      side: "short",
+      notional_usd: 25_000,
+      leverage: 5,
+    });
+    expect(legacyPayload).not.toHaveProperty("collateral_usd");
+    expect(legacyPayload).not.toHaveProperty("entry_price");
+    expect(perpsUi.applyAssessmentInputsToForm(legacyV10Standard)).toBe(true);
+    expect(trackedElements["perps-leverage-input"]!.value).toBe("5");
+    expect(trackedElements["perps-collateral-input"]!.value).toBe("");
+    expect(trackedElements["perps-entry-input"]!.value).toBe("");
+
+    //    6b. Legacy v1.0 over-collateralized snapshot (implied_leverage=0.5 < 1, collateral_usd=200000) -> falls back to collateral_usd
+    const legacyV10OverCollat = structuredClone(legacyV10Standard);
+    legacyV10OverCollat.position.notional_usd = 100_000;
+    legacyV10OverCollat.position.collateral_usd = 200_000;
+    legacyV10OverCollat.position.implied_leverage = 0.5;
+    expect(perpsUi.buildPayloadFromAssessment(legacyV10OverCollat)).toEqual({
+      symbol: "JUP",
+      side: "short",
+      notional_usd: 100_000,
+      collateral_usd: 200_000,
+    });
+    expect(perpsUi.applyAssessmentInputsToForm(legacyV10OverCollat)).toBe(true);
+    expect(trackedElements["perps-collateral-input"]!.value).toBe("200000");
+    expect(trackedElements["perps-leverage-input"]!.value).toBe("");
+
+    // 7. B2-A1 / B2-A2: Strict numeric rejection, numeric boundaries, entry_price_assumed_mark validation,
+    //    applyAssessmentInputsToForm return accuracy, and malformed/unsupported metadata fail-closed behavior
+    const malformedCases: Array<{
+      label: string;
+      mutate: (a: Record<string, unknown>) => void;
+    }> = [
+      // Unsupported/malformed collateral_input_mode
+      {
+        label: "unsupported mode string",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).collateral_input_mode =
+            "cross_margin";
+        },
+      },
+      {
+        label: "null collateral_input_mode",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).collateral_input_mode = null;
+        },
+      },
+      {
+        label: "empty string collateral_input_mode",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).collateral_input_mode = "";
+        },
+      },
+      // B2-A1 strict numeric coercion rejection (boolean, numeric string, single-element array)
+      {
+        label: "explicit_collateral with boolean collateral_usd: true",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "explicit_collateral";
+          pos.collateral_usd = true;
+        },
+      },
+      {
+        label: 'explicit_collateral with string collateral_usd: "5"',
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "explicit_collateral";
+          pos.collateral_usd = "5";
+        },
+      },
+      {
+        label: "explicit_collateral with array collateral_usd: [5]",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "explicit_collateral";
+          pos.collateral_usd = [5];
+        },
+      },
+      {
+        label: "leverage mode with boolean implied_leverage: true",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = true;
+        },
+      },
+      {
+        label: 'leverage mode with string implied_leverage: "5"',
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = "5";
+        },
+      },
+      {
+        label: "leverage mode with array implied_leverage: [5]",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = [5];
+        },
+      },
+      {
+        label: "explicit entry with boolean entry_price: true",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.entry_price_assumed_mark = false;
+          pos.entry_price = true;
+        },
+      },
+      {
+        label: 'explicit entry with string entry_price: "120"',
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.entry_price_assumed_mark = false;
+          pos.entry_price = "120";
+        },
+      },
+      {
+        label: "explicit entry with array entry_price: [120]",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.entry_price_assumed_mark = false;
+          pos.entry_price = [120];
+        },
+      },
+      {
+        label: "malformed notional_usd: true",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).notional_usd = true;
+        },
+      },
+      {
+        label: 'malformed notional_usd: "100000"',
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).notional_usd = "100000";
+        },
+      },
+      {
+        label: "malformed notional_usd: [100000]",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).notional_usd = [100000];
+        },
+      },
+      // Numeric boundary rejections
+      {
+        label: "explicit_collateral with zero collateral_usd",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "explicit_collateral";
+          pos.collateral_usd = 0;
+          pos.implied_leverage = 5;
+        },
+      },
+      {
+        label: "explicit_collateral with negative collateral_usd",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "explicit_collateral";
+          pos.collateral_usd = -500;
+          pos.implied_leverage = 5;
+        },
+      },
+      {
+        label: "explicit_collateral with NaN collateral_usd",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "explicit_collateral";
+          pos.collateral_usd = Number.NaN;
+          pos.implied_leverage = 5;
+        },
+      },
+      {
+        label: "explicit_collateral with +Infinity collateral_usd",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "explicit_collateral";
+          pos.collateral_usd = Number.POSITIVE_INFINITY;
+        },
+      },
+      {
+        label: "explicit_collateral with -Infinity collateral_usd",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "explicit_collateral";
+          pos.collateral_usd = Number.NEGATIVE_INFINITY;
+        },
+      },
+      {
+        label: "leverage mode with negative implied_leverage",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = -5;
+          pos.collateral_usd = 20_000;
+        },
+      },
+      {
+        label: "leverage mode with below-1 implied_leverage (0.5x)",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = 0.5;
+          pos.collateral_usd = 200_000;
+        },
+      },
+      {
+        label: "leverage mode with above-100 implied_leverage (250x)",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = 250;
+          pos.collateral_usd = 400;
+        },
+      },
+      {
+        label: "leverage mode with +Infinity implied_leverage",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = Number.POSITIVE_INFINITY;
+          pos.collateral_usd = 20_000;
+        },
+      },
+      {
+        label: "leverage mode with -Infinity implied_leverage",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = Number.NEGATIVE_INFINITY;
+          pos.collateral_usd = 20_000;
+        },
+      },
+      {
+        label: "leverage mode with null implied_leverage",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.collateral_input_mode = "leverage";
+          pos.implied_leverage = null;
+          pos.collateral_usd = 20_000;
+        },
+      },
+      // B2-A2 entry_price_assumed_mark validation
+      {
+        label: "explicit entry flag with non-positive entry_price",
+        mutate: (a) => {
+          const pos = a.position as Record<string, unknown>;
+          pos.entry_price_assumed_mark = false;
+          pos.entry_price = 0;
+        },
+      },
+      {
+        label: "entry_price_assumed_mark: null",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).entry_price_assumed_mark =
+            null;
+        },
+      },
+      {
+        label: 'entry_price_assumed_mark: "false"',
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).entry_price_assumed_mark =
+            "false";
+        },
+      },
+      {
+        label: "entry_price_assumed_mark: 0 (numeric)",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).entry_price_assumed_mark = 0;
+        },
+      },
+      {
+        label: "entry_price_assumed_mark: [] (array)",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).entry_price_assumed_mark = [];
+        },
+      },
+      {
+        label: "entry_price_assumed_mark: {} (object)",
+        mutate: (a) => {
+          (a.position as Record<string, unknown>).entry_price_assumed_mark = {};
+        },
+      },
+    ];
+
+    for (const mc of malformedCases) {
+      const bad = structuredClone(modeBOriginal) as Record<string, unknown>;
+      mc.mutate(bad);
+      expect(perpsUi.buildPayloadFromAssessment(bad), mc.label).toBeNull();
+      // Pre-seed stale form values to prove invalid restoration neutralizes controls and returns false
+      trackedElements["perps-collateral-input"]!.value = "99999";
+      trackedElements["perps-leverage-input"]!.value = "10";
+      trackedElements["perps-entry-input"]!.value = "111";
+      expect(perpsUi.applyAssessmentInputsToForm(bad), mc.label).toBe(false);
+      expect(trackedElements["perps-collateral-input"]!.value, mc.label).toBe(
+        "",
+      );
+      expect(trackedElements["perps-leverage-input"]!.value, mc.label).toBe("");
+      expect(trackedElements["perps-entry-input"]!.value, mc.label).toBe("");
+    }
+
+    // B2-A2.C: Comparison panel must NEVER treat invalid vs invalid modes (or invalid entry flags) as IDENTICAL POSITION INPUTS
+    const badModeForForm = structuredClone(modeBOriginal) as Record<
+      string,
+      unknown
+    >;
+    (badModeForForm.position as Record<string, unknown>).collateral_input_mode =
+      "unsupported_mode";
+    perpsUi.renderPerpsComparisonPanel(compSlot, {
+      baseline: badModeForForm,
+      fresh: structuredClone(badModeForForm),
+      baselineLabel: "Invalid A",
+      freshLabel: "Invalid B",
+    });
+    expect(compSlot.innerHTML).toContain("INPUTS DIFFER");
+    expect(compSlot.innerHTML).not.toContain("IDENTICAL POSITION INPUTS");
+
+    // Clicking Reassess Live on a snapshot with unsupported collateral metadata fails closed (0 POST calls, safe error shown)
+    reassessBtn.clearListeners();
+    postedPayloads.length = 0;
+    const formErr = trackedElements["perps-form-error"]!;
+    formErr.textContent = "";
+    formErr.innerHTML = "";
+    formErr.classList.add("hidden");
+    perpsUi.renderPerpsAssessment(badModeForForm);
+    await reassessBtn.triggerEvent("click");
+    expect(postedPayloads).toHaveLength(0);
+    expect(formErr.classList.contains("hidden")).toBe(false);
+    expect(formErr.textContent).toContain("collateral");
+    expect(formErr.innerHTML).toBe("");
+
+    // 8. B2-A3.6: Actual openSavedPerpsAssessment() flow — reopening a saved Mode B snapshot
+    //    after a different Mode A submission must NOT display a false #perps-stale-notice ("Inputs changed"),
+    //    and invalid metadata during Saved-tab live reassessment must fail closed with 0 POST calls.
+    const staleNoticeEl = trackedElements["perps-stale-notice"]!;
+    staleNoticeEl.classList.add("hidden");
+    staleNoticeEl.innerHTML = "";
+
+    // First submit a Mode A reassessment so state.perpsLastSubmittedSignature holds Mode A (5x leverage)
+    reassessBtn.clearListeners();
+    postedPayloads.length = 0;
+    perpsUi.renderPerpsAssessment(modeAOriginal);
+    await reassessBtn.triggerEvent("click");
+    await new Promise((resolveTick) => setTimeout(resolveTick, 0));
+    expect(postedPayloads).toHaveLength(1);
+    expect(postedPayloads[0]).toMatchObject({ leverage: 5 });
+
+    // Now reopen the saved Mode B snapshot (explicit_collateral $20k, entry $120) via openSavedPerpsAssessment(modeBId, false)
+    await perpsUi.openSavedPerpsAssessment(modeBId, false);
+    expect(staleNoticeEl.classList.contains("hidden")).toBe(true);
+    expect(staleNoticeEl.innerHTML).toBe("");
+    expect(trackedElements["perps-collateral-input"]!.value).toBe("20000");
+    expect(trackedElements["perps-leverage-input"]!.value).toBe("");
+    expect(trackedElements["perps-entry-input"]!.value).toBe("120");
+    expect(perpsUi.buildPerpsPayloadFromForm()).toEqual({
+      symbol: "SOL",
+      side: "long",
+      notional_usd: 100_000,
+      collateral_usd: 20_000,
+      entry_price: 120,
+    });
+
+    // Saved-tab live reassessment on a record with malformed metadata fails closed (0 POST calls, global error banner shown)
+    perpsUi.applyStorageModeFromServer("LOCAL_SQLITE_SNAPSHOTS");
+    const badSavedId = "88888888-1111-4222-8333-444444444444";
+    mockServerSavedRecords.set(badSavedId, {
+      saved_id: badSavedId,
+      saved_at_utc: "2027-01-01T12:30:00.000Z",
+      storage_mode: "LOCAL_SQLITE_SNAPSHOTS",
+      is_saved_snapshot: true,
+      assessment: badModeForForm,
+    });
+    const globalErrEl = trackedElements["global-error-banner"]!;
+    globalErrEl.classList.add("hidden");
+    globalErrEl.innerHTML = "";
+    postedPayloads.length = 0;
+
+    await perpsUi.openSavedPerpsAssessment(badSavedId, true);
+    expect(postedPayloads).toHaveLength(0);
+    expect(globalErrEl.classList.contains("hidden")).toBe(false);
+    expect(globalErrEl.innerHTML).toContain("collateral");
   });
 });

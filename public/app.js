@@ -4292,6 +4292,7 @@
     }
 
     const handleReassessClick = async (btnEl) => {
+      const originalBtnLabel = btnEl ? btnEl.textContent : "";
       if (btnEl) {
         btnEl.disabled = true;
         btnEl.textContent = "Reassessing Live…";
@@ -4301,6 +4302,21 @@
         ? `Saved Snapshot (${fmtTimeUtcShort(state.perpsViewingSavedMeta.saved_at_utc)})`
         : `Previous Snapshot (Slot #${baseline.market_context.orderbook_slot})`;
       const payload = buildPayloadFromAssessment(baseline);
+      if (!payload) {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = originalBtnLabel || "Reassess Live";
+        }
+        const errMsg =
+          "Cannot reassess this snapshot because its collateral or entry-price metadata is missing or unsupported.";
+        if (el.perpsFormError) {
+          el.perpsFormError.textContent = errMsg;
+          el.perpsFormError.classList.remove("hidden");
+        } else {
+          showGlobalError(errMsg);
+        }
+        return;
+      }
       await loadPerpsMarketTelemetry(payload.symbol);
       const fresh = await submitPerpsAssessment(payload, { preserveComparison: true });
       if (fresh) {
@@ -4315,6 +4331,9 @@
           state.perpsComparison = null;
           renderPerpsComparisonPanel(el.perpsComparisonSlot, null);
         });
+      } else if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = originalBtnLabel || "Reassess Live";
       }
     };
 
@@ -4413,46 +4432,174 @@
     }
   }
 
+  function readStrictFiniteNumber(value) {
+    return isFiniteBrowserNumber(value) ? value : null;
+  }
+
+  /**
+   * Resolves the canonical collateral accounting mode of a Perps assessment
+   * position without conflating explicit deposited collateral (`explicit_collateral`),
+   * current effective leverage (`leverage`), `default_1x`, genuine legacy v1.0
+   * snapshots (`undefined`), and malformed/unsupported metadata (`invalid`).
+   */
+  function resolveAssessmentCollateralMode(pos) {
+    if (!isPlainBrowserRecord(pos)) return "invalid";
+    const rawMode = pos.collateral_input_mode;
+    if (rawMode === undefined) {
+      return "legacy_unspecified";
+    }
+    if (
+      typeof rawMode === "string" &&
+      VALID_BROWSER_COLLATERAL_INPUT_MODES.has(rawMode)
+    ) {
+      return rawMode;
+    }
+    return "invalid";
+  }
+
+  function resolveAssessmentEntryPriceMetadata(pos) {
+    if (!isPlainBrowserRecord(pos)) {
+      return { valid: false, explicitEntry: null };
+    }
+    const assumedMark = pos.entry_price_assumed_mark;
+    if (assumedMark === undefined || assumedMark === true) {
+      return { valid: true, explicitEntry: null };
+    }
+    if (assumedMark === false) {
+      const entry = readStrictFiniteNumber(pos.entry_price);
+      if (entry === null || entry <= 0) {
+        return { valid: false, explicitEntry: null };
+      }
+      return { valid: true, explicitEntry: entry };
+    }
+    return { valid: false, explicitEntry: null };
+  }
+
+  function resolveAssessmentExplicitEntryPrice(pos) {
+    const meta = resolveAssessmentEntryPriceMetadata(pos);
+    return meta.valid ? meta.explicitEntry : null;
+  }
+
   function buildPayloadFromAssessment(assess) {
+    if (
+      !isPlainBrowserRecord(assess) ||
+      !isPlainBrowserRecord(assess.market_context) ||
+      !isPlainBrowserRecord(assess.position)
+    ) {
+      return null;
+    }
+    const pos = assess.position;
+    const sym = isNonEmptyBrowserString(assess.market_context.symbol)
+      ? assess.market_context.symbol.trim()
+      : "";
+    const notional = readStrictFiniteNumber(pos.notional_usd);
+    if (
+      !sym ||
+      (pos.side !== "long" && pos.side !== "short") ||
+      notional === null ||
+      notional <= 0
+    ) {
+      return null;
+    }
+
     const payload = {
-      symbol: assess.market_context.symbol,
-      side: assess.position.side,
-      notional_usd: assess.position.notional_usd,
+      symbol: sym,
+      side: pos.side,
+      notional_usd: notional,
     };
-    const lev = parseFiniteNumber(assess.position.implied_leverage);
-    if (lev !== null && lev >= 1 && lev <= 100) {
+
+    const mode = resolveAssessmentCollateralMode(pos);
+    const lev = readStrictFiniteNumber(pos.implied_leverage);
+    const collat = readStrictFiniteNumber(pos.collateral_usd);
+
+    if (mode === "explicit_collateral") {
+      if (collat === null || collat <= 0) {
+        return null;
+      }
+      payload.collateral_usd = collat;
+    } else if (mode === "leverage") {
+      if (lev === null || lev < 1 || lev > 100) {
+        return null;
+      }
       payload.leverage = lev;
-    } else if (parseFiniteNumber(assess.position.collateral_usd) !== null) {
-      payload.collateral_usd = parseFiniteNumber(assess.position.collateral_usd);
+    } else if (mode === "default_1x") {
+      // Omit both collateral_usd and leverage so recalculation preserves default_1x.
+    } else if (mode === "legacy_unspecified") {
+      // Documented legacy v1.0 fallback (snapshots recorded before collateral_input_mode existed):
+      // prefer in-range implied leverage [1..100], else preserve positive collateral_usd.
+      if (lev !== null && lev >= 1 && lev <= 100) {
+        payload.leverage = lev;
+      } else if (collat !== null && collat > 0) {
+        payload.collateral_usd = collat;
+      }
+    } else {
+      // Malformed or unsupported collateral_input_mode: fail closed so invalid
+      // metadata can never silently select a different accounting mode.
+      return null;
     }
-    if (!assess.position.entry_price_assumed_mark && assess.position.entry_price > 0) {
-      payload.entry_price = assess.position.entry_price;
+
+    const entryMeta = resolveAssessmentEntryPriceMetadata(pos);
+    if (!entryMeta.valid) {
+      return null;
     }
+    if (entryMeta.explicitEntry !== null) {
+      payload.entry_price = entryMeta.explicitEntry;
+    }
+
     return payload;
   }
 
   function applyAssessmentInputsToForm(assess) {
-    const sym = assess.market_context.symbol;
-    state.perpsSelectedSymbol = sym;
-    setPerpsSide(assess.position.side);
-    if (el.perpsMarketSelect) el.perpsMarketSelect.value = sym;
-    if (el.perpsNotionalInput) el.perpsNotionalInput.value = String(assess.position.notional_usd);
-    const lev = parseFiniteNumber(assess.position.implied_leverage);
-    if (el.perpsLeverageInput) {
-      el.perpsLeverageInput.value = lev !== null ? String(lev) : "";
+    if (
+      !isPlainBrowserRecord(assess) ||
+      !isPlainBrowserRecord(assess.market_context) ||
+      !isPlainBrowserRecord(assess.position)
+    ) {
+      return false;
     }
-    if (el.perpsEntryInput) {
-      el.perpsEntryInput.value = assess.position.entry_price_assumed_mark
-        ? ""
-        : String(assess.position.entry_price);
+    const pos = assess.position;
+    const sym = isNonEmptyBrowserString(assess.market_context.symbol)
+      ? assess.market_context.symbol.trim()
+      : state.perpsSelectedSymbol;
+    state.perpsSelectedSymbol = sym;
+    if (pos.side === "long" || pos.side === "short") {
+      setPerpsSide(pos.side);
+    }
+    if (el.perpsMarketSelect) el.perpsMarketSelect.value = sym;
+    const notional = readStrictFiniteNumber(pos.notional_usd);
+    if (el.perpsNotionalInput) {
+      el.perpsNotionalInput.value =
+        notional !== null && notional > 0 ? String(notional) : "";
+    }
+
+    const restoredPayload = buildPayloadFromAssessment(assess);
+    let nextLevValue = "";
+    let nextCollatValue = "";
+    let nextEntryValue = "";
+
+    if (restoredPayload) {
+      if (restoredPayload.collateral_usd !== undefined) {
+        nextCollatValue = String(restoredPayload.collateral_usd);
+      } else if (restoredPayload.leverage !== undefined) {
+        nextLevValue = String(restoredPayload.leverage);
+      }
+      if (restoredPayload.entry_price !== undefined) {
+        nextEntryValue = String(restoredPayload.entry_price);
+      }
+    }
+
+    if (el.perpsLeverageInput) {
+      el.perpsLeverageInput.value = nextLevValue;
     }
     if (el.perpsCollateralInput) {
-      el.perpsCollateralInput.value =
-        lev === null && parseFiniteNumber(assess.position.collateral_usd) !== null
-          ? String(assess.position.collateral_usd)
-          : "";
+      el.perpsCollateralInput.value = nextCollatValue;
     }
+    if (el.perpsEntryInput) {
+      el.perpsEntryInput.value = nextEntryValue;
+    }
+
     syncPerpsFormIndicators();
+    return restoredPayload !== null;
   }
 
   // ========================================================================
@@ -4475,14 +4622,55 @@
     }
     const a = comp.baseline;
     const b = comp.fresh;
-    const aLev = parseFiniteNumber(a.position.implied_leverage);
-    const bLev = parseFiniteNumber(b.position.implied_leverage);
+    const aNotional = readStrictFiniteNumber(a.position.notional_usd);
+    const bNotional = readStrictFiniteNumber(b.position.notional_usd);
+    const aLev = readStrictFiniteNumber(a.position.implied_leverage);
+    const bLev = readStrictFiniteNumber(b.position.implied_leverage);
+    const aMode = resolveAssessmentCollateralMode(a.position);
+    const bMode = resolveAssessmentCollateralMode(b.position);
+    const aCollat = readStrictFiniteNumber(a.position.collateral_usd);
+    const bCollat = readStrictFiniteNumber(b.position.collateral_usd);
+    const aEntryMeta = resolveAssessmentEntryPriceMetadata(a.position);
+    const bEntryMeta = resolveAssessmentEntryPriceMetadata(b.position);
+    const sameCollateralInputs =
+      aMode !== "invalid" &&
+      bMode !== "invalid" &&
+      aMode === bMode &&
+      (aMode === "explicit_collateral"
+        ? aCollat !== null &&
+          bCollat !== null &&
+          aCollat > 0 &&
+          bCollat > 0 &&
+          Math.abs(aCollat - bCollat) < 0.01
+        : aMode === "default_1x"
+          ? true
+          : aMode === "leverage"
+            ? aLev !== null &&
+              bLev !== null &&
+              aLev >= 1 &&
+              aLev <= 100 &&
+              bLev >= 1 &&
+              bLev <= 100 &&
+              Math.abs(aLev - bLev) < 0.01
+            : (aLev === null && bLev === null) ||
+              (aLev !== null && bLev !== null && Math.abs(aLev - bLev) < 0.01));
+    const sameEntryInputs =
+      aEntryMeta.valid &&
+      bEntryMeta.valid &&
+      ((aEntryMeta.explicitEntry === null &&
+        bEntryMeta.explicitEntry === null) ||
+        (aEntryMeta.explicitEntry !== null &&
+          bEntryMeta.explicitEntry !== null &&
+          Math.abs(aEntryMeta.explicitEntry - bEntryMeta.explicitEntry) <
+            1e-9));
     const sameInputs =
       a.market_context.symbol === b.market_context.symbol &&
       a.position.side === b.position.side &&
-      Math.abs(a.position.notional_usd - b.position.notional_usd) < 0.01 &&
-      ((aLev === null && bLev === null) ||
-        (aLev !== null && bLev !== null && Math.abs(aLev - bLev) < 0.01));
+      aNotional !== null &&
+      bNotional !== null &&
+      Math.abs(aNotional - bNotional) < 0.01 &&
+      sameCollateralInputs &&
+      sameEntryInputs;
 
     const aCost = parseFiniteNumber(
       a.exit_execution_estimate.total_estimated_exit_friction_bps,
@@ -5193,6 +5381,7 @@
       }
 
       const savedAssess = rec.assessment;
+      const restoredPayload = buildPayloadFromAssessment(savedAssess);
       applyAssessmentInputsToForm(savedAssess);
 
       if (!runLiveReassessment) {
@@ -5203,6 +5392,10 @@
         state.perpsComparison = null;
         renderPerpsComparisonPanel(el.perpsComparisonSlot, null);
         state.perpsAssessment = savedAssess;
+        state.perpsLastSubmittedSignature = restoredPayload
+          ? getPerpsPayloadSignature(restoredPayload)
+          : null;
+        syncPerpsFormIndicators();
         await switchView("perps", { skipPerpsAutoInit: true, perpsTab: "overview" });
         await loadPerpsMarketTelemetry(savedAssess.market_context.symbol);
         renderPerpsAssessment(savedAssess);
@@ -5210,10 +5403,15 @@
       }
 
       // Live reassessment against fresh Phoenix order book + Change Detection Diff!
-      const payload = buildPayloadFromAssessment(savedAssess);
+      if (!restoredPayload) {
+        showGlobalError(
+          "Cannot reassess this saved snapshot because its collateral or entry-price metadata is missing or unsupported.",
+        );
+        return;
+      }
       await switchView("perps", { skipPerpsAutoInit: true, perpsTab: "overview" });
-      await loadPerpsMarketTelemetry(payload.symbol);
-      const fresh = await submitPerpsAssessment(payload, { preserveComparison: true });
+      await loadPerpsMarketTelemetry(restoredPayload.symbol);
+      const fresh = await submitPerpsAssessment(restoredPayload, { preserveComparison: true });
       if (fresh) {
         state.perpsViewingSavedMeta = null;
         state.perpsComparison = {
@@ -5965,7 +6163,11 @@
       saveBrowserPerpsSnapshot,
       getBrowserPerpsRecordById,
       saveCurrentPerpsSnapshot,
+      openSavedPerpsAssessment,
       renderPerpsAssessment,
+      buildPayloadFromAssessment,
+      applyAssessmentInputsToForm,
+      buildPerpsPayloadFromForm,
       applyStorageModeFromServer,
       getStorageMode,
     });
