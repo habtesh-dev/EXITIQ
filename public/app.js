@@ -2753,9 +2753,11 @@
             ? rawPct <= 0 || pt.coverage_status === "ZERO_DEPTH"
               ? '<div class="muted-caption"><span class="tag-sm tag-excl">0% usable (corrupted book)</span></div>'
               : '<div class="muted-caption"><span class="tag-sm tag-excl">Sanitized subset · unverified</span></div>'
-            : oppositeCorrupted
-              ? '<div class="muted-caption">Whole book degraded (mid suppressed)</div>'
-              : "";
+            : pt && pt.is_book_exhausted === true
+              ? '<div class="muted-caption"><span class="tag-sm tag-excl">Book exhausted · filled slice only</span></div>'
+              : oppositeCorrupted
+                ? '<div class="muted-caption">Whole book degraded (mid suppressed)</div>'
+                : "";
         return `
           <tr${isCurrent ? ' class="row-target-highlight"' : ""}>
             <td class="mono">${esc(pt.multiplier_label)}${isCurrent ? " (Target)" : ""}</td>
@@ -3533,6 +3535,360 @@
     `;
   }
 
+  function formatPerpsStrictBps(value, unavailableLabel = "Unavailable") {
+    const n = readStrictFiniteNumber(value);
+    if (n === null) return unavailableLabel;
+    return `${(Object.is(n, -0) ? 0 : n).toFixed(2)} bps`;
+  }
+
+  function formatPerpsSignedBps(value, unavailableLabel = "Unavailable") {
+    const n = readStrictFiniteNumber(value);
+    if (n === null) return unavailableLabel;
+    if (n === 0) return "0.00 bps";
+    return `${n > 0 ? "+" : ""}${n.toFixed(2)} bps`;
+  }
+
+  function renderPerpsCostAttributionHtml(exec, ctx) {
+    const e = isPlainBrowserRecord(exec) ? exec : {};
+    const c = isPlainBrowserRecord(ctx) ? ctx : {};
+    const halfSpread = readStrictFiniteNumber(e.half_spread_bps);
+    const bookWalk = readStrictFiniteNumber(e.book_walk_impact_bps);
+    const takerFeeBps = readStrictFiniteNumber(e.estimated_taker_fee_bps);
+    const takerFeeUsd = readStrictFiniteNumber(e.estimated_taker_fee_usd);
+    const markMidBasis = readStrictFiniteNumber(e.mark_vs_mid_basis_bps);
+    const additiveTotalBps = readStrictFiniteNumber(
+      e.total_estimated_exit_friction_bps,
+    );
+    const additiveTotalUsd = readStrictFiniteNumber(
+      e.total_estimated_exit_friction_usd,
+    );
+    const effectiveTotalBps = readStrictFiniteNumber(
+      e.effective_total_exit_friction_bps_vs_mid,
+    );
+    const isPartial =
+      e.is_partial_fill === true || e.cost_basis_scope === "FILLED_SLICE_ONLY";
+    const isSanitized =
+      e.cost_basis_scope === "SANITIZED_SUBSET_ONLY" ||
+      e.coverage_trust_status === "UNVERIFIED_SANITIZED_SUBSET";
+    const integrity =
+      typeof c.book_integrity_status === "string"
+        ? c.book_integrity_status
+        : "NORMAL";
+
+    let scopeBadgeHtml = '<span class="tag-sm tag-clean">FULL POSITION ESTIMATE</span>';
+    if (isPartial) {
+      scopeBadgeHtml = '<span class="tag-sm tag-excl">FILLED SLICE ONLY</span>';
+    } else if (isSanitized) {
+      scopeBadgeHtml =
+        '<span class="tag-sm tag-excl">SANITIZED SUBSET · UNVERIFIED</span>';
+    } else if (
+      e.cost_basis_scope === "NO_FILL" ||
+      e.cost_basis_scope === "UNAVAILABLE" ||
+      (halfSpread === null && bookWalk === null && additiveTotalBps === null)
+    ) {
+      scopeBadgeHtml = '<span class="tag-sm tag-excl">ATTRIBUTION UNAVAILABLE</span>';
+    }
+
+    const feeDisplay =
+      takerFeeBps !== null
+        ? takerFeeUsd !== null
+          ? `${formatPerpsStrictBps(takerFeeBps)} (${fmtUsd(takerFeeUsd, 2)})`
+          : formatPerpsStrictBps(takerFeeBps)
+        : "Unavailable";
+
+    const additiveTotalDisplay =
+      additiveTotalBps !== null
+        ? additiveTotalUsd !== null
+          ? `${formatPerpsStrictBps(additiveTotalBps)} (${fmtUsd(additiveTotalUsd, 2)})`
+          : formatPerpsStrictBps(additiveTotalBps)
+        : "Unavailable";
+
+    const partialNoticeHtml = isPartial
+      ? `<div class="v4-model-distinction-bar" role="note" style="margin-top:10px;">
+          <strong>Partial-Fill Scope:</strong> Visible closing depth covers only part of the requested size. All four cost components and total friction figures apply strictly to the <strong>filled slice only</strong>; the unfilled tail is excluded.
+        </div>`
+      : "";
+
+    const integrityNoticeHtml =
+      integrity !== "NORMAL"
+        ? `<p class="muted-caption" style="margin-top:8px;">Midpoint-relative attribution components are unavailable because whole-book integrity is <code>${esc(integrity)}</code> (unavailable values are never substituted with zero).</p>`
+        : "";
+
+    return `
+      <div class="v2-subcard" data-m3-section="cost-attribution">
+        <div class="v2-subcard-head">
+          <h4>Execution Cost Attribution (4 Components vs. Total Friction)</h4>
+          ${scopeBadgeHtml}
+        </div>
+        <div class="v2-subcard-body">
+          <div class="v2-provenance-grid">
+            <div class="v2-prov-cell" data-m3-cost="half-spread">
+              <span>1. Half-Spread vs. Mid</span>
+              <strong>${esc(formatPerpsStrictBps(halfSpread))}</strong>
+              <div class="muted-caption">Top-of-book half-spread relative to mid-price</div>
+            </div>
+            <div class="v2-prov-cell" data-m3-cost="book-walk">
+              <span>2. Book-Walk Impact vs. Mid</span>
+              <strong>${esc(formatPerpsStrictBps(bookWalk))}</strong>
+              <div class="muted-caption">Depth walk beyond best level (0.00 bps if single-level)</div>
+            </div>
+            <div class="v2-prov-cell" data-m3-cost="taker-fee">
+              <span>3. Verified Taker Fee</span>
+              <strong>${esc(feeDisplay)}</strong>
+              <div class="muted-caption">Market taker fee applied to filled execution notional</div>
+            </div>
+            <div class="v2-prov-cell" data-m3-cost="mark-mid-basis">
+              <span>4. Mark-vs-Mid Basis (Signed)</span>
+              <strong>${esc(formatPerpsSignedBps(markMidBasis))}</strong>
+              <div class="muted-caption">Close cost vs. mark minus close cost vs. mid</div>
+            </div>
+            <div class="v2-prov-cell" data-m3-cost="total-additive">
+              <span>Total Est. Friction (Additive)</span>
+              <strong>${esc(additiveTotalDisplay)}</strong>
+              <div class="muted-caption">Close cost vs. mid + verified taker fee rate</div>
+            </div>
+            <div class="v2-prov-cell" data-m3-cost="total-effective">
+              <span>Effective Friction vs. Mid</span>
+              <strong>${esc(formatPerpsStrictBps(effectiveTotalBps))}</strong>
+              <div class="muted-caption">Total USD friction divided by filled mid-notional</div>
+            </div>
+          </div>
+          ${partialNoticeHtml}
+          ${integrityNoticeHtml}
+          <p class="muted-caption" style="margin-top:8px;">
+            Deterministic read-only estimates derived from the displayed Phoenix order book and requested close size — not order execution, routing, or a guaranteed fill.
+          </p>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderUniformTickGridHtml(conc) {
+    const c = isPlainBrowserRecord(conc) ? conc : {};
+    const status =
+      typeof c.uniform_tick_grid_status === "string"
+        ? c.uniform_tick_grid_status
+        : null;
+    const detected =
+      typeof c.uniform_tick_grid_detected === "boolean"
+        ? c.uniform_tick_grid_detected
+        : null;
+    const sharePct = readStrictFiniteNumber(c.uniform_tick_grid_share_pct);
+    const largestRun =
+      typeof c.largest_uniform_run_levels === "number" &&
+      Number.isSafeInteger(c.largest_uniform_run_levels) &&
+      c.largest_uniform_run_levels >= 0
+        ? c.largest_uniform_run_levels
+        : null;
+
+    let badgeCls = "badge-neutral";
+    let badgeText = "NOT RECORDED (LEGACY SNAPSHOT)";
+    let explanation =
+      "This saved snapshot predates uniform one-tick grid analysis; spacing metrics are unavailable rather than zero.";
+
+    if (status === "EVALUATED" && detected === true) {
+      badgeCls = "badge-exploratory";
+      badgeText = "UNIFORM 1-TICK GRID DETECTED";
+      explanation =
+        "Detector identified repeated uniform one-tick price spacing and qualifying visible depth across consecutive levels of uniform size. This structural observation is distinct from Top-1/3/5 concentration classification. Public REST order-book tuples cannot establish FIFO vs. spline attribution, independent maker count, individual trader identity, or manipulation.";
+    } else if (status === "EVALUATED" && detected === false) {
+      badgeCls = "badge-neutral";
+      badgeText = "NO UNIFORM 1-TICK GRID DETECTED";
+      explanation =
+        "Evaluated visible closing levels for repeated uniform one-tick price spacing and qualifying uniform-size runs; qualifying depth is below the engine detection threshold. Distinct from Top-1/3/5 concentration classification. Public REST order-book data measures price-level dispersion and does not identify independent makers.";
+    } else if (status === "UNAVAILABLE_MISSING_TICK_SIZE") {
+      badgeCls = "badge-neutral";
+      badgeText = "UNAVAILABLE (MISSING TICK SIZE)";
+      explanation =
+        "Uniform one-tick price spacing could not be evaluated because verified market tick-size metadata is missing or invalid (metrics are unavailable, not zero).";
+    } else if (status === "UNAVAILABLE_PRECISION") {
+      badgeCls = "badge-neutral";
+      badgeText = "UNAVAILABLE (PRECISION LIMIT)";
+      explanation =
+        "Uniform one-tick price spacing could not be reliably resolved at this price scale within IEEE-754 floating-point precision (metrics are unavailable, not zero).";
+    } else if (status === "UNAVAILABLE_NUMERIC_OVERFLOW") {
+      badgeCls = "badge-neutral";
+      badgeText = "UNAVAILABLE (NUMERIC OVERFLOW)";
+      explanation =
+        "Uniform one-tick grid share could not be computed because visible closing-book base accumulation overflowed finite numeric bounds (metrics are unavailable, not zero).";
+    } else if (status !== null) {
+      badgeCls = "badge-neutral";
+      badgeText = `UNAVAILABLE (${status})`;
+      explanation =
+        "Uniform one-tick grid analysis is unavailable for this snapshot (metrics are unavailable, not zero).";
+    }
+
+    const isValidEvaluated = status === "EVALUATED" && detected !== null;
+    const shareDisplay =
+      isValidEvaluated && sharePct !== null
+        ? `${sharePct.toFixed(1)}%`
+        : "Unavailable";
+    const runDisplay =
+      isValidEvaluated && largestRun !== null
+        ? `${largestRun} ${largestRun === 1 ? "level" : "levels"}`
+        : "Unavailable";
+
+    return `
+      <div data-m3-section="uniform-tick-grid" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+        <div class="perps-conc-head">
+          <strong>Uniform 1-Tick Grid Analysis (Observable Price-Level Structure)</strong>
+          <span class="badge ${badgeCls}" data-m3-grid-badge>${esc(badgeText)}</span>
+        </div>
+        <div class="v2-meta-inline" style="margin-bottom:6px;">
+          <span>Qualifying Uniform-Run Depth Share: <strong data-m3-grid-share>${esc(shareDisplay)}</strong></span>
+          <span>Largest Qualifying 1-Tick Run: <strong data-m3-grid-run>${esc(runDisplay)}</strong></span>
+          <span>Detector Status: <code data-m3-grid-status>${esc(status || "LEGACY_UNAVAILABLE")}</code></span>
+        </div>
+        <p class="conc-rationale">${esc(explanation)}</p>
+      </div>
+    `;
+  }
+
+  function renderPerpsIllustrativeLiquidationHtml(pos, ctx, options = {}) {
+    const p = isPlainBrowserRecord(pos) ? pos : {};
+    const liq = isPlainBrowserRecord(
+      p.illustrative_single_position_liquidation_price,
+    )
+      ? p.illustrative_single_position_liquidation_price
+      : null;
+    const limits = isPlainBrowserRecord(p.market_limits)
+      ? p.market_limits
+      : null;
+    const compact = Boolean(options.compact);
+
+    const rawStatus =
+      liq && typeof liq.status === "string" ? liq.status : "UNAVAILABLE";
+    const rawPrice = liq ? readStrictFiniteNumber(liq.price) : null;
+    const rawDist = liq
+      ? readStrictFiniteNumber(liq.distance_from_mark_pct)
+      : null;
+    const hasValidEstimate =
+      rawStatus === "ESTIMATED" && rawPrice !== null && rawPrice > 0;
+    const status = hasValidEstimate
+      ? "ESTIMATED"
+      : rawStatus === "ESTIMATED"
+        ? "UNAVAILABLE"
+        : rawStatus;
+
+    const modeKey =
+      (liq && typeof liq.collateral_input_mode === "string"
+        ? liq.collateral_input_mode
+        : null) ||
+      (typeof p.collateral_input_mode === "string"
+        ? p.collateral_input_mode
+        : null);
+    const modeLabel =
+      modeKey === "explicit_collateral"
+        ? "Explicit Deposited USDC Collateral (entry-anchored; effective uPnL)"
+        : modeKey === "leverage"
+          ? "Current Effective Leverage (current-mark equity anchored)"
+          : modeKey === "default_1x"
+            ? "Default 1× Leverage Baseline (current-mark equity anchored)"
+            : "Unspecified / Legacy";
+
+    const activeMmrPct = readStrictFiniteNumber(
+      liq && liq.active_tier_mmr_pct !== undefined
+        ? liq.active_tier_mmr_pct
+        : limits && limits.active_tier_mmr_pct,
+    );
+    const activeTierMaxLev = readStrictFiniteNumber(
+      limits && limits.active_tier_max_leverage,
+    );
+
+    let badgeCls = "badge-neutral";
+    let badgeLabel = "UNAVAILABLE";
+    let priceDisplay = "Unavailable";
+    let distDisplay = "Unavailable";
+    let statusSummary =
+      "Illustrative single-position liquidation price is unavailable for this snapshot (never fabricated).";
+
+    if (hasValidEstimate) {
+      badgeCls = "badge-exploratory";
+      badgeLabel = "ILLUSTRATIVE ESTIMATE";
+      priceDisplay = fmtPrice(rawPrice);
+      const dirHint =
+        p.side === "short" ? "above current mark" : "below current mark";
+      distDisplay =
+        rawDist !== null ? `${rawDist.toFixed(2)}% ${dirHint}` : "Unavailable";
+      statusSummary =
+        liq && isNonEmptyBrowserString(liq.methodology_note)
+          ? liq.methodology_note
+          : "Single-position isolated approximation based on active-tier maintenance margin.";
+    } else if (status === "NO_POSITIVE_LIQUIDATION_PRICE") {
+      badgeCls = "badge-limited";
+      badgeLabel = "NO POSITIVE LIQUIDATION PRICE";
+      priceDisplay = "None (≤ $0)";
+      distDisplay = "Unavailable";
+      statusSummary =
+        liq && isNonEmptyBrowserString(liq.methodology_note)
+          ? liq.methodology_note
+          : "Under single-position isolated assumptions, current equity covers the full Long downside to $0 (no positive liquidation price).";
+    } else if (status === "ALREADY_BELOW_ILLUSTRATIVE_MM") {
+      badgeCls = "badge-insufficient";
+      badgeLabel = "ALREADY AT / BELOW ILLUSTRATIVE MM";
+      priceDisplay = "Unavailable (Breached at t=0)";
+      distDisplay = "Unavailable";
+      statusSummary =
+        liq && isNonEmptyBrowserString(liq.methodology_note)
+          ? liq.methodology_note
+          : "Illustrative current equity at current mark (t=0) is already at or below the illustrative single-position maintenance margin.";
+    } else if (liq && isNonEmptyBrowserString(liq.methodology_note)) {
+      statusSummary = liq.methodology_note;
+    }
+
+    const limitTags = [];
+    if (limits && limits.exceeds_market_oi_cap === true) {
+      limitTags.push(
+        '<span class="tag-sm tag-excl">Exceeds Market-Wide OI Cap</span>',
+      );
+    }
+    if (limits && limits.leverage_exceeds_market_max === true) {
+      limitTags.push(
+        `<span class="tag-sm tag-excl">Exceeds Active Tier Max Leverage${activeTierMaxLev !== null ? ` (${esc(String(activeTierMaxLev))}x)` : ""}</span>`,
+      );
+    }
+    if (limits && limits.tier_selection_status === "ABOVE_ALL_PUBLISHED_TIERS") {
+      limitTags.push(
+        '<span class="tag-sm tag-excl">Above All Published Tiers (MMR Not Extrapolated)</span>',
+      );
+    }
+
+    const disclaimerText =
+      "Illustrative single-position approximation only — NOT Phoenix's official liquidation price. Actual exchange liquidation depends on account-level collateral, unified cross-margin positions, resting risk-increasing orders, collateral haircuts, trading and forced-liquidation fees, unsettled funding, maintenance-margin rules, and exchange-specific liquidation mechanisms.";
+
+    return `
+      <div class="v2-subcard" data-m3-section="illustrative-liquidation"${compact ? ' style="margin-top:12px;"' : ' style="margin-bottom:14px;"'}>
+        <div class="v2-subcard-head">
+          <h4>Illustrative Single-Position Liquidation Price (Not Official)</h4>
+          <span class="badge ${badgeCls}" data-m3-liq-badge>${esc(badgeLabel)}</span>
+        </div>
+        <div class="v2-subcard-body">
+          <div class="v2-provenance-grid">
+            <div class="v2-prov-cell">
+              <span>Illustrative Liq. Price</span>
+              <strong data-m3-liq-price>${esc(priceDisplay)}</strong>
+            </div>
+            <div class="v2-prov-cell">
+              <span>Distance from Current Mark</span>
+              <strong data-m3-liq-distance>${esc(distDisplay)}</strong>
+            </div>
+            <div class="v2-prov-cell">
+              <span>Active-Tier MMR &amp; Max Leverage</span>
+              <strong data-m3-liq-mmr>${esc(activeMmrPct !== null ? `${activeMmrPct.toFixed(2)}% MMR` : "Unavailable")}${activeTierMaxLev !== null ? ` · ${esc(String(activeTierMaxLev))}x max` : ""}</strong>
+            </div>
+          </div>
+          <div class="v2-meta-inline" style="margin-top:8px;">
+            <span>Accounting Mode: <strong data-m3-liq-mode>${esc(modeLabel)}</strong></span>
+            <span>Status: <code data-m3-liq-status>${esc(status)}</code></span>
+            ${limitTags.length > 0 ? limitTags.join(" ") : ""}
+          </div>
+          <p class="muted-caption" style="margin-top:8px;" data-m3-liq-note>${esc(statusSummary)}</p>
+          <p class="muted-caption" style="margin-top:6px;" data-m3-liq-disclaimer><strong>Non-Official Liquidation Disclosure:</strong> ${esc(disclaimerText)}</p>
+        </div>
+      </div>
+    `;
+  }
+
   function renderOrderbookConcentrationHtml(conc) {
     if (!conc) return "";
     const tiers = [
@@ -3595,11 +3951,12 @@
     return `
       <div class="perps-conc-box">
         <div class="perps-conc-head">
-          <strong>Closing-Book Level Concentration (${esc(String(conc.visible_levels_count))} visible ${esc(conc.closing_side)})</strong>
+          <strong>Closing-Book Price-Level Concentration (${esc(String(conc.visible_levels_count))} visible ${esc(conc.closing_side)})</strong>
           <span class="badge ${classBadge}">${esc(classLabel)}</span>
         </div>
         <div class="perps-conc-bars">${barCards}</div>
         <p class="conc-rationale">${esc(conc.rationale || "")}</p>
+        ${renderUniformTickGridHtml(conc)}
       </div>
     `;
   }
@@ -3621,7 +3978,24 @@
       `Live Mark Price: ${fmtPrice(result.market_context.mark_price)} | Spread: ${plainSpreadBps !== null ? `${plainSpreadBps} bps` : "N/A"}${result.market_context.book_integrity_status && result.market_context.book_integrity_status !== "NORMAL" ? ` | Book Integrity: ${result.market_context.book_integrity_status}` : ""}`,
       `Visible Depth Coverage: ${execCovPct !== null ? `${execCovPct}%` : "Unavailable (—)"} (${formatPerpsCoverageStatusLabel(exec, result.market_context)})`,
       `Estimated VWAP Close: ${fmtPrice(exec.vwap_close_price)} | Total Est. Exit Friction: ${fmtPerpsBps(exec.total_estimated_exit_friction_bps)} (${fmtUsd(exec.total_estimated_exit_friction_usd, 2)})`,
-      `Book Concentration: Top 3 levels = ${top3Share !== null ? `${top3Share}%` : "Unavailable (numeric overflow)"} across ${conc.visible_levels_count} visible levels (${conc.classification})`,
+      `Cost Attribution: Half-Spread ${formatPerpsStrictBps(exec.half_spread_bps)} | Book-Walk ${formatPerpsStrictBps(exec.book_walk_impact_bps)} | Taker Fee ${formatPerpsStrictBps(exec.estimated_taker_fee_bps)} | Mark-Mid Basis ${formatPerpsSignedBps(exec.mark_vs_mid_basis_bps)} | Effective vs. Mid ${formatPerpsStrictBps(exec.effective_total_exit_friction_bps_vs_mid)}${exec.is_partial_fill || exec.cost_basis_scope === "FILLED_SLICE_ONLY" ? " (Filled Slice Only)" : ""}`,
+      `Book Concentration: Top 3 levels = ${top3Share !== null ? `${top3Share}%` : "Unavailable (numeric overflow)"} across ${conc.visible_levels_count} visible levels (${conc.classification})${conc && conc.uniform_tick_grid_status === "EVALUATED" ? ` | Uniform 1-Tick Grid: ${conc.uniform_tick_grid_detected === true ? `DETECTED (${readStrictFiniteNumber(conc.uniform_tick_grid_share_pct) !== null ? `${readStrictFiniteNumber(conc.uniform_tick_grid_share_pct).toFixed(1)}%` : "Unavailable"}, max run ${conc.largest_uniform_run_levels ?? "Unavailable"})` : "Not detected"}` : conc && conc.uniform_tick_grid_status ? ` | Uniform 1-Tick Grid: ${conc.uniform_tick_grid_status}` : ""}`,
+      (() => {
+        const liq = isPlainBrowserRecord(
+          pos && pos.illustrative_single_position_liquidation_price,
+        )
+          ? pos.illustrative_single_position_liquidation_price
+          : null;
+        if (!liq) {
+          return `Illustrative Single-Position Liq. Price: Unavailable (not official Phoenix liquidation price)`;
+        }
+        const lp = readStrictFiniteNumber(liq.price);
+        const ld = readStrictFiniteNumber(liq.distance_from_mark_pct);
+        if (liq.status === "ESTIMATED" && lp !== null && lp > 0) {
+          return `Illustrative Single-Position Liq. Price: ${fmtPrice(lp)} (${ld !== null ? `${ld.toFixed(2)}% from mark` : "distance unavailable"} · NOT official Phoenix cross-margin liquidation price)`;
+        }
+        return `Illustrative Single-Position Liq. Price: ${liq.status} (no estimated price · NOT official Phoenix cross-margin liquidation price)`;
+      })(),
       `Stress Scenarios:`,
       ...result.stress_scenarios.map((s) => {
         const parentSanitized = isPerpsSanitizedCoverageRecord(
@@ -3907,6 +4281,7 @@
             <div class="v4-model-distinction-bar" role="note">
               <strong>Modeled Stress vs. Live Observations:</strong> Scenarios below apply explicit hypothetical price shocks and book-depth haircuts on top of slot <code>#${esc(String(ctx.orderbook_slot))}</code>. They are analytical stress tests — not market predictions or realized fills.
             </div>
+            ${renderPerpsIllustrativeLiquidationHtml(pos, ctx)}
             <div class="table-scroll">
               <table>
                 <thead>
@@ -4000,6 +4375,8 @@
 
       // Default: "overview" (Exit Overview — Complete Flagship View)
       return `
+        ${renderPerpsCostAttributionHtml(exec, ctx)}
+
         ${buildChartSectionHtml(false)}
 
         <div class="v2-split-overview">
@@ -4035,6 +4412,7 @@
               <p class="muted-caption" style="margin-top:10px;">
                 <strong>Illustrative Single-Position MM:</strong> Derived from Phoenix's verified <code>maxLeverage</code> &amp; <code>maintenanceBps</code> — not official Phoenix unified cross-margin Account Health or liquidation price.
               </p>
+              ${renderPerpsIllustrativeLiquidationHtml(pos, ctx, { compact: true })}
             </div>
           </div>
         </div>
@@ -6280,6 +6658,9 @@
       formatPerpsTvStatusLineHtml,
       buildPerpsBookBalanceHtml,
       buildLiveOrderbookLadderHtml,
+      renderPerpsCostAttributionHtml,
+      renderUniformTickGridHtml,
+      renderPerpsIllustrativeLiquidationHtml,
       renderOrderbookConcentrationHtml,
       renderPerpsSizeSensitivitySvg,
       renderPerpsComparisonPanel,

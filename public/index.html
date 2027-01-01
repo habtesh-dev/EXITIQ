@@ -501,7 +501,8 @@
                 <p class="empty-lead">
                   Select any active Phoenix perpetual market above, choose Long or Short, enter a notional size,
                   and click <strong>Analyze Exit</strong>. EXITIQ walks the live Phoenix order book to report
-                  closing cost, visible liquidity, size sensitivity, and adverse stress scenarios.
+                  four-component closing-cost attribution, visible liquidity structure, size sensitivity, adverse stress
+                  scenarios, and illustrative single-position liquidation estimates.
                 </p>
               </div>
             </div>
@@ -1042,28 +1043,30 @@
             <details class="glossary-card">
               <summary>
                 <span class="glossary-term">Perpetual Order-Book Walking &amp; Exit Friction</span>
-                <span class="glossary-short">How EXITIQ estimates closing a Long or Short on Phoenix</span>
+                <span class="glossary-short">How EXITIQ attributes closing cost and inspects visible book structure</span>
               </summary>
               <p>
                 Closing a perpetual <strong>Long</strong> sells into resting Bid levels from highest to lowest price; closing a
-                <strong>Short</strong> buys from resting Ask levels from lowest to highest. EXITIQ computes the volume-weighted average
-                close price (VWAP) across visible levels, measures price impact plus spread against mid-price, and adds Phoenix's verified
-                taker fee to report total estimated exit friction in basis points and USD. Displayed resting depth is point-in-time and
-                never guarantees an actual fill.
+                <strong>Short</strong> buys from resting Ask levels from lowest to highest. EXITIQ decomposes estimated closing
+                cost into four components — <strong>Half-Spread vs. Mid</strong>, <strong>Book-Walk Impact</strong>,
+                <strong>Verified Taker Fee</strong>, and signed <strong>Mark-vs-Mid Basis</strong> — alongside additive and
+                effective mid-referenced friction (applicable strictly to the filled slice on partial fills). It also checks
+                visible closing levels for repeated uniform one-tick price spacing without claiming FIFO vs. spline attribution
+                or independent maker identities. Displayed resting depth is point-in-time and never guarantees an actual fill.
               </p>
             </details>
 
             <details class="glossary-card">
               <summary>
-                <span class="glossary-term">Illustrative Single-Position MM vs. Cross-Margin</span>
+                <span class="glossary-term">Illustrative Single-Position MM &amp; Liquidation vs. Cross-Margin</span>
                 <span class="glossary-short">Why EXITIQ does not claim official Phoenix liquidation prices</span>
               </summary>
               <p>
                 Official Phoenix Perpetuals liquidations are governed by unified cross-margin <strong>Account Health</strong> across all
-                positions, collateral haircuts, unsettled funding, and open orders. Because EXITIQ is strictly read-only with no wallet
-                access, stress scenarios display an <em>illustrative single-position maintenance margin estimate</em> derived solely from
-                Phoenix's verified <code>maxLeverage</code> and <code>riskFactors.maintenanceBps</code> — useful for directional stress
-                sizing, never a substitute for account-level liquidation monitoring.
+                positions, account-level collateral haircuts, trading and liquidation fees, unsettled funding, maintenance-margin rules,
+                and open orders. Because EXITIQ is strictly read-only with no wallet access, it reports an <em>illustrative
+                single-position maintenance margin</em> and an <em>illustrative single-position liquidation price approximation</em>
+                derived solely from Phoenix's verified active-tier risk parameters — never an official exchange liquidation price.
               </p>
             </details>
 

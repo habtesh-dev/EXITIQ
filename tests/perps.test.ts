@@ -35,6 +35,7 @@ import {
   PERPS_STRESS_DISCLAIMER,
   SLOT_SKEW_WARNING_THRESHOLD,
   PerpsExitAssessmentRequestSchema,
+  PhoenixOrderbookResponseSchema,
   computeAggregateDepthUsd,
   computeExactBaseLotsFromNotional,
   computeSlotSkewDiagnostics,
@@ -7701,6 +7702,1049 @@ describe("Perps frontend integration and read-only boundary checks", () => {
     ]) {
       expect(js).not.toContain(forbidden);
       expect(html).not.toContain(forbidden);
+    }
+  });
+});
+
+describe("Milestone M3-A: Four-component cost attribution, uniform 1-tick grid detection, and illustrative liquidation price", () => {
+  function buildM3Snapshot(
+    overrides: Partial<PerpsMarketSnapshot> = {},
+  ): PerpsMarketSnapshot {
+    const base: PerpsMarketSnapshot = {
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol: "SOL",
+      market: {
+        symbol: "SOL",
+        name: "Solana",
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 10,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        tick_size: 0.01,
+        market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+        slot: 500_000_000,
+      },
+      mark_price: 100,
+      mark_price_slot: 500_000_001,
+      orderbook_slot: 500_000_001,
+      best_bid: 99.95,
+      best_ask: 100.05,
+      mid_price: 100,
+      spread_bps: 10,
+      book_integrity_status: "NORMAL",
+      bids: [
+        [99.95, 500],
+        [99.85, 1000],
+        [99.7, 2000],
+      ],
+      asks: [
+        [100.05, 500],
+        [100.15, 1000],
+        [100.3, 2000],
+      ],
+      total_bid_depth_usd: 349_225,
+      total_ask_depth_usd: 350_775,
+      bid_levels_count: 3,
+      ask_levels_count: 3,
+      funding: {
+        available: true,
+        latest_rate_pct_per_interval: "0.001",
+        annualized_rate_pct_est: "8.76",
+        latest_timestamp_utc: "2027-01-01T00:00:00.000Z",
+        interval_seconds: 3600,
+        sample_count: 1,
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: 10,
+        initial_margin_rate_pct: 10,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 5,
+        risk_parameters_reason: "OK",
+        cancel_order_factor_bps: 7500,
+        backstop_factor_bps: 2000,
+        high_risk_factor_bps: 1000,
+        upnl_factor_bps: 10_000,
+        base_lots_decimals: 2,
+        open_interest_cap_base_lots: 10_000_000,
+        open_interest_cap_status: "VALID",
+        leverage_tiers: [
+          { max_leverage: 10, max_size_base_lots: 10_000_000 },
+        ],
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.00005,
+      },
+      data_freshness: {
+        fetched_at_utc: "2027-01-01T00:00:00.000Z",
+        age_seconds: 0,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [
+          "/v1/view/exchange/markets",
+          "/v1/view/orderbook/SOL",
+          "/v1/market/SOL/mark-price",
+          "/v1/funding/SOL/rates",
+        ],
+      },
+    };
+    return {
+      ...base,
+      ...overrides,
+      market: {
+        ...base.market,
+        ...(overrides.market ?? {}),
+      },
+      risk_parameters: {
+        ...base.risk_parameters,
+        ...(overrides.risk_parameters ?? {}),
+      },
+      data_freshness: {
+        ...base.data_freshness,
+        ...(overrides.data_freshness ?? {}),
+      },
+    };
+  }
+
+  it("computes exact 4-component execution cost attribution for Long & Short across single-level, multi-level, signed mark-mid basis, fees, tiny notionals, and deep slippage", () => {
+    // 1. Single-level fill: book_walk_impact_bps === 0, half_spread_bps exact
+    const snap = buildM3Snapshot({ mark_price: 100.1 }); // mark above mid=100
+    const singleLong = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_010, leverage: 5 },
+      snap,
+    );
+    const sl = singleLong.exit_execution_estimate;
+    expect(sl.levels_consumed).toBe(1);
+    expect(sl.half_spread_bps).toBe(5);
+    expect(sl.book_walk_impact_bps).toBe(0);
+    expect(sl.close_cost_vs_mid_bps).toBe(5);
+    expect(
+      Math.abs(
+        sl.half_spread_bps! + sl.book_walk_impact_bps! - sl.close_cost_vs_mid_bps!,
+      ),
+    ).toBeLessThanOrEqual(0.01);
+    expect(sl.mark_vs_mid_basis_bps).toBeGreaterThan(0);
+    expect(
+      Math.abs(
+        sl.mark_vs_mid_basis_bps! -
+          (sl.close_cost_vs_mark_bps! - sl.close_cost_vs_mid_bps!),
+      ),
+    ).toBeLessThanOrEqual(0.01);
+
+    const singleShort = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 10_010, leverage: 5 },
+      snap,
+    );
+    const ss = singleShort.exit_execution_estimate;
+    expect(ss.levels_consumed).toBe(1);
+    expect(ss.half_spread_bps).toBe(5);
+    expect(ss.book_walk_impact_bps).toBe(0);
+    expect(ss.close_cost_vs_mid_bps).toBe(5);
+    expect(ss.mark_vs_mid_basis_bps).toBeLessThan(0);
+    expect(
+      Math.abs(
+        ss.mark_vs_mid_basis_bps! -
+          (ss.close_cost_vs_mark_bps! - ss.close_cost_vs_mid_bps!),
+      ),
+    ).toBeLessThanOrEqual(0.01);
+
+    // 2. Multi-level walk Long & Short symmetry + exact identity
+    const multiLong = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 150_000, leverage: 5 },
+      buildM3Snapshot({ mark_price: 100 }),
+    );
+    const ml = multiLong.exit_execution_estimate;
+    expect(ml.levels_consumed).toBe(2);
+    expect(ml.half_spread_bps).toBe(5);
+    expect(ml.book_walk_impact_bps).toBeCloseTo(6.67, 2);
+    expect(ml.close_cost_vs_mid_bps).toBeCloseTo(11.67, 2);
+    expect(
+      Math.abs(
+        ml.half_spread_bps! + ml.book_walk_impact_bps! - ml.close_cost_vs_mid_bps!,
+      ),
+    ).toBeLessThanOrEqual(0.01);
+    expect(ml.mark_vs_mid_basis_bps).toBe(0);
+    // Existing price_impact_vs_best_bps remains best-denominated and preserved
+    expect(ml.price_impact_vs_best_bps).toBeGreaterThan(0);
+
+    const multiShort = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 150_000, leverage: 5 },
+      buildM3Snapshot({ mark_price: 100 }),
+    );
+    const ms = multiShort.exit_execution_estimate;
+    expect(ms.levels_consumed).toBe(2);
+    expect(ms.half_spread_bps).toBe(5);
+    expect(ms.book_walk_impact_bps).toBeCloseTo(6.67, 2);
+    expect(ms.close_cost_vs_mid_bps).toBeCloseTo(11.67, 2);
+    expect(
+      Math.abs(
+        ms.half_spread_bps! + ms.book_walk_impact_bps! - ms.close_cost_vs_mid_bps!,
+      ),
+    ).toBeLessThanOrEqual(0.01);
+    expect(ms.mark_vs_mid_basis_bps).toBe(0);
+
+    // 3. Unrounded mark_vs_mid_basis_bps verification at a rounding boundary
+    // Choose mark=100.00124, mid=100, single bid at 99.95 ->
+    // rawMidBps = 5.00, rawMarkBps = (100.00124 - 99.95) / 100.00124 * 10000 = 5.123936...
+    // basis = 0.123936... -> 0.12
+    const boundaryWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.95, 100]],
+      targetBaseSize: 10,
+      midPrice: 100,
+      markPrice: 100.00124,
+      takerFeeRate: 0.00035,
+    });
+    expect(boundaryWalk.half_spread_bps).toBe(5);
+    expect(boundaryWalk.book_walk_impact_bps).toBe(0);
+    expect(boundaryWalk.mark_vs_mid_basis_bps).toBe(0.12);
+    expect(
+      Math.abs(
+        boundaryWalk.mark_vs_mid_basis_bps! -
+          (boundaryWalk.close_cost_vs_mark_bps! -
+            boundaryWalk.close_cost_vs_mid_bps!),
+      ),
+    ).toBeLessThanOrEqual(0.01);
+
+    // 4. Market-specific taker fees: standard (3.5 bps), FX (0.35 bps), zero (0 bps)
+    for (const [rate, expectedBps] of [
+      [0.00035, 3.5],
+      [0.000035, 0.35],
+      [0, 0],
+    ] as const) {
+      const feeRes = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+        buildM3Snapshot({
+          risk_parameters: {
+            ...buildM3Snapshot().risk_parameters,
+            taker_fee_rate: rate,
+          },
+        }),
+      );
+      const ex = feeRes.exit_execution_estimate;
+      expect(ex.estimated_taker_fee_bps).toBe(expectedBps);
+      expect(ex.estimated_taker_fee_usd).toBe(
+        Math.round(ex.estimated_close_notional_usd! * rate * 100) / 100,
+      );
+      expect(ex.total_estimated_exit_friction_bps).toBe(
+        Math.round((ex.close_cost_vs_mid_bps! + expectedBps) * 100) / 100,
+      );
+    }
+
+    // 5. Tiny notional ($10) preserves exact unrounded effective_total_exit_friction_bps_vs_mid
+    const tinyRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10, leverage: 1 },
+      buildM3Snapshot({
+        bids: [[99.98, 10]],
+        asks: [[100.02, 10]],
+      }),
+    );
+    expect(tinyRes.exit_execution_estimate.half_spread_bps).toBe(2);
+    expect(tinyRes.exit_execution_estimate.book_walk_impact_bps).toBe(0);
+    expect(tinyRes.exit_execution_estimate.effective_total_exit_friction_bps_vs_mid).toBe(
+      5.5,
+    );
+
+    // 6. Deep slippage denominator divergence preserves additive total vs exact mid-effective bps
+    const deepRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      buildM3Snapshot({
+        bids: [
+          [99.95, 10],
+          [80.0, 2000],
+        ],
+        asks: [[100.05, 1000]],
+      }),
+    );
+    const dr = deepRes.exit_execution_estimate;
+    expect(dr.half_spread_bps).toBe(5);
+    expect(dr.book_walk_impact_bps).toBeGreaterThan(1900);
+    expect(
+      Math.abs(
+        dr.half_spread_bps! + dr.book_walk_impact_bps! - dr.close_cost_vs_mid_bps!,
+      ),
+    ).toBeLessThanOrEqual(0.01);
+    expect(dr.effective_total_exit_friction_bps_vs_mid).not.toBe(
+      dr.total_estimated_exit_friction_bps,
+    );
+
+    // 7. Partial fill computes all 4 components strictly on filled slice
+    const partialRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 500_000, leverage: 5 },
+      buildM3Snapshot({
+        bids: [
+          [99.95, 1000],
+          [99.5, 1000],
+        ],
+        asks: [[100.05, 1000]],
+      }),
+    );
+    const pr = partialRes.exit_execution_estimate;
+    expect(pr.is_partial_fill).toBe(true);
+    expect(pr.cost_basis_scope).toBe("FILLED_SLICE_ONLY");
+    expect(pr.coverage_pct).toBe(40);
+    expect(pr.half_spread_bps).toBe(5);
+    expect(pr.book_walk_impact_bps).toBe(22.5);
+    expect(pr.close_cost_vs_mid_bps).toBe(27.5);
+    expect(pr.mark_vs_mid_basis_bps).toBe(0);
+  });
+
+  it("suppresses 4-component cost attribution to null (never NaN/Infinity/0) across EMPTY, ONE_SIDED, CROSSED_OR_LOCKED, DEGRADED_SANITIZED, invalid mark/target, and overflow", () => {
+    const emptyRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000 },
+      buildM3Snapshot({ bids: [], asks: [] }),
+    );
+    expect(emptyRes.exit_execution_estimate.half_spread_bps).toBeNull();
+    expect(emptyRes.exit_execution_estimate.book_walk_impact_bps).toBeNull();
+    expect(emptyRes.exit_execution_estimate.mark_vs_mid_basis_bps).toBeNull();
+
+    const oneSidedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000 },
+      buildM3Snapshot({ bids: [[99.95, 1000]], asks: [] }),
+    );
+    expect(oneSidedRes.exit_execution_estimate.half_spread_bps).toBeNull();
+    expect(oneSidedRes.exit_execution_estimate.book_walk_impact_bps).toBeNull();
+    expect(oneSidedRes.exit_execution_estimate.mark_vs_mid_basis_bps).toBeNull();
+
+    const crossedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000 },
+      buildM3Snapshot({ bids: [[100.1, 1000]], asks: [[100.0, 1000]] }),
+    );
+    expect(crossedRes.market_context.book_integrity_status).toBe(
+      "CROSSED_OR_LOCKED",
+    );
+    expect(crossedRes.exit_execution_estimate.half_spread_bps).toBeNull();
+    expect(crossedRes.exit_execution_estimate.book_walk_impact_bps).toBeNull();
+    expect(crossedRes.exit_execution_estimate.mark_vs_mid_basis_bps).toBeNull();
+
+    const degradedRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000 },
+      buildM3Snapshot({
+        bids: [
+          [99.95, 1000],
+          [-1, 50],
+        ],
+        asks: [[100.05, 1000]],
+      }),
+    );
+    expect(degradedRes.market_context.book_integrity_status).toBe(
+      "DEGRADED_SANITIZED",
+    );
+    expect(degradedRes.exit_execution_estimate.half_spread_bps).toBeNull();
+    expect(degradedRes.exit_execution_estimate.book_walk_impact_bps).toBeNull();
+    expect(degradedRes.exit_execution_estimate.mark_vs_mid_basis_bps).toBeNull();
+
+    const invalidMarkRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000 },
+      buildM3Snapshot({ mark_price: Number.NaN }),
+    );
+    expect(invalidMarkRes.exit_execution_estimate.half_spread_bps).toBeNull();
+    expect(invalidMarkRes.exit_execution_estimate.book_walk_impact_bps).toBeNull();
+    expect(invalidMarkRes.exit_execution_estimate.mark_vs_mid_basis_bps).toBeNull();
+
+    const invalidTargetWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [[99.95, 1000]],
+      targetBaseSize: Number.NaN,
+      midPrice: 100,
+      markPrice: 100,
+      takerFeeRate: 0.00035,
+    });
+    expect(invalidTargetWalk.half_spread_bps).toBeNull();
+    expect(invalidTargetWalk.book_walk_impact_bps).toBeNull();
+    expect(invalidTargetWalk.mark_vs_mid_basis_bps).toBeNull();
+
+    // Mid-walk cumulative-USD overflow (each level finite individually, sum > Number.MAX_VALUE)
+    const overflowWalk = walkOrderBookForClose({
+      side: "long",
+      levels: [
+        [1e300, 1e8],
+        [9e299, 1e8],
+      ],
+      targetBaseSize: 2e8,
+      midPrice: 1.0005e300,
+      markPrice: 1.0005e300,
+      takerFeeRate: 0.00035,
+    });
+    expect(overflowWalk.coverage_status).toBe("UNAVAILABLE_ARITHMETIC_OVERFLOW");
+    expect(overflowWalk.half_spread_bps).toBeNull();
+    expect(overflowWalk.book_walk_impact_bps).toBeNull();
+    expect(overflowWalk.mark_vs_mid_basis_bps).toBeNull();
+  });
+
+  it("validates optional nullable mid in PhoenixOrderbookResponseSchema, propagates tick_size in PhoenixPerpsClient, and keeps outbound orderbook URLs bare", async () => {
+    // Schema mid tests (finite number, null, missing, passthrough preserved, invalid rejected)
+    const parsedNum = PhoenixOrderbookResponseSchema.parse({
+      slot: 100,
+      symbol: "SOL",
+      bids: [[99.9, 10]],
+      asks: [[100.1, 10]],
+      mid: 100,
+      extra_passthrough: "ok",
+    });
+    expect(parsedNum.mid).toBe(100);
+    expect((parsedNum as Record<string, unknown>).extra_passthrough).toBe("ok");
+
+    const parsedNull = PhoenixOrderbookResponseSchema.parse({
+      slot: 100,
+      symbol: "SOL",
+      bids: [],
+      asks: [],
+      mid: null,
+    });
+    expect(parsedNull.mid).toBeNull();
+
+    const parsedMissing = PhoenixOrderbookResponseSchema.parse({
+      slot: 100,
+      symbol: "SOL",
+      bids: [[99.9, 10]],
+      asks: [[100.1, 10]],
+    });
+    expect(parsedMissing.mid).toBeUndefined();
+
+    expect(() =>
+      PhoenixOrderbookResponseSchema.parse({
+        slot: 100,
+        symbol: "SOL",
+        bids: [],
+        asks: [],
+        mid: "100",
+      }),
+    ).toThrow();
+    expect(() =>
+      PhoenixOrderbookResponseSchema.parse({
+        slot: 100,
+        symbol: "SOL",
+        bids: [],
+        asks: [],
+        mid: Number.NaN,
+      }),
+    ).toThrow();
+
+    // Direct mapPhoenixMarketToListItem invalid tickSize tests (0, negative, NaN, Infinity)
+    const baseRawMarket = {
+      symbol: "TEST",
+      assetId: 7,
+      marketStatus: "active",
+      tickSize: 0.01,
+      baseLotsDecimals: 2,
+      takerFee: 0.00035,
+      makerFee: 0.00005,
+      leverageTiers: [{ maxLeverage: 10, maxSizeBaseLots: 1000 }],
+      riskFactors: {
+        maintenance: 50,
+        maintenanceBps: 5000,
+        backstop: 20,
+        backstopBps: 2000,
+        highRisk: 10,
+        highRiskBps: 1000,
+      },
+      fundingIntervalSeconds: 3600,
+      fundingPeriodSeconds: 28800,
+    };
+    expect(mapPhoenixMarketToListItem({ ...baseRawMarket, tickSize: 0.01 }).tick_size).toBe(0.01);
+    expect(mapPhoenixMarketToListItem({ ...baseRawMarket, tickSize: 0.00001 }).tick_size).toBe(0.00001);
+    expect(mapPhoenixMarketToListItem({ ...baseRawMarket, tickSize: 0 }).tick_size).toBeNull();
+    expect(mapPhoenixMarketToListItem({ ...baseRawMarket, tickSize: -0.01 }).tick_size).toBeNull();
+    expect(mapPhoenixMarketToListItem({ ...baseRawMarket, tickSize: Number.NaN }).tick_size).toBeNull();
+    expect(mapPhoenixMarketToListItem({ ...baseRawMarket, tickSize: Number.POSITIVE_INFINITY }).tick_size).toBeNull();
+
+    // PhoenixPerpsClient propagation & bare orderbook URL check (no ?include_splines)
+    const seenUrls: string[] = [];
+    const client = new PhoenixPerpsClient({
+      transport: async (url) => {
+        seenUrls.push(url.toString());
+        if (url.pathname === "/v1/view/exchange/markets") {
+          return {
+            status: 200,
+            headers: {},
+            bodyText: JSON.stringify([
+              { ...baseRawMarket, symbol: "SOL", tickSize: 0.01 },
+              { ...baseRawMarket, symbol: "JUP", tickSize: 0.00001, baseLotsDecimals: 0 },
+              { ...baseRawMarket, symbol: "ZERO_TICK", tickSize: 0 },
+            ]),
+          };
+        }
+        if (url.pathname === "/v1/view/orderbook/JUP") {
+          return {
+            status: 200,
+            headers: {},
+            bodyText: JSON.stringify({
+              slot: 500_000_010,
+              symbol: "JUP",
+              bids: [[0.18, 1000]],
+              asks: [[0.18001, 1000]],
+              mid: 0.180005,
+            }),
+          };
+        }
+        if (url.pathname === "/v1/market/JUP/mark-price") {
+          return {
+            status: 200,
+            headers: {},
+            bodyText: JSON.stringify({
+              slot: 500_000_010,
+              symbol: "JUP",
+              markPrice: { price: 0.180005, slot: 500_000_010 },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          bodyText: JSON.stringify({ symbol: "JUP", rates: [] }),
+        };
+      },
+    });
+
+    const listed = await client.listMarkets();
+    expect(listed.markets.find((m) => m.symbol === "SOL")?.tick_size).toBe(0.01);
+    expect(listed.markets.find((m) => m.symbol === "JUP")?.tick_size).toBe(0.00001);
+    expect(listed.markets.find((m) => m.symbol === "ZERO_TICK")?.tick_size).toBeNull();
+
+    const jupSnap = await client.getMarketSnapshot("JUP");
+    expect(jupSnap.market.tick_size).toBe(0.00001);
+    const obUrl = seenUrls.find((u) => u.includes("/v1/view/orderbook/JUP"));
+    expect(obUrl).toBe("https://perp-api.phoenix.trade/v1/view/orderbook/JUP");
+    expect(obUrl).not.toContain("include_splines");
+  });
+
+  it("detects uniform 1-tick price-level grids on a JUP-shaped 280-level book using full run-size SUM, avoids false positives, handles scale-safe BTC/meme tolerances, and never emits spline claims", () => {
+    // 1. JUP-shaped 280-level fixture:
+    // 8 irregular top levels (total 8,000 JUP) +
+    // 136 consecutive 0.00001-tick levels @ 2,211 JUP (300,696 JUP) +
+    // 136 consecutive 0.00001-tick levels @ 2,764 JUP (375,904 JUP)
+    // Total base = 684,600 JUP; qualifying sum = 676,600 JUP (98.8% — NOT 4,975 / 684,600 = 0.7%!)
+    const jupBids: [number, number][] = [
+      [0.18000, 1200],
+      [0.17998, 850],
+      [0.17995, 950],
+      [0.17991, 1100],
+      [0.17988, 700],
+      [0.17984, 1300],
+      [0.17980, 900],
+      [0.17975, 1000],
+    ];
+    for (let i = 0; i < 136; i += 1) {
+      jupBids.push([Number((0.17854 - i * 0.00001).toFixed(5)), 2211]);
+    }
+    for (let i = 0; i < 136; i += 1) {
+      jupBids.push([Number((0.17415 - i * 0.00001).toFixed(5)), 2764]);
+    }
+    expect(jupBids.length).toBe(280);
+
+    const jupSnap = buildM3Snapshot({
+      symbol: "JUP",
+      mark_price: 0.18005,
+      market: {
+        ...buildM3Snapshot().market,
+        symbol: "JUP",
+        name: "Jupiter",
+        tick_size: 0.00001,
+      },
+      bids: jupBids,
+      asks: [[0.1801, 50_000]],
+    });
+    const jupRes = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 10_000, leverage: 5 },
+      jupSnap,
+    );
+    const jupConc = jupRes.orderbook_concentration;
+    expect(jupConc.visible_levels_count).toBe(280);
+    expect(jupConc.uniform_tick_grid_status).toBe("EVALUATED");
+    expect(jupConc.uniform_tick_grid_detected).toBe(true);
+    expect(jupConc.uniform_tick_grid_share_pct).toBe(98.8);
+    expect(jupConc.largest_uniform_run_levels).toBe(136);
+    // Preserve enum compatibility & forbid SPLINE_CURVE_DOMINATED
+    expect(jupConc.classification).toBe("DISPERSED_BOOK");
+    expect(JSON.stringify(jupRes)).not.toContain("SPLINE_CURVE_DOMINATED");
+    expect(jupConc.rationale).toContain("Uniform 1-tick price-level grid detected");
+    expect(jupConc.rationale).toContain("independent maker");
+    // Concentration resilience dimension must NOT stay FAVORABLE
+    const concDim = jupRes.resilience_assessment.dimensions.find(
+      (d) => d.key === "book_concentration",
+    )!;
+    expect(concDim.status).toBe("ELEVATED_RISK");
+    expect(concDim.headline_value).toContain("Uniform 1-tick grid");
+    expect(
+      jupRes.resilience_assessment.main_risks.some((r) =>
+        r.includes("Uniform 1-tick price-level grid detected"),
+      ),
+    ).toBe(true);
+
+    // 2. False-positive controls
+    // 2a. 4-level run does NOT qualify (< 5)
+    const fourLevelRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      buildM3Snapshot({
+        bids: [
+          [99.95, 100],
+          [99.94, 100],
+          [99.93, 100],
+          [99.92, 100],
+        ],
+      }),
+    );
+    expect(fourLevelRes.orderbook_concentration.uniform_tick_grid_status).toBe("EVALUATED");
+    expect(fourLevelRes.orderbook_concentration.uniform_tick_grid_detected).toBe(false);
+    expect(fourLevelRes.orderbook_concentration.uniform_tick_grid_share_pct).toBe(0);
+    expect(fourLevelRes.orderbook_concentration.largest_uniform_run_levels).toBe(0);
+
+    // 2b. 2-tick spacing does NOT qualify
+    const twoTickRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      buildM3Snapshot({
+        bids: [
+          [99.96, 100],
+          [99.94, 100],
+          [99.92, 100],
+          [99.90, 100],
+          [99.88, 100],
+          [99.86, 100],
+        ],
+      }),
+    );
+    expect(twoTickRes.orderbook_concentration.uniform_tick_grid_detected).toBe(false);
+    expect(twoTickRes.orderbook_concentration.largest_uniform_run_levels).toBe(0);
+
+    // 2c. Cumulative size drift (each adjacent step < 1e-6, but exceeds 1e-6 vs original anchor by level 4)
+    const driftRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      buildM3Snapshot({
+        bids: [
+          [99.95, 1000.0],
+          [99.94, 1000.0005],
+          [99.93, 1000.0010],
+          [99.92, 1000.0015], // diff vs anchor 1000.0 = 0.0015 > 0.0010000015
+          [99.91, 1000.0020],
+          [99.90, 1000.0025],
+        ],
+      }),
+    );
+    expect(driftRes.orderbook_concentration.uniform_tick_grid_detected).toBe(false);
+    expect(driftRes.orderbook_concentration.largest_uniform_run_levels).toBe(0);
+
+    // 2d. 5 consecutive dust levels below 25% of total depth -> detected=false, largest_run=5
+    const dustRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      buildM3Snapshot({
+        bids: [
+          [99.95, 10_000],
+          [99.90, 10],
+          [99.89, 10],
+          [99.88, 10],
+          [99.87, 10],
+          [99.86, 10],
+        ],
+      }),
+    );
+    expect(dustRes.orderbook_concentration.uniform_tick_grid_status).toBe("EVALUATED");
+    expect(dustRes.orderbook_concentration.uniform_tick_grid_detected).toBe(false);
+    expect(dustRes.orderbook_concentration.uniform_tick_grid_share_pct).toBe(0.5);
+    expect(dustRes.orderbook_concentration.largest_uniform_run_levels).toBe(5);
+
+    // 3. Scale-safe tolerances: BTC-scale ($100,000, tickSize 0.01) & meme-scale ($1e-7, tickSize 1e-9, 2-tick spacing)
+    const btcRes = evaluatePerpsExitResilience(
+      { symbol: "BTC", side: "long", notional_usd: 100_000 },
+      buildM3Snapshot({
+        symbol: "BTC",
+        mark_price: 100_000.05,
+        market: { ...buildM3Snapshot().market, symbol: "BTC", tick_size: 0.01 },
+        bids: [
+          [100_000.00, 10],
+          [99_999.99, 10],
+          [99_999.98, 10],
+          [99_999.97, 10],
+          [99_999.96, 10],
+          [99_999.95, 10],
+        ],
+        asks: [[100_000.10, 10]],
+      }),
+    );
+    expect(btcRes.orderbook_concentration.uniform_tick_grid_status).toBe("EVALUATED");
+    expect(btcRes.orderbook_concentration.uniform_tick_grid_detected).toBe(true);
+    expect(btcRes.orderbook_concentration.uniform_tick_grid_share_pct).toBe(100);
+    expect(btcRes.orderbook_concentration.largest_uniform_run_levels).toBe(6);
+
+    const memeTwoTickRes = evaluatePerpsExitResilience(
+      { symbol: "MEME", side: "long", notional_usd: 100 },
+      buildM3Snapshot({
+        symbol: "MEME",
+        mark_price: 1e-7,
+        market: { ...buildM3Snapshot().market, symbol: "MEME", tick_size: 1e-9 },
+        bids: [
+          [9.8e-8, 1e9],
+          [9.6e-8, 1e9],
+          [9.4e-8, 1e9],
+          [9.2e-8, 1e9],
+          [9.0e-8, 1e9],
+          [8.8e-8, 1e9],
+        ],
+        asks: [[1.02e-7, 1e9]],
+      }),
+    );
+    expect(memeTwoTickRes.orderbook_concentration.uniform_tick_grid_status).toBe("EVALUATED");
+    expect(memeTwoTickRes.orderbook_concentration.uniform_tick_grid_detected).toBe(false);
+    expect(memeTwoTickRes.orderbook_concentration.largest_uniform_run_levels).toBe(0);
+
+    // 4. Duplicate-price aggregation runs BEFORE uniform-grid detection
+    const dupMergeRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      buildM3Snapshot({
+        bids: [
+          [99.95, 100],
+          [99.94, 40],
+          [99.94, 60], // merges to [99.94, 100] -> completes 5-level uniform run!
+          [99.93, 100],
+          [99.92, 100],
+          [99.91, 100],
+        ],
+      }),
+    );
+    expect(dupMergeRes.orderbook_concentration.visible_levels_count).toBe(5);
+    expect(dupMergeRes.orderbook_concentration.uniform_tick_grid_detected).toBe(true);
+    expect(dupMergeRes.orderbook_concentration.largest_uniform_run_levels).toBe(5);
+
+    // 5. Unavailable states: missing/zero/negative tick_size, UNAVAILABLE_PRECISION, UNAVAILABLE_NUMERIC_OVERFLOW
+    for (const badTick of [undefined, null, 0, -0.01, Number.NaN] as const) {
+      const missingRes = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 1_000 },
+        buildM3Snapshot({
+          market: { ...buildM3Snapshot().market, tick_size: badTick },
+        }),
+      );
+      expect(missingRes.orderbook_concentration.uniform_tick_grid_status).toBe(
+        "UNAVAILABLE_MISSING_TICK_SIZE",
+      );
+      expect(missingRes.orderbook_concentration.uniform_tick_grid_detected).toBeNull();
+      expect(missingRes.orderbook_concentration.uniform_tick_grid_share_pct).toBeNull();
+      expect(missingRes.orderbook_concentration.largest_uniform_run_levels).toBeNull();
+    }
+
+    const precFailRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      buildM3Snapshot({
+        mark_price: 1e16,
+        market: { ...buildM3Snapshot().market, tick_size: 0.01 },
+        bids: [
+          [1e16, 1],
+          [1e16 - 10, 1],
+        ],
+        asks: [[1e16 + 10, 1]],
+      }),
+    );
+    expect(precFailRes.orderbook_concentration.uniform_tick_grid_status).toBe(
+      "UNAVAILABLE_PRECISION",
+    );
+    expect(precFailRes.orderbook_concentration.uniform_tick_grid_detected).toBeNull();
+    expect(precFailRes.orderbook_concentration.uniform_tick_grid_share_pct).toBeNull();
+    expect(precFailRes.orderbook_concentration.largest_uniform_run_levels).toBeNull();
+
+    const baseOverflowRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      buildM3Snapshot({
+        mark_price: 1e-10,
+        bids: [
+          [1e-10, 1e308],
+          [0.9e-10, 1e308],
+        ],
+        asks: [[1.1e-10, 1e308]],
+      }),
+    );
+    expect(baseOverflowRes.orderbook_concentration.uniform_tick_grid_status).toBe(
+      "UNAVAILABLE_NUMERIC_OVERFLOW",
+    );
+    expect(baseOverflowRes.orderbook_concentration.uniform_tick_grid_detected).toBeNull();
+  });
+
+  it("computes illustrative single-position liquidation price across Mode A, Mode B (standard & piecewise positive-uPnL), boundaries, and SQLite v3 round-trip", () => {
+    const snap = buildM3Snapshot({ mark_price: 100 }); // MMR = 5% (10x, 5000 bps)
+
+    // Mode A: Long 5x, mark 100, MMR 5% => 100 * 0.8 / 0.95 = 84.210526
+    const modeALong = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(modeALong.single_position_illustrative_only).toBe(true);
+    expect(modeALong.status).toBe("ESTIMATED");
+    expect(modeALong.price).toBeCloseTo(84.210526, 5);
+    expect(modeALong.distance_from_mark_pct).toBe(15.79);
+    expect(modeALong.price!).toBeLessThan(100);
+    expect(modeALong.disclaimer).toContain("NOT Phoenix's official cross-margin liquidation price");
+
+    // Mode A: Short 5x, mark 100, MMR 5% => 100 * 1.2 / 1.05 = 114.285714
+    const modeAShort = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 100_000, leverage: 5 },
+      snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(modeAShort.status).toBe("ESTIMATED");
+    expect(modeAShort.price).toBeCloseTo(114.285714, 5);
+    expect(modeAShort.distance_from_mark_pct).toBe(14.29);
+    expect(modeAShort.price!).toBeGreaterThan(100);
+
+    // Mode A: default_1x Long => NO_POSITIVE_LIQUIDATION_PRICE; Short => 190.47619
+    const def1xLong = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000 },
+      snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(def1xLong.status).toBe("NO_POSITIVE_LIQUIDATION_PRICE");
+    expect(def1xLong.price).toBeNull();
+    expect(def1xLong.distance_from_mark_pct).toBeNull();
+
+    const def1xShort = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "short", notional_usd: 100_000 },
+      snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(def1xShort.status).toBe("ESTIMATED");
+    expect(def1xShort.price).toBeCloseTo(190.47619, 5);
+    expect(def1xShort.distance_from_mark_pct).toBe(90.48);
+
+    // Mode B: Already below illustrative MM at t=0 (entry=120, mark=100, collateral=20k -> E0=0 <= 5000)
+    const alreadyBelow = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 120,
+        collateral_usd: 20_000,
+      },
+      snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(alreadyBelow.status).toBe("ALREADY_BELOW_ILLUSTRATIVE_MM");
+    expect(alreadyBelow.price).toBeNull();
+
+    // Mode B: Over-collateralized Long => NO_POSITIVE_LIQUIDATION_PRICE
+    const overCollat = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 100,
+        collateral_usd: 150_000,
+      },
+      snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(overCollat.status).toBe("NO_POSITIVE_LIQUIDATION_PRICE");
+    expect(overCollat.price).toBeNull();
+
+    // Mode B: Standard/loss-region branch Long & Short + f=1 equivalence
+    const modeBStdLong = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 90,
+        collateral_usd: 10_000, // E0 = 10k + 10k = 20k -> matches Mode A 5x (84.210526)!
+      },
+      snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(modeBStdLong.status).toBe("ESTIMATED");
+    expect(modeBStdLong.price).toBeCloseTo(84.210526, 5);
+
+    const modeBStdShort = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "short",
+        notional_usd: 100_000,
+        entry_price: 110,
+        collateral_usd: 10_000, // E0 = 10k + 10k = 20k -> matches Mode A 5x (114.285714)!
+      },
+      snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(modeBStdShort.status).toBe("ESTIMATED");
+    expect(modeBStdShort.price).toBeCloseTo(114.285714, 5);
+
+    // Mode B: MANDATORY piecewise positive-uPnL Long (f=0.8, B_entry = 1000 - 2500 = -1500 < 0)
+    const upnl80Snap = buildM3Snapshot({
+      mark_price: 100,
+      risk_parameters: {
+        ...buildM3Snapshot().risk_parameters,
+        upnl_factor_bps: 8000, // f = 0.8
+      },
+    });
+    const posUpnlLong = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000, // Q = 1000
+        entry_price: 50,
+        collateral_usd: 1_000,
+      },
+      upnl80Snap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(posUpnlLong.status).toBe("ESTIMATED");
+    expect(posUpnlLong.price).toBe(52);
+    expect(posUpnlLong.distance_from_mark_pct).toBe(48);
+    // Independent residual check: E(52) === MM(52)
+    const longEqAtLiq = 1_000 + 0.8 * 1_000 * (posUpnlLong.price! - 50);
+    const longMmAtLiq = 0.05 * 1_000 * posUpnlLong.price!;
+    expect(Math.abs(longEqAtLiq - longMmAtLiq)).toBeLessThan(1e-6);
+
+    // Mode B: MANDATORY piecewise positive-uPnL Short (f=0.8, B_entry = 1000 - 5000 = -4000 < 0)
+    const upnl80ShortSnap = buildM3Snapshot({
+      mark_price: 50,
+      bids: [[49.95, 2000]],
+      asks: [[50.05, 2000]],
+      risk_parameters: {
+        ...buildM3Snapshot().risk_parameters,
+        upnl_factor_bps: 8000, // f = 0.8
+      },
+    });
+    const posUpnlShort = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "short",
+        notional_usd: 50_000, // Q = 1000
+        entry_price: 100,
+        collateral_usd: 1_000,
+      },
+      upnl80ShortSnap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(posUpnlShort.status).toBe("ESTIMATED");
+    expect(posUpnlShort.price).toBeCloseTo(95.294118, 5);
+    expect(posUpnlShort.distance_from_mark_pct).toBe(90.59);
+    const shortEqAtLiq = 1_000 + 0.8 * 1_000 * (100 - posUpnlShort.price!);
+    const shortMmAtLiq = 0.05 * 1_000 * posUpnlShort.price!;
+    expect(Math.abs(shortEqAtLiq - shortMmAtLiq)).toBeLessThan(0.01);
+
+    // Mode B: Long positive-uPnL with f <= m (f = 0.05 <= m = 0.05, B_entry < 0) -> already below MM
+    const fLeqMSnap = buildM3Snapshot({
+      mark_price: 100,
+      risk_parameters: {
+        ...buildM3Snapshot().risk_parameters,
+        upnl_factor_bps: 500, // f = 0.05 === m
+      },
+    });
+    const fLeqMRes = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 50,
+        collateral_usd: 1_000,
+      },
+      fLeqMSnap,
+    ).position.illustrative_single_position_liquidation_price;
+    expect(fLeqMRes.status).toBe("ALREADY_BELOW_ILLUSTRATIVE_MM");
+    expect(fLeqMRes.price).toBeNull();
+
+    // Unavailable fail-closed cases:
+    // 1. Invalid mark price
+    expect(
+      evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+        buildM3Snapshot({ mark_price: Number.NaN }),
+      ).position.illustrative_single_position_liquidation_price.status,
+    ).toBe("UNAVAILABLE");
+
+    // 2. Invalid upnl_factor_bps
+    expect(
+      evaluatePerpsExitResilience(
+        {
+          symbol: "SOL",
+          side: "long",
+          notional_usd: 10_000,
+          collateral_usd: 2_000,
+        },
+        buildM3Snapshot({
+          risk_parameters: {
+            ...buildM3Snapshot().risk_parameters,
+            upnl_factor_bps: 15_000,
+          },
+        }),
+      ).position.illustrative_single_position_liquidation_price.status,
+    ).toBe("UNAVAILABLE");
+
+    // 3. ABOVE_ALL_PUBLISHED_TIERS (never extrapolate)
+    expect(
+      evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+        buildM3Snapshot({
+          risk_parameters: {
+            ...buildM3Snapshot().risk_parameters,
+            leverage_tiers: [{ max_leverage: 10, max_size_base_lots: 100 }],
+          },
+        }),
+      ).position.illustrative_single_position_liquidation_price.status,
+    ).toBe("UNAVAILABLE");
+
+    // 4. Empty / missing tier metadata
+    expect(
+      evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+        buildM3Snapshot({
+          risk_parameters: {
+            ...buildM3Snapshot().risk_parameters,
+            leverage_tiers: [],
+          },
+        }),
+      ).position.illustrative_single_position_liquidation_price.status,
+    ).toBe("UNAVAILABLE");
+
+    // 5. Long with active-tier MMR >= 100% (max_leverage=0.5, maintenance=10000 bps -> m=2.0)
+    expect(
+      evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 2 },
+        buildM3Snapshot({
+          risk_parameters: {
+            ...buildM3Snapshot().risk_parameters,
+            maintenance_factor_bps: 10_000,
+            leverage_tiers: [{ max_leverage: 0.5, max_size_base_lots: 10_000_000 }],
+          },
+        }),
+      ).position.illustrative_single_position_liquidation_price.status,
+    ).toBe("UNAVAILABLE");
+
+    // 6. OI-cap and max-leverage breach disclosure while valid active tier MMR exists
+    const limitBreachRes = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 15 },
+      buildM3Snapshot({
+        risk_parameters: {
+          ...buildM3Snapshot().risk_parameters,
+          open_interest_cap_base_lots: 50_000, // 500 SOL < 1000 SOL
+          leverage_tiers: [{ max_leverage: 10, max_size_base_lots: 200_000 }],
+        },
+      }),
+    );
+    const lbLiq = limitBreachRes.position.illustrative_single_position_liquidation_price;
+    expect(limitBreachRes.position.market_limits.exceeds_market_oi_cap).toBe(true);
+    expect(limitBreachRes.position.market_limits.leverage_exceeds_market_max).toBe(true);
+    expect(lbLiq.status).toBe("ESTIMATED");
+    expect(lbLiq.methodology_note).toContain("market-wide open-interest cap");
+    expect(lbLiq.methodology_note).toContain("active tier maximum");
+
+    // 7. SQLite v3 round-trip compatibility for M3-A assessment
+    const tmpDir = mkdtempSync(join(tmpdir(), "exitiq-m3a-sqlite-"));
+    const dbPath = join(tmpDir, "m3a.sqlite");
+    const repo = new MvpAssessmentRepository(dbPath);
+    try {
+      const m3Full = evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+        snap,
+      );
+      const saved = repo.savePerpsAssessment(m3Full);
+      const loaded = repo.getPerpsAssessmentById(saved.saved_id);
+      expect(loaded).not.toBeNull();
+      expect(loaded!.assessment.exit_execution_estimate.half_spread_bps).toBe(5);
+      expect(loaded!.assessment.orderbook_concentration.uniform_tick_grid_status).toBe(
+        "EVALUATED",
+      );
+      expect(
+        loaded!.assessment.position.illustrative_single_position_liquidation_price.status,
+      ).toBe("ESTIMATED");
+      expect(
+        loaded!.assessment.position.illustrative_single_position_liquidation_price.price,
+      ).toBeCloseTo(84.210526, 5);
+    } finally {
+      repo.close();
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

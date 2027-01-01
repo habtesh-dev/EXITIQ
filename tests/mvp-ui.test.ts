@@ -4296,4 +4296,600 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     expect(await pReq3).toBe(false);
     expect(overviewCountEl.textContent).toBe("Markets unavailable");
   });
+
+  it("M3-B: renders 4-component cost attribution, spline-neutral uniform 1-tick grid analysis, and illustrative single-position liquidation price truthfully across all engine states", () => {
+    const indexHtml = readFileSync(
+      resolve(PROJECT_ROOT, "public/index.html"),
+      "utf-8",
+    );
+    const appSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/app.js"),
+      "utf-8",
+    );
+
+    // Static HTML boundary & non-claim checks
+    expect(indexHtml).toContain("four-component closing-cost attribution");
+    expect(indexHtml).toContain("illustrative single-position liquidation price approximation");
+    expect(indexHtml).not.toContain("SPLINE_CURVE_DOMINATED");
+    expect(indexHtml).not.toContain("include_splines");
+    expect(indexHtml).not.toContain("PhoenixSplineSchema");
+    expect(indexHtml).not.toContain("115 Markets");
+    expect(appSource).not.toContain("SPLINE_CURVE_DOMINATED");
+    expect(appSource).not.toContain("include_splines");
+    expect(appSource).not.toContain("PhoenixSplineSchema");
+
+    // Boot real production public/app.js in an isolated VM sandbox
+    const resultsViewEl = {
+      innerHTML: "",
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      addEventListener: () => {},
+    };
+    const makeEl = () => ({
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setAttribute: () => {},
+      getAttribute: () => null,
+      classList: {
+        add: () => {},
+        remove: () => {},
+        toggle: () => {},
+        contains: () => false,
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      style: {},
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      disabled: false,
+      dataset: {},
+    });
+    const elMap = new Map<string, ReturnType<typeof makeEl>>([
+      ["perps-results-view", resultsViewEl as unknown as ReturnType<typeof makeEl>],
+    ]);
+    const uiSandbox: Record<string, unknown> = {
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      EXITIQ_UI: dashboardUtils,
+      URLSearchParams,
+      URL,
+      console,
+      setTimeout,
+      clearTimeout,
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      navigator: { clipboard: { writeText: async () => {} } },
+      location: {
+        search: "",
+        pathname: "/",
+        href: "http://127.0.0.1:3000/",
+        origin: "http://127.0.0.1:3000",
+      },
+      history: { pushState: () => {}, replaceState: () => {} },
+      scrollTo: () => {},
+      addEventListener: () => {},
+      innerWidth: 1280,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({}),
+      }),
+      document: {
+        getElementById: (id: string) => {
+          let node = elMap.get(id);
+          if (!node) {
+            node = makeEl();
+            elMap.set(id, node);
+          }
+          return node;
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        activeElement: null,
+      },
+    };
+    uiSandbox.window = uiSandbox;
+    uiSandbox.globalThis = uiSandbox;
+    vm.runInNewContext(appSource, uiSandbox);
+
+    const perpsUi = uiSandbox.EXITIQ_PERPS_UI as Record<string, unknown>;
+    // Verify all existing + new M3-B exports exist on window.EXITIQ_PERPS_UI
+    for (const key of [
+      "perpsVerdictMeta",
+      "formatPerpsCoverageStatusLabel",
+      "formatPerpsCoverageKpiSub",
+      "formatPerpsSpreadBpsLabel",
+      "formatPerpsSpreadConditionLabel",
+      "formatPerpsTakerFeeInclusionText",
+      "buildPerpsPlainTextSummary",
+      "buildPerpsDepthLadderRowsHtml",
+      "buildPerpsSizeSensitivityRowsHtml",
+      "buildPerpsStressRowsHtml",
+      "formatPerpsTvStatusLineHtml",
+      "buildPerpsBookBalanceHtml",
+      "buildLiveOrderbookLadderHtml",
+      "renderPerpsCostAttributionHtml",
+      "renderUniformTickGridHtml",
+      "renderPerpsIllustrativeLiquidationHtml",
+      "renderOrderbookConcentrationHtml",
+      "renderPerpsSizeSensitivitySvg",
+      "renderPerpsComparisonPanel",
+      "isValidBrowserPerpsAssessment",
+      "isValidBrowserPerpsRecord",
+      "readValidBrowserPerpsRecords",
+      "saveCurrentPerpsSnapshot",
+      "openSavedPerpsAssessment",
+      "renderPerpsAssessment",
+      "loadPerpsMarkets",
+      "renderMarketsExplorerTable",
+      "switchView",
+      "buildPayloadFromAssessment",
+      "applyAssessmentInputsToForm",
+      "buildPerpsPayloadFromForm",
+      "applyStorageModeFromServer",
+      "getStorageMode",
+    ]) {
+      expect(typeof perpsUi[key]).toBe("function");
+    }
+
+    const renderCost = perpsUi.renderPerpsCostAttributionHtml as (
+      exec: unknown,
+      ctx: unknown,
+    ) => string;
+    const renderGrid = perpsUi.renderUniformTickGridHtml as (
+      conc: unknown,
+    ) => string;
+    const renderConc = perpsUi.renderOrderbookConcentrationHtml as (
+      conc: unknown,
+    ) => string;
+    const renderLiq = perpsUi.renderPerpsIllustrativeLiquidationHtml as (
+      pos: unknown,
+      ctx: unknown,
+      opts?: unknown,
+    ) => string;
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+    const buildPlain = perpsUi.buildPerpsPlainTextSummary as (
+      res: unknown,
+    ) => string;
+    const buildSensRows = perpsUi.buildPerpsSizeSensitivityRowsHtml as (
+      curve: unknown,
+      ctx: unknown,
+    ) => string;
+
+    const makeSnapshot = (
+      overrides: Partial<PerpsMarketSnapshot> = {},
+    ): PerpsMarketSnapshot => {
+      const base: PerpsMarketSnapshot = {
+        schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+        source: "PHOENIX_PERPS_PUBLIC_REST_API",
+        source_base_url: "https://perp-api.phoenix.trade",
+        read_only: true,
+        symbol: "SOL",
+        market: {
+          symbol: "SOL",
+          name: "Solana",
+          asset_class: "crypto",
+          market_status: "active",
+          max_leverage: 10,
+          taker_fee_bps: 3.5,
+          maker_fee_bps: 0.5,
+          maintenance_bps_of_initial: 5000,
+          funding_interval_seconds: 3600,
+          isolated_only: false,
+          tick_size: 0.01,
+          market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+          slot: 500_000_000,
+        },
+        mark_price: 100,
+        mark_price_slot: 500_000_001,
+        orderbook_slot: 500_000_001,
+        best_bid: 99.95,
+        best_ask: 100.05,
+        mid_price: 100,
+        spread_bps: 10,
+        book_integrity_status: "NORMAL",
+        bids: [
+          [99.95, 500],
+          [99.85, 1000],
+          [99.7, 2000],
+        ],
+        asks: [
+          [100.05, 500],
+          [100.15, 1000],
+          [100.3, 2000],
+        ],
+        total_bid_depth_usd: 349_225,
+        total_ask_depth_usd: 350_775,
+        bid_levels_count: 3,
+        ask_levels_count: 3,
+        funding: {
+          available: true,
+          latest_rate_pct_per_interval: "0.001",
+          annualized_rate_pct_est: "8.76",
+          latest_timestamp_utc: "2027-01-01T00:00:00.000Z",
+          interval_seconds: 3600,
+          sample_count: 1,
+          warning: null,
+        },
+        risk_parameters: {
+          max_leverage: 10,
+          initial_margin_rate_pct: 10,
+          maintenance_factor_bps: 5000,
+          implied_single_position_mmr_pct: 5,
+          risk_parameters_reason: "OK",
+          cancel_order_factor_bps: 7500,
+          backstop_factor_bps: 2000,
+          high_risk_factor_bps: 1000,
+          upnl_factor_bps: 10_000,
+          base_lots_decimals: 2,
+          open_interest_cap_base_lots: 10_000_000,
+          open_interest_cap_status: "VALID",
+          leverage_tiers: [
+            { max_leverage: 10, max_size_base_lots: 10_000_000 },
+          ],
+          taker_fee_rate: 0.00035,
+          maker_fee_rate: 0.00005,
+        },
+        data_freshness: {
+          fetched_at_utc: "2027-01-01T00:00:00.000Z",
+          age_seconds: 0,
+          freshness_status: "live",
+          from_cache: false,
+          upstream_warning: null,
+          endpoints_queried: [
+            "/v1/view/exchange/markets",
+            "/v1/view/orderbook/SOL",
+            "/v1/market/SOL/mark-price",
+            "/v1/funding/SOL/rates",
+          ],
+        },
+      };
+      return {
+        ...base,
+        ...overrides,
+        market: { ...base.market, ...(overrides.market ?? {}) },
+        risk_parameters: {
+          ...base.risk_parameters,
+          ...(overrides.risk_parameters ?? {}),
+        },
+      };
+    };
+
+    // ------------------------------------------------------------------
+    // 1. EXECUTION COST ATTRIBUTION UI
+    // ------------------------------------------------------------------
+    // 1a. Multi-level available (all 4 components + additive & effective totals)
+    const multiAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 150_000, leverage: 5 },
+      makeSnapshot({ mark_price: 100.1 }),
+    );
+    const multiCostHtml = renderCost(
+      multiAssess.exit_execution_estimate,
+      multiAssess.market_context,
+    );
+    expect(multiCostHtml).toContain('data-m3-section="cost-attribution"');
+    expect(multiCostHtml).toContain("FULL POSITION ESTIMATE");
+    expect(multiCostHtml).toContain("5.00 bps"); // half_spread_bps
+    expect(multiCostHtml).toContain(
+      `${multiAssess.exit_execution_estimate.book_walk_impact_bps!.toFixed(2)} bps`,
+    ); // book_walk_impact_bps (6.66 bps for 150k / 100.1 mark)
+    expect(multiCostHtml).toContain("3.50 bps"); // taker fee
+    expect(multiCostHtml).toContain("+9.98 bps"); // positive mark-vs-mid basis
+    expect(multiCostHtml).toContain("not order execution, routing, or a guaranteed fill");
+
+    // 1b. Genuine zero rendering (single-level fill: book_walk = 0.00 bps, mark==mid basis = 0.00 bps)
+    const singleZeroAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      makeSnapshot({ mark_price: 100 }),
+    );
+    expect(singleZeroAssess.exit_execution_estimate.book_walk_impact_bps).toBe(0);
+    expect(singleZeroAssess.exit_execution_estimate.mark_vs_mid_basis_bps).toBe(0);
+    const singleZeroHtml = renderCost(
+      singleZeroAssess.exit_execution_estimate,
+      singleZeroAssess.market_context,
+    );
+    expect(singleZeroHtml).toMatch(/data-m3-cost="book-walk"[\s\S]*?<strong>0\.00 bps<\/strong>/);
+    expect(singleZeroHtml).toMatch(/data-m3-cost="mark-mid-basis"[\s\S]*?<strong>0\.00 bps<\/strong>/);
+
+    // 1c. Unavailable / null components (crossed book) -> NEVER fabricated 0.00 bps
+    const crossedAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 10_000, leverage: 5 },
+      makeSnapshot({ bids: [[100.1, 1000]], asks: [[100.0, 1000]] }),
+    );
+    const crossedCostHtml = renderCost(
+      crossedAssess.exit_execution_estimate,
+      crossedAssess.market_context,
+    );
+    expect(crossedCostHtml).toMatch(/data-m3-cost="half-spread"[\s\S]*?<strong>Unavailable<\/strong>/);
+    expect(crossedCostHtml).toMatch(/data-m3-cost="book-walk"[\s\S]*?<strong>Unavailable<\/strong>/);
+    expect(crossedCostHtml).toMatch(/data-m3-cost="mark-mid-basis"[\s\S]*?<strong>Unavailable<\/strong>/);
+    expect(crossedCostHtml).toMatch(/data-m3-cost="total-additive"[\s\S]*?<strong>Unavailable<\/strong>/);
+    expect(crossedCostHtml).toMatch(/data-m3-cost="total-effective"[\s\S]*?<strong>Unavailable<\/strong>/);
+    expect(crossedCostHtml).toContain("CROSSED_OR_LOCKED");
+
+    // 1d. Partial fill disclosure + exhausted sensitivity badge
+    const partialAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 500_000, leverage: 5 },
+      makeSnapshot({
+        bids: [
+          [99.95, 1000],
+          [99.5, 1000],
+        ],
+        asks: [[100.05, 1000]],
+      }),
+    );
+    const partialCostHtml = renderCost(
+      partialAssess.exit_execution_estimate,
+      partialAssess.market_context,
+    );
+    expect(partialCostHtml).toContain("FILLED SLICE ONLY");
+    expect(partialCostHtml).toContain("filled slice only");
+    expect(partialCostHtml).toContain("unfilled tail is excluded");
+    const sensRowsHtml = buildSensRows(
+      partialAssess.size_sensitivity_curve,
+      partialAssess.market_context,
+    );
+    expect(sensRowsHtml).toContain("Book exhausted · filled slice only");
+
+    // ------------------------------------------------------------------
+    // 2. LIQUIDITY-STRUCTURE (UNIFORM 1-TICK GRID) UI
+    // ------------------------------------------------------------------
+    // 2a. Detected (JUP-shaped 280-level fixture through real engine)
+    const jupBids: [number, number][] = [
+      [0.18, 1200],
+      [0.17998, 850],
+      [0.17995, 950],
+      [0.17991, 1100],
+      [0.17988, 700],
+      [0.17984, 1300],
+      [0.1798, 900],
+      [0.17975, 1000],
+    ];
+    for (let i = 0; i < 136; i += 1) {
+      jupBids.push([Number((0.17854 - i * 0.00001).toFixed(5)), 2211]);
+    }
+    for (let i = 0; i < 136; i += 1) {
+      jupBids.push([Number((0.17415 - i * 0.00001).toFixed(5)), 2764]);
+    }
+    const jupAssess = evaluatePerpsExitResilience(
+      { symbol: "JUP", side: "long", notional_usd: 10_000, leverage: 5 },
+      makeSnapshot({
+        symbol: "JUP",
+        mark_price: 0.18005,
+        market: {
+          ...makeSnapshot().market,
+          symbol: "JUP",
+          name: "Jupiter",
+          tick_size: 0.00001,
+        },
+        bids: jupBids,
+        asks: [[0.1801, 50_000]],
+      }),
+    );
+    const jupConcHtml = renderConc(jupAssess.orderbook_concentration);
+    expect(jupConcHtml).toContain("UNIFORM 1-TICK GRID DETECTED");
+    expect(jupConcHtml).toContain("98.8%");
+    expect(jupConcHtml).toContain("136 levels");
+    expect(jupConcHtml).toContain("cannot establish FIFO vs. spline attribution");
+    expect(jupConcHtml).not.toContain("SPLINE_CURVE_DOMINATED");
+
+    // 2b. Not detected + engine boolean governs threshold even when display rounds to 25.0%
+    const borderlineAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      makeSnapshot({
+        bids: [
+          [99.95, 1000],
+          [99.9, 66.65],
+          [99.89, 66.65],
+          [99.88, 66.65],
+          [99.87, 66.65],
+          [99.86, 66.65],
+        ],
+      }),
+    );
+    expect(borderlineAssess.orderbook_concentration.uniform_tick_grid_share_pct).toBe(25);
+    expect(borderlineAssess.orderbook_concentration.uniform_tick_grid_detected).toBe(false);
+    const borderlineHtml = renderGrid(borderlineAssess.orderbook_concentration);
+    expect(borderlineHtml).toContain("NO UNIFORM 1-TICK GRID DETECTED");
+    expect(borderlineHtml).toContain("25.0%");
+    expect(borderlineHtml).toContain("5 levels");
+
+    // 2c. Missing tick size -> Unavailable (never 0% or 0 levels)
+    const missingTickAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      makeSnapshot({
+        market: { ...makeSnapshot().market, tick_size: null },
+      }),
+    );
+    const missingTickHtml = renderGrid(missingTickAssess.orderbook_concentration);
+    expect(missingTickHtml).toContain("UNAVAILABLE (MISSING TICK SIZE)");
+    expect(missingTickHtml).toMatch(/data-m3-grid-share>Unavailable</);
+    expect(missingTickHtml).toMatch(/data-m3-grid-run>Unavailable</);
+
+    // 2d. Precision unavailable -> Unavailable
+    const precAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 1_000 },
+      makeSnapshot({
+        mark_price: 1e16,
+        market: { ...makeSnapshot().market, tick_size: 0.01 },
+        bids: [
+          [1e16, 1],
+          [1e16 - 10, 1],
+        ],
+        asks: [[1e16 + 10, 1]],
+      }),
+    );
+    const precHtml = renderGrid(precAssess.orderbook_concentration);
+    expect(precHtml).toContain("UNAVAILABLE (PRECISION LIMIT)");
+    expect(precHtml).toMatch(/data-m3-grid-share>Unavailable</);
+    expect(precHtml).toMatch(/data-m3-grid-run>Unavailable</);
+
+    // 2e. Numeric overflow & legacy missing fields -> Unavailable (never 0)
+    const overflowConcHtml = renderGrid({
+      uniform_tick_grid_status: "UNAVAILABLE_NUMERIC_OVERFLOW",
+      uniform_tick_grid_detected: null,
+      uniform_tick_grid_share_pct: null,
+      largest_uniform_run_levels: null,
+    });
+    expect(overflowConcHtml).toContain("UNAVAILABLE (NUMERIC OVERFLOW)");
+    expect(overflowConcHtml).toMatch(/data-m3-grid-share>Unavailable</);
+    expect(overflowConcHtml).toMatch(/data-m3-grid-run>Unavailable</);
+
+    const legacyGridHtml = renderGrid({});
+    expect(legacyGridHtml).toContain("NOT RECORDED (LEGACY SNAPSHOT)");
+    expect(legacyGridHtml).toMatch(/data-m3-grid-share>Unavailable</);
+
+    // ------------------------------------------------------------------
+    // 3. ILLUSTRATIVE SINGLE-POSITION LIQUIDATION UI
+    // ------------------------------------------------------------------
+    // 3a. Mode A valid estimate (Long 5x => $84.2105 / 15.79% below current mark)
+    const modeALiqHtml = renderLiq(
+      singleZeroAssess.position,
+      singleZeroAssess.market_context,
+    );
+    expect(modeALiqHtml).toContain("ILLUSTRATIVE ESTIMATE");
+    expect(modeALiqHtml).toContain("$84.21");
+    expect(modeALiqHtml).toContain("15.79% below current mark");
+    expect(modeALiqHtml).toContain("Current Effective Leverage");
+    expect(modeALiqHtml).toContain("5.00% MMR");
+    expect(modeALiqHtml).toContain("NOT Phoenix&#39;s official liquidation price");
+    expect(modeALiqHtml).toContain("unified cross-margin positions");
+
+    // 3b. Mode B explicit collateral standard estimate
+    const modeBStdAssess = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "short",
+        notional_usd: 100_000,
+        entry_price: 110,
+        collateral_usd: 10_000,
+      },
+      makeSnapshot({ mark_price: 100 }),
+    );
+    const modeBStdHtml = renderLiq(
+      modeBStdAssess.position,
+      modeBStdAssess.market_context,
+    );
+    expect(modeBStdHtml).toContain("ILLUSTRATIVE ESTIMATE");
+    expect(modeBStdHtml).toContain("$114.286");
+    expect(modeBStdHtml).toContain("14.29% above current mark");
+    expect(modeBStdHtml).toContain("Explicit Deposited USDC Collateral");
+
+    // 3c. Mode B piecewise positive-uPnL estimate (f = 0.8 -> exact $52.00)
+    const posUpnlAssess = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 50,
+        collateral_usd: 1_000,
+      },
+      makeSnapshot({
+        mark_price: 100,
+        risk_parameters: {
+          ...makeSnapshot().risk_parameters,
+          upnl_factor_bps: 8000,
+        },
+      }),
+    );
+    const posUpnlHtml = renderLiq(
+      posUpnlAssess.position,
+      posUpnlAssess.market_context,
+    );
+    expect(posUpnlHtml).toContain("ILLUSTRATIVE ESTIMATE");
+    expect(posUpnlHtml).toContain("$52.00");
+    expect(posUpnlHtml).toContain("48.00% below current mark");
+    expect(posUpnlHtml).toContain("positive-uPnL discounted branch");
+
+    // 3d. NO_POSITIVE_LIQUIDATION_PRICE (default_1x Long) -> no fabricated price
+    const noPosAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000 },
+      makeSnapshot({ mark_price: 100 }),
+    );
+    const noPosHtml = renderLiq(noPosAssess.position, noPosAssess.market_context);
+    expect(noPosHtml).toContain("NO POSITIVE LIQUIDATION PRICE");
+    expect(noPosHtml).toContain("None (≤ $0)");
+    expect(noPosHtml).toMatch(/data-m3-liq-distance>Unavailable</);
+
+    // 3e. ALREADY_BELOW_ILLUSTRATIVE_MM -> no fabricated price
+    const belowMmAssess = evaluatePerpsExitResilience(
+      {
+        symbol: "SOL",
+        side: "long",
+        notional_usd: 100_000,
+        entry_price: 120,
+        collateral_usd: 20_000,
+      },
+      makeSnapshot({ mark_price: 100 }),
+    );
+    const belowMmHtml = renderLiq(
+      belowMmAssess.position,
+      belowMmAssess.market_context,
+    );
+    expect(belowMmHtml).toContain("ALREADY AT / BELOW ILLUSTRATIVE MM");
+    expect(belowMmHtml).toContain("Unavailable (Breached at t=0)");
+    expect(belowMmHtml).toMatch(/data-m3-liq-distance>Unavailable</);
+
+    // 3f. UNAVAILABLE (ABOVE_ALL_PUBLISHED_TIERS) + limit tags + malformed ESTIMATED with null price fails closed
+    const aboveTiersAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      makeSnapshot({
+        risk_parameters: {
+          ...makeSnapshot().risk_parameters,
+          open_interest_cap_base_lots: 100,
+          leverage_tiers: [{ max_leverage: 10, max_size_base_lots: 100 }],
+        },
+      }),
+    );
+    const aboveTiersHtml = renderLiq(
+      aboveTiersAssess.position,
+      aboveTiersAssess.market_context,
+    );
+    expect(aboveTiersHtml).toContain("Above All Published Tiers");
+    expect(aboveTiersHtml).toContain("Exceeds Market-Wide OI Cap");
+    expect(aboveTiersHtml).toMatch(/data-m3-liq-price>Unavailable</);
+    expect(aboveTiersHtml).toMatch(/data-m3-liq-status>UNAVAILABLE</);
+
+    const malformedLiqHtml = renderLiq(
+      {
+        side: "long",
+        collateral_input_mode: "leverage",
+        illustrative_single_position_liquidation_price: {
+          single_position_illustrative_only: true,
+          status: "ESTIMATED",
+          price: null,
+          distance_from_mark_pct: null,
+          methodology_note: '<img src=x onerror=alert(1)>',
+        },
+      },
+      {},
+    );
+    expect(malformedLiqHtml).toMatch(/data-m3-liq-price>Unavailable</);
+    expect(malformedLiqHtml).toMatch(/data-m3-liq-status>UNAVAILABLE</);
+    expect(malformedLiqHtml).not.toContain("<img");
+    expect(malformedLiqHtml).toContain("&lt;img src=x onerror=alert(1)&gt;");
+
+    // ------------------------------------------------------------------
+    // 4. FULL PRODUCTION RENDERING & PLAIN-TEXT SUMMARY INTEGRATION
+    // ------------------------------------------------------------------
+    renderFull(multiAssess);
+    expect(resultsViewEl.innerHTML).toContain('data-m3-section="cost-attribution"');
+    expect(resultsViewEl.innerHTML).toContain('data-m3-section="illustrative-liquidation"');
+    // Existing M1-B headline KPI remains intact
+    expect(resultsViewEl.innerHTML).toContain("Est. Cost to Close");
+    expect(resultsViewEl.innerHTML).toContain(
+      `${multiAssess.exit_execution_estimate.total_estimated_exit_friction_bps!.toFixed(2)} bps`,
+    );
+
+    const plainText = buildPlain(jupAssess);
+    expect(plainText).toContain("Cost Attribution: Half-Spread");
+    expect(plainText).toContain("Uniform 1-Tick Grid: DETECTED (98.8%, max run 136)");
+    expect(plainText).toContain("Illustrative Single-Position Liq. Price:");
+    expect(plainText).toContain("NOT official Phoenix cross-margin liquidation price");
+  });
 });

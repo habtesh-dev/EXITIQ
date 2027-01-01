@@ -296,6 +296,8 @@ export function mapPhoenixMarketToListItem(m: PhoenixMarket): PerpsMarketListIte
     maintenance_bps_of_initial: m.riskFactors.maintenanceBps,
     funding_interval_seconds: m.fundingIntervalSeconds,
     isolated_only: m.isolatedOnly === true,
+    tick_size:
+      Number.isFinite(m.tickSize) && m.tickSize > 0 ? m.tickSize : null,
     market_pubkey: m.marketPubkey ?? null,
     slot: m.statsSnapshot?.slot ?? null,
   };

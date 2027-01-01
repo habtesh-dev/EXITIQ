@@ -20,11 +20,13 @@ import {
   type PerpsCoverageTrustStatus,
   type PerpsDiscardedCountStatus,
   type PerpsExitAssessmentRequest,
+  type PerpsIllustrativeLiquidationPriceStatus,
   type PerpsLeverageTier,
   type PerpsMarketSnapshot,
   type PerpsMeasurementReasonCode,
   type PerpsOpenInterestCapStatus,
   type PerpsTierSelectionStatus,
+  type PerpsUniformTickGridStatus,
   type PhoenixOrderbookLevel,
 } from "./phoenix.schema.js";
 
@@ -1130,10 +1132,16 @@ export interface BookWalkResult {
   estimated_close_notional_usd: number | null;
   unfilled_notional_usd_at_mark: number | null;
   price_impact_vs_best_bps: number | null;
+  /** Half-spread versus midpoint (`sigma * (mid - best) / mid * 10_000`), or `null` when unavailable/untrusted. */
+  half_spread_bps: number | null;
+  /** Book-walk price impact versus midpoint (`sigma * (best - vwap) / mid * 10_000`), or `null` when unavailable/untrusted. */
+  book_walk_impact_bps: number | null;
   close_cost_vs_mid_bps: number | null;
   close_cost_vs_mid_usd: number | null;
   close_cost_vs_mark_bps: number | null;
   close_cost_vs_mark_usd: number | null;
+  /** Signed mark-vs-mid basis (`rawCloseCostVsMarkBps - rawCloseCostVsMidBps`), or `null` when either input is unavailable/non-finite. */
+  mark_vs_mid_basis_bps: number | null;
   estimated_taker_fee_bps: number | null;
   estimated_taker_fee_usd: number | null;
   total_estimated_exit_friction_bps: number | null;
@@ -1166,6 +1174,14 @@ export interface OrderbookConcentrationMetrics {
   top_5_levels_share_pct: number | null;
   position_share_of_visible_book_pct: number | null;
   is_sanitized_subset: boolean;
+  /** Evaluation status for the observable uniform 1-tick price-level grid detector. */
+  uniform_tick_grid_status: PerpsUniformTickGridStatus;
+  /** `true` iff qualifying (>=5-level) consecutive 1-tick uniform-size runs cover >=25% of visible closing base depth; `false` when evaluated below threshold; `null` when unavailable. */
+  uniform_tick_grid_detected: boolean | null;
+  /** Percentage of visible closing base depth inside qualifying (>=5-level) consecutive 1-tick uniform-size runs, or `null` when unavailable. */
+  uniform_tick_grid_share_pct: number | null;
+  /** Maximum level count among qualifying (>=5-level) uniform 1-tick runs (`0` if none qualify), or `null` when unavailable. */
+  largest_uniform_run_levels: number | null;
   classification:
     | "THIN_BOOK"
     | "HIGH_TOP_LEVEL_CONCENTRATION"
@@ -1208,6 +1224,17 @@ export interface BaselineIllustrativeMaintenanceMargin {
     | "NEAR_ILLUSTRATIVE_MM"
     | "BELOW_ILLUSTRATIVE_MM"
     | "UNAVAILABLE";
+}
+
+export interface IllustrativeSinglePositionLiquidationPrice {
+  single_position_illustrative_only: true;
+  status: PerpsIllustrativeLiquidationPriceStatus;
+  price: number | null;
+  distance_from_mark_pct: number | null;
+  collateral_input_mode: PerpsCollateralInputMode;
+  active_tier_mmr_pct: number | null;
+  methodology_note: string;
+  disclaimer: string;
 }
 
 export interface PerpsMarketLimitsAssessment {
@@ -1347,6 +1374,8 @@ export interface PerpsExitAssessmentResult {
     current_unrealized_pnl_usd: number | null;
     /** Mandatory zero-shock (`t=0`) illustrative single-position maintenance-margin validation. */
     baseline_illustrative_mm: BaselineIllustrativeMaintenanceMargin;
+    /** Illustrative single-position isolated liquidation price (M-1; NOT official Phoenix cross-margin liquidation price). */
+    illustrative_single_position_liquidation_price: IllustrativeSinglePositionLiquidationPrice;
     /** Market-wide OI cap, dynamic multi-tier leverage lookup, and active-tier MMR evaluation (M-7b). */
     market_limits: PerpsMarketLimitsAssessment;
   };
@@ -1502,10 +1531,13 @@ function walkNormalizedOrderBook(params: {
       estimated_close_notional_usd: null,
       unfilled_notional_usd_at_mark: null,
       price_impact_vs_best_bps: null,
+      half_spread_bps: null,
+      book_walk_impact_bps: null,
       close_cost_vs_mid_bps: null,
       close_cost_vs_mid_usd: null,
       close_cost_vs_mark_bps: null,
       close_cost_vs_mark_usd: null,
+      mark_vs_mid_basis_bps: null,
       estimated_taker_fee_bps: takerFeeBps,
       estimated_taker_fee_usd: null,
       total_estimated_exit_friction_bps: null,
@@ -1571,10 +1603,13 @@ function walkNormalizedOrderBook(params: {
       estimated_close_notional_usd: null,
       unfilled_notional_usd_at_mark: null,
       price_impact_vs_best_bps: null,
+      half_spread_bps: null,
+      book_walk_impact_bps: null,
       close_cost_vs_mid_bps: null,
       close_cost_vs_mid_usd: null,
       close_cost_vs_mark_bps: null,
       close_cost_vs_mark_usd: null,
+      mark_vs_mid_basis_bps: null,
       estimated_taker_fee_bps: takerFeeBps,
       estimated_taker_fee_usd: null,
       total_estimated_exit_friction_bps: null,
@@ -1629,7 +1664,7 @@ function walkNormalizedOrderBook(params: {
   const vwap = rawVwap !== null && Number.isFinite(rawVwap) ? rawVwap : null;
 
   // Positive bps here always represents ADVERSE closing cost relative to benchmark.
-  const adverseBps = (
+  const rawAdverseBps = (
     execPrice: number | null,
     refPrice: number | null,
   ): number | null => {
@@ -1647,12 +1682,76 @@ function walkNormalizedOrderBook(params: {
     if (!Number.isFinite(diff)) return null;
     const ratio = diff / refPrice;
     if (!Number.isFinite(ratio)) return null;
-    return roundTo(ratio * 10_000, 2);
+    const bps = ratio * 10_000;
+    return Number.isFinite(bps) ? bps : null;
   };
 
-  const impactVsBestBps = adverseBps(vwap, bestPrice);
-  const costVsMidBps = adverseBps(vwap, effectiveMid);
-  const costVsMarkBps = adverseBps(vwap, validMarkInput);
+  const rawImpactVsBestBps = rawAdverseBps(vwap, bestPrice);
+  const rawCostVsMidBps = rawAdverseBps(vwap, effectiveMid);
+  const rawCostVsMarkBps = rawAdverseBps(vwap, validMarkInput);
+
+  const impactVsBestBps =
+    rawImpactVsBestBps !== null ? roundTo(rawImpactVsBestBps, 2) : null;
+  const costVsMidBps =
+    rawCostVsMidBps !== null ? roundTo(rawCostVsMidBps, 2) : null;
+  const costVsMarkBps =
+    rawCostVsMarkBps !== null ? roundTo(rawCostVsMarkBps, 2) : null;
+
+  // M3: Four-component execution cost attribution (computed ONLY when book
+  // state and required inputs are valid; never fabricates 0 when unavailable).
+  const halfSpreadBps = (() => {
+    if (
+      resolvedIntegrity !== "NORMAL" ||
+      filledBase <= 0 ||
+      effectiveMid === null ||
+      bestPrice === null ||
+      vwap === null
+    ) {
+      return null;
+    }
+    const diff =
+      side === "long" ? effectiveMid - bestPrice : bestPrice - effectiveMid;
+    if (!Number.isFinite(diff) || diff < 0) return null;
+    const ratio = diff / effectiveMid;
+    if (!Number.isFinite(ratio)) return null;
+    const bps = ratio * 10_000;
+    return Number.isFinite(bps) ? roundTo(bps, 2) : null;
+  })();
+
+  const bookWalkImpactBps = (() => {
+    if (
+      resolvedIntegrity !== "NORMAL" ||
+      filledBase <= 0 ||
+      effectiveMid === null ||
+      bestPrice === null ||
+      vwap === null
+    ) {
+      return null;
+    }
+    if (levelsConsumed === 1) {
+      return 0;
+    }
+    const diff = side === "long" ? bestPrice - vwap : vwap - bestPrice;
+    if (!Number.isFinite(diff)) return null;
+    const ratio = diff / effectiveMid;
+    if (!Number.isFinite(ratio)) return null;
+    const bps = ratio * 10_000;
+    return Number.isFinite(bps) ? roundTo(bps, 2) : null;
+  })();
+
+  const markVsMidBasisBps = (() => {
+    if (
+      resolvedIntegrity !== "NORMAL" ||
+      rawCostVsMarkBps === null ||
+      rawCostVsMidBps === null ||
+      costVsMarkBps === null ||
+      costVsMidBps === null
+    ) {
+      return null;
+    }
+    const rawDiff = rawCostVsMarkBps - rawCostVsMidBps;
+    return Number.isFinite(rawDiff) ? roundTo(rawDiff, 2) : null;
+  })();
 
   const refMidNotional =
     effectiveMid !== null && filledBase > 0 ? filledBase * effectiveMid : null;
@@ -1757,10 +1856,13 @@ function walkNormalizedOrderBook(params: {
     estimated_close_notional_usd: roundTo(filledUsd, 2),
     unfilled_notional_usd_at_mark: unfilledNotionalAtMark,
     price_impact_vs_best_bps: impactVsBestBps,
+    half_spread_bps: halfSpreadBps,
+    book_walk_impact_bps: bookWalkImpactBps,
     close_cost_vs_mid_bps: costVsMidBps,
     close_cost_vs_mid_usd: costVsMidUsd,
     close_cost_vs_mark_bps: costVsMarkBps,
     close_cost_vs_mark_usd: costVsMarkUsd,
+    mark_vs_mid_basis_bps: markVsMidBasisBps,
     estimated_taker_fee_bps: takerFeeBps,
     estimated_taker_fee_usd: takerFeeUsd,
     total_estimated_exit_friction_bps: totalFrictionBps,
@@ -1859,12 +1961,176 @@ function computeDepthLadderFromNormalized(params: {
   });
 }
 
+interface UniformTickGridResult {
+  status: PerpsUniformTickGridStatus;
+  detected: boolean | null;
+  share_pct: number | null;
+  largest_run_levels: number | null;
+}
+
+/**
+ * Detects observable contiguous runs of >= 5 consecutive 1-tick price levels
+ * with uniform lot size (within 1e-6 relative tolerance of each run's original
+ * anchor size) on already-normalized, deduplicated, strictly monotonic levels.
+ *
+ * - Sums ALL level sizes inside every qualifying run (`runLen >= 5`).
+ * - Uses scale-safe relative + ULP tick tolerance (`max(1e-9 * tickSize, 64 * EPSILON * pMax)`),
+ *   failing closed (`UNAVAILABLE_PRECISION`) when `tau >= 0.25 * tickSize`.
+ * - Returns `null` metrics whenever `tickSize` is missing/invalid, precision is
+ *   insufficient, or cumulative base arithmetic overflows.
+ */
+function detectUniformTickGrid(
+  levels: readonly PhoenixOrderbookLevel[],
+  tickSize: number | null | undefined,
+  totalBaseAccum: number,
+  totalBaseOverflowed: boolean,
+): UniformTickGridResult {
+  if (totalBaseOverflowed) {
+    return {
+      status: "UNAVAILABLE_NUMERIC_OVERFLOW",
+      detected: null,
+      share_pct: null,
+      largest_run_levels: null,
+    };
+  }
+  if (
+    typeof tickSize !== "number" ||
+    !Number.isFinite(tickSize) ||
+    tickSize <= 0
+  ) {
+    return {
+      status: "UNAVAILABLE_MISSING_TICK_SIZE",
+      detected: null,
+      share_pct: null,
+      largest_run_levels: null,
+    };
+  }
+  if (levels.length === 0 || !Number.isFinite(totalBaseAccum) || totalBaseAccum <= 0) {
+    return {
+      status: "EVALUATED",
+      detected: false,
+      share_pct: 0,
+      largest_run_levels: 0,
+    };
+  }
+
+  let anchorSize = levels[0]![1];
+  let runLen = 1;
+  let runBase = anchorSize;
+  let qualifyingBase = 0;
+  let largestRun = 0;
+
+  const commitRun = (): boolean => {
+    if (runLen >= 5) {
+      const nextQualifying = qualifyingBase + runBase;
+      if (!Number.isFinite(nextQualifying)) {
+        return false;
+      }
+      qualifyingBase = nextQualifying;
+      if (runLen > largestRun) {
+        largestRun = runLen;
+      }
+    }
+    return true;
+  };
+
+  for (let i = 1; i < levels.length; i += 1) {
+    const pPrev = levels[i - 1]![0];
+    const pCurr = levels[i]![0];
+    const sCurr = levels[i]![1];
+
+    const dp = Math.abs(pCurr - pPrev);
+    const pMax = Math.max(pPrev, pCurr);
+    const tau = Math.max(1e-9 * tickSize, 64 * Number.EPSILON * pMax);
+
+    if (
+      !Number.isFinite(dp) ||
+      !Number.isFinite(tau) ||
+      tau >= 0.25 * tickSize
+    ) {
+      return {
+        status: "UNAVAILABLE_PRECISION",
+        detected: null,
+        share_pct: null,
+        largest_run_levels: null,
+      };
+    }
+
+    const isOneTick = Math.abs(dp - tickSize) <= tau;
+    const sizeTol = 1e-6 * Math.max(sCurr, anchorSize);
+    const isUniformSize =
+      Number.isFinite(sizeTol) && Math.abs(sCurr - anchorSize) <= sizeTol;
+
+    if (isOneTick && isUniformSize) {
+      const nextRunBase = runBase + sCurr;
+      if (!Number.isFinite(nextRunBase)) {
+        return {
+          status: "UNAVAILABLE_NUMERIC_OVERFLOW",
+          detected: null,
+          share_pct: null,
+          largest_run_levels: null,
+        };
+      }
+      runBase = nextRunBase;
+      runLen += 1;
+    } else {
+      if (!commitRun()) {
+        return {
+          status: "UNAVAILABLE_NUMERIC_OVERFLOW",
+          detected: null,
+          share_pct: null,
+          largest_run_levels: null,
+        };
+      }
+      anchorSize = sCurr;
+      runLen = 1;
+      runBase = sCurr;
+    }
+  }
+
+  if (!commitRun()) {
+    return {
+      status: "UNAVAILABLE_NUMERIC_OVERFLOW",
+      detected: null,
+      share_pct: null,
+      largest_run_levels: null,
+    };
+  }
+
+  const rawRatio = qualifyingBase / totalBaseAccum;
+  if (!Number.isFinite(rawRatio)) {
+    return {
+      status: "UNAVAILABLE_NUMERIC_OVERFLOW",
+      detected: null,
+      share_pct: null,
+      largest_run_levels: null,
+    };
+  }
+  const sharePct = roundTo(rawRatio * 100, 1);
+  if (sharePct === null) {
+    return {
+      status: "UNAVAILABLE_NUMERIC_OVERFLOW",
+      detected: null,
+      share_pct: null,
+      largest_run_levels: null,
+    };
+  }
+
+  return {
+    status: "EVALUATED",
+    detected: rawRatio >= 0.25,
+    share_pct: sharePct,
+    largest_run_levels: largestRun,
+  };
+}
+
 function computeConcentrationFromNormalized(params: {
   side: "long" | "short";
   book: NormalizedSideBook;
   targetBaseSize: number;
+  tickSize?: number | null;
 }): OrderbookConcentrationMetrics {
-  const { side, book, targetBaseSize } = params;
+  const { side, book, targetBaseSize, tickSize } = params;
   const closingSide = side === "long" ? "bids" : "asks";
   const normalized = book.levels;
   const hasValidTarget =
@@ -1963,6 +2229,17 @@ function computeConcentrationFromNormalized(params: {
     ? " (Position coverage comparison unavailable: requested target base size is invalid or overflowed.)"
     : "";
 
+  const uniformGrid = detectUniformTickGrid(
+    normalized,
+    tickSize,
+    totalBaseAccum,
+    totalBaseOverflowed,
+  );
+  const uniformGridSuffix =
+    uniformGrid.detected === true
+      ? ` Uniform 1-tick price-level grid detected (${uniformGrid.share_pct}% of visible closing base depth across qualifying uniform-size runs; largest run: ${uniformGrid.largest_run_levels} consecutive 1-tick levels). Constant-density consecutive tick levels are consistent with automated grid or curve quoting where liquidity across many price levels can shift or withdraw simultaneously. Public REST L2 data cannot establish liquidity source attribution or independent maker identities; low Top-3 price-level share does not imply counterparty diversification.`
+      : "";
+
   let classification: OrderbookConcentrationMetrics["classification"];
   let rationale: string;
 
@@ -1971,7 +2248,7 @@ function computeConcentrationFromNormalized(params: {
     rationale =
       normalized.length === 0
         ? `Visible ${closingSide} book contains 0 aggregated level(s) (0 base units / $0).${sanitizedSuffix}${targetUnavailableSuffix}`
-        : `Visible ${closingSide} book contains ${normalized.length} aggregated level(s) (${fmtBaseOpt(totalBase)} base units / ${fmtUsdOpt(totalUsd)}), which is insufficient to cover the requested ${fmtBaseOpt(roundBaseMetric(validTarget))} base-unit position.${sanitizedSuffix}`;
+        : `Visible ${closingSide} book contains ${normalized.length} aggregated level(s) (${fmtBaseOpt(totalBase)} base units / ${fmtUsdOpt(totalUsd)}), which is insufficient to cover the requested ${fmtBaseOpt(roundBaseMetric(validTarget))} base-unit position.${sanitizedSuffix}${uniformGridSuffix}`;
   } else if (
     top1Pct === null ||
     top3Pct === null ||
@@ -1982,13 +2259,13 @@ function computeConcentrationFromNormalized(params: {
     rationale = `Concentration measurement unavailable: visible ${closingSide} book spans ${normalized.length} level(s), but cumulative base/USD depth or top-level share arithmetic overflowed finite numeric bounds (not a measured high-concentration breach).${sanitizedSuffix}${targetUnavailableSuffix}`;
   } else if (top1Pct >= 35 || top3Pct >= 65) {
     classification = "HIGH_TOP_LEVEL_CONCENTRATION";
-    rationale = `Top 3 price levels account for ${top3Pct}% of total visible ${closingSide} depth (largest single level: ${top1Pct}%). If a single resting liquidity provider cancels, available exit depth could shrink sharply.${sanitizedSuffix}${targetUnavailableSuffix}`;
+    rationale = `Top 3 price levels account for ${top3Pct}% of total visible ${closingSide} depth (largest single level: ${top1Pct}%). If resting liquidity at these top price levels pulls or reprices, available exit depth could shrink sharply. Public REST L2 data measures price-level dispersion and does not identify independent makers.${sanitizedSuffix}${targetUnavailableSuffix}${uniformGridSuffix}`;
   } else if (top3Pct >= 40) {
     classification = "MODERATE_CONCENTRATION";
-    rationale = `Top 3 price levels represent ${top3Pct}% of visible ${closingSide} depth across ${normalized.length} levels — moderate concentration among key resting price tiers.${sanitizedSuffix}${targetUnavailableSuffix}`;
+    rationale = `Top 3 price levels represent ${top3Pct}% of visible ${closingSide} depth across ${normalized.length} levels — moderate price-level concentration across key resting price tiers. Public REST L2 data does not identify independent makers.${sanitizedSuffix}${targetUnavailableSuffix}${uniformGridSuffix}`;
   } else {
     classification = "DISPERSED_BOOK";
-    rationale = `Visible ${closingSide} liquidity is distributed across ${normalized.length} price levels (top 3 levels hold ${top3Pct}% of visible depth).${sanitizedSuffix}${targetUnavailableSuffix}`;
+    rationale = `Visible ${closingSide} liquidity is dispersed across ${normalized.length} price levels (top 3 levels hold ${top3Pct}% of visible depth). Public REST L2 data measures price-level dispersion and does not reveal the number of independent liquidity providers.${sanitizedSuffix}${targetUnavailableSuffix}${uniformGridSuffix}`;
   }
 
   return {
@@ -2004,6 +2281,10 @@ function computeConcentrationFromNormalized(params: {
     top_5_levels_share_pct: top5Pct,
     position_share_of_visible_book_pct: posShare,
     is_sanitized_subset: closingSideCorrupted,
+    uniform_tick_grid_status: uniformGrid.status,
+    uniform_tick_grid_detected: uniformGrid.detected,
+    uniform_tick_grid_share_pct: uniformGrid.share_pct,
+    largest_uniform_run_levels: uniformGrid.largest_run_levels,
     classification,
     rationale,
   };
@@ -2241,6 +2522,389 @@ function evaluateMarketLimitsAndTier(params: {
     tier_boundary_note: TIER_BOUNDARY_NOTE,
     oi_cap_scope_note: OI_CAP_SCOPE_NOTE,
   };
+}
+
+const ILLUSTRATIVE_LIQUIDATION_DISCLAIMER =
+  "Illustrative single-position isolated approximation only — NOT Phoenix's official cross-margin liquidation price. Assumes zero other positions, zero other maintenance margin, zero risk-increasing resting orders, 100% USDC collateral with no spot-collateral haircuts, zero unsettled funding, and zero closing or forced-liquidation fees (excludes Phoenix's 10 bps liquidation fee). Official Phoenix liquidations depend on unified cross-margin Account Health.";
+
+/**
+ * Computes the closed-form illustrative single-position liquidation price (M-1)
+ * matching M1-B's locked collateral accounting modes and M1-C's active-tier MMR,
+ * including the exact piecewise positive-uPnL branch when `upnl_factor_bps < 10_000`
+ * in `explicit_collateral` mode.
+ */
+function computeIllustrativeSinglePositionLiquidationPrice(params: {
+  side: "long" | "short";
+  notionalUsd: number;
+  validMarkPrice: number | null;
+  baseSize: number;
+  baseSizeOverflowed: boolean;
+  validEntryPrice: number | null;
+  collateralInputMode: PerpsCollateralInputMode;
+  collateralUsd: number;
+  rawCurrentEquity: number | null;
+  upnlFactor: number | null;
+  upnlFactorInvalid: boolean;
+  mmrFraction: number | null;
+  baselineMmStatus: BaselineIllustrativeMaintenanceMargin["status"];
+  marketLimits: PerpsMarketLimitsAssessment;
+}): IllustrativeSinglePositionLiquidationPrice {
+  const {
+    side,
+    notionalUsd,
+    validMarkPrice,
+    baseSize,
+    baseSizeOverflowed,
+    validEntryPrice,
+    collateralInputMode,
+    collateralUsd,
+    rawCurrentEquity,
+    upnlFactor,
+    upnlFactorInvalid,
+    mmrFraction,
+    baselineMmStatus,
+    marketLimits,
+  } = params;
+
+  const limitNotes: string[] = [];
+  if (marketLimits.exceeds_market_oi_cap === true) {
+    limitNotes.push(
+      "Note: hypothetical position exceeds Phoenix's market-wide open-interest cap and cannot be opened as a single position.",
+    );
+  }
+  if (marketLimits.leverage_exceeds_market_max === true) {
+    limitNotes.push(
+      `Note: requested/implied leverage exceeds Phoenix's active tier maximum (${marketLimits.active_tier_max_leverage}x).`,
+    );
+  }
+  const limitSuffix = limitNotes.length > 0 ? ` ${limitNotes.join(" ")}` : "";
+
+  const makeResult = (
+    status: PerpsIllustrativeLiquidationPriceStatus,
+    price: number | null,
+    distancePct: number | null,
+    methodologyNote: string,
+  ): IllustrativeSinglePositionLiquidationPrice => ({
+    single_position_illustrative_only: true,
+    status,
+    price,
+    distance_from_mark_pct: distancePct,
+    collateral_input_mode: collateralInputMode,
+    active_tier_mmr_pct: marketLimits.active_tier_mmr_pct,
+    methodology_note: methodologyNote,
+    disclaimer: ILLUSTRATIVE_LIQUIDATION_DISCLAIMER,
+  });
+
+  if (
+    validMarkPrice === null ||
+    baseSizeOverflowed ||
+    !Number.isFinite(baseSize) ||
+    baseSize <= 0
+  ) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: valid positive mark price and requested base position size are required.",
+    );
+  }
+
+  if (
+    collateralInputMode === "explicit_collateral" &&
+    (validEntryPrice === null ||
+      !Number.isFinite(validEntryPrice) ||
+      validEntryPrice <= 0 ||
+      upnlFactorInvalid ||
+      upnlFactor === null ||
+      !Number.isFinite(upnlFactor))
+  ) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: explicit collateral mode requires a valid positive entry price and valid market upnl_factor_bps in [0, 10000].",
+    );
+  }
+
+  if (rawCurrentEquity === null || !Number.isFinite(rawCurrentEquity)) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: current estimated equity is unavailable or non-finite.",
+    );
+  }
+
+  if (
+    marketLimits.tier_selection_status === "ABOVE_ALL_PUBLISHED_TIERS" ||
+    mmrFraction === null ||
+    !Number.isFinite(mmrFraction) ||
+    mmrFraction < 0
+  ) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      marketLimits.tier_selection_status === "ABOVE_ALL_PUBLISHED_TIERS"
+        ? "Illustrative liquidation price unavailable: position exceeds all published Phoenix leverage-tier boundaries; active-tier maintenance margin is not extrapolated."
+        : "Illustrative liquidation price unavailable: active-tier maintenance margin rate is unavailable or invalid.",
+    );
+  }
+
+  if (side === "long" && mmrFraction >= 1) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: Long liquidation equation requires active-tier MMR strictly below 100%.",
+    );
+  }
+
+  const rawBaselineMm = notionalUsd * mmrFraction;
+  if (!Number.isFinite(rawBaselineMm)) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: baseline maintenance-margin arithmetic overflowed finite bounds.",
+    );
+  }
+
+  if (
+    baselineMmStatus === "BELOW_ILLUSTRATIVE_MM" ||
+    rawCurrentEquity <= rawBaselineMm
+  ) {
+    return makeResult(
+      "ALREADY_BELOW_ILLUSTRATIVE_MM",
+      null,
+      null,
+      `Illustrative current equity at current mark (t=0) is already at or below the illustrative single-position maintenance margin (${marketLimits.active_tier_mmr_pct}% active-tier MMR).${limitSuffix}`,
+    );
+  }
+
+  let rawLiqPrice: number;
+  let branchNote: string;
+
+  if (
+    collateralInputMode === "leverage" ||
+    collateralInputMode === "default_1x"
+  ) {
+    const equityPerBase = rawCurrentEquity / baseSize;
+    if (!Number.isFinite(equityPerBase)) {
+      return makeResult(
+        "UNAVAILABLE",
+        null,
+        null,
+        "Illustrative liquidation price unavailable: equity-per-unit arithmetic overflowed finite bounds.",
+      );
+    }
+    if (side === "long") {
+      const denom = 1 - mmrFraction;
+      const numer = validMarkPrice - equityPerBase;
+      if (!Number.isFinite(numer) || !Number.isFinite(denom) || denom <= 0) {
+        return makeResult(
+          "UNAVAILABLE",
+          null,
+          null,
+          "Illustrative liquidation price unavailable: arithmetic overflow in Long leverage-mode equation.",
+        );
+      }
+      if (numer <= 0) {
+        return makeResult(
+          "NO_POSITIVE_LIQUIDATION_PRICE",
+          null,
+          null,
+          `No positive single-position liquidation price: current inferred equity covers the full Long downside to $0 under the ${collateralInputMode} baseline (${marketLimits.active_tier_mmr_pct}% active-tier MMR).${limitSuffix}`,
+        );
+      }
+      rawLiqPrice = numer / denom;
+    } else {
+      const denom = 1 + mmrFraction;
+      const numer = validMarkPrice + equityPerBase;
+      if (!Number.isFinite(numer) || !Number.isFinite(denom) || denom <= 0) {
+        return makeResult(
+          "UNAVAILABLE",
+          null,
+          null,
+          "Illustrative liquidation price unavailable: arithmetic overflow in Short leverage-mode equation.",
+        );
+      }
+      rawLiqPrice = numer / denom;
+    }
+    branchNote = `Derived under ${collateralInputMode} mode anchored to current mark-to-market equity (${marketLimits.active_tier_mmr_pct}% active-tier MMR).${limitSuffix}`;
+  } else {
+    // Mode B: explicit_collateral with piecewise positive-uPnL credit factor `f = upnlFactor`
+    const entryPrice = validEntryPrice!;
+    const f = upnlFactor!;
+    const cPerBase = collateralUsd / baseSize;
+    const entryMm = mmrFraction * baseSize * entryPrice;
+    const bEntry = collateralUsd - entryMm;
+    if (
+      !Number.isFinite(cPerBase) ||
+      !Number.isFinite(entryMm) ||
+      !Number.isFinite(bEntry)
+    ) {
+      return makeResult(
+        "UNAVAILABLE",
+        null,
+        null,
+        "Illustrative liquidation price unavailable: explicit-collateral arithmetic overflowed finite bounds.",
+      );
+    }
+
+    if (bEntry >= 0 || f === 1) {
+      // Standard / loss-region branch
+      if (side === "long") {
+        const denom = 1 - mmrFraction;
+        const numer = entryPrice - cPerBase;
+        if (!Number.isFinite(numer) || !Number.isFinite(denom) || denom <= 0) {
+          return makeResult(
+            "UNAVAILABLE",
+            null,
+            null,
+            "Illustrative liquidation price unavailable: arithmetic overflow in Long explicit-collateral equation.",
+          );
+        }
+        if (numer <= 0) {
+          return makeResult(
+            "NO_POSITIVE_LIQUIDATION_PRICE",
+            null,
+            null,
+            `No positive single-position liquidation price: deposited USDC collateral covers the full Long downside to $0 (${marketLimits.active_tier_mmr_pct}% active-tier MMR).${limitSuffix}`,
+          );
+        }
+        rawLiqPrice = numer / denom;
+      } else {
+        const denom = 1 + mmrFraction;
+        const numer = entryPrice + cPerBase;
+        if (!Number.isFinite(numer) || !Number.isFinite(denom) || denom <= 0) {
+          return makeResult(
+            "UNAVAILABLE",
+            null,
+            null,
+            "Illustrative liquidation price unavailable: arithmetic overflow in Short explicit-collateral equation.",
+          );
+        }
+        rawLiqPrice = numer / denom;
+      }
+      branchNote = `Derived under explicit_collateral mode (standard/loss-region branch; ${marketLimits.active_tier_mmr_pct}% active-tier MMR).${limitSuffix}`;
+    } else {
+      // Mandatory piecewise positive-uPnL branch (bEntry < 0 && f < 1 && solvent at t=0)
+      if (side === "long") {
+        if (f <= mmrFraction) {
+          return makeResult(
+            "UNAVAILABLE",
+            null,
+            null,
+            "Illustrative liquidation price unavailable: Long positive-uPnL liquidation branch requires positive uPnL credit factor strictly greater than active-tier MMR.",
+          );
+        }
+        const denom = f - mmrFraction;
+        const numer = f * entryPrice - cPerBase;
+        if (!Number.isFinite(numer) || !Number.isFinite(denom) || denom <= 0) {
+          return makeResult(
+            "UNAVAILABLE",
+            null,
+            null,
+            "Illustrative liquidation price unavailable: arithmetic overflow in Long positive-uPnL branch.",
+          );
+        }
+        if (numer <= 0) {
+          return makeResult(
+            "NO_POSITIVE_LIQUIDATION_PRICE",
+            null,
+            null,
+            `No positive single-position liquidation price under explicit_collateral positive-uPnL branch (${marketLimits.active_tier_mmr_pct}% active-tier MMR).${limitSuffix}`,
+          );
+        }
+        rawLiqPrice = numer / denom;
+      } else {
+        const denom = f + mmrFraction;
+        const numer = f * entryPrice + cPerBase;
+        if (!Number.isFinite(numer) || !Number.isFinite(denom) || denom <= 0) {
+          return makeResult(
+            "UNAVAILABLE",
+            null,
+            null,
+            "Illustrative liquidation price unavailable: arithmetic overflow in Short positive-uPnL branch.",
+          );
+        }
+        rawLiqPrice = numer / denom;
+      }
+      branchNote = `Derived under explicit_collateral mode (positive-uPnL discounted branch with upnl credit factor ${(f * 100).toFixed(2)}%; ${marketLimits.active_tier_mmr_pct}% active-tier MMR).${limitSuffix}`;
+    }
+  }
+
+  if (!Number.isFinite(rawLiqPrice)) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: solved price overflowed finite numeric bounds.",
+    );
+  }
+  if (side === "long" && rawLiqPrice <= 0) {
+    return makeResult(
+      "NO_POSITIVE_LIQUIDATION_PRICE",
+      null,
+      null,
+      `No positive single-position liquidation price: equity covers the full Long downside to $0 (${marketLimits.active_tier_mmr_pct}% active-tier MMR).${limitSuffix}`,
+    );
+  }
+  if (rawLiqPrice <= 0) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: equation did not yield a valid positive price.",
+    );
+  }
+
+  // Output-side-of-mark invariant: Long strictly below mark, Short strictly above mark
+  const onValidSideOfMark =
+    side === "long"
+      ? rawLiqPrice < validMarkPrice
+      : rawLiqPrice > validMarkPrice;
+  if (!onValidSideOfMark) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: solved price failed strict side-of-mark boundary check.",
+    );
+  }
+
+  const roundedPrice = roundBaseMetric(rawLiqPrice);
+  const rawDistanceRatio =
+    Math.abs(rawLiqPrice - validMarkPrice) / validMarkPrice;
+  const distancePct = Number.isFinite(rawDistanceRatio)
+    ? roundTo(rawDistanceRatio * 100, 2)
+    : null;
+
+  const roundedOnValidSide =
+    roundedPrice !== null &&
+    (side === "long"
+      ? roundedPrice < validMarkPrice
+      : roundedPrice > validMarkPrice);
+
+  if (
+    roundedPrice === null ||
+    !Number.isFinite(roundedPrice) ||
+    roundedPrice <= 0 ||
+    !roundedOnValidSide ||
+    distancePct === null ||
+    !Number.isFinite(distancePct) ||
+    distancePct < 0
+  ) {
+    return makeResult(
+      "UNAVAILABLE",
+      null,
+      null,
+      "Illustrative liquidation price unavailable: rounded price or distance overflowed finite numeric bounds.",
+    );
+  }
+
+  return makeResult("ESTIMATED", roundedPrice, distancePct, branchNote);
 }
 
 /**
@@ -2493,6 +3157,25 @@ export function evaluatePerpsExitResilience(
     status: baselineMmStatus,
   };
 
+  // M-1: Illustrative single-position liquidation price (additive, strictly isolated approximation)
+  const illustrativeLiquidationPrice =
+    computeIllustrativeSinglePositionLiquidationPrice({
+      side: req.side,
+      notionalUsd: req.notional_usd,
+      validMarkPrice,
+      baseSize,
+      baseSizeOverflowed,
+      validEntryPrice,
+      collateralInputMode,
+      collateralUsd,
+      rawCurrentEquity,
+      upnlFactor,
+      upnlFactorInvalid,
+      mmrFraction,
+      baselineMmStatus,
+      marketLimits,
+    });
+
   // Defensive public-boundary normalization (performed ONCE per side),
   // propagating client-side sanitization diagnostics conservatively without
   // double-counting, without fabricating zero side counts for aggregate-only
@@ -2639,6 +3322,7 @@ export function evaluatePerpsExitResilience(
     side: req.side,
     book: closingBook,
     targetBaseSize: baseSize,
+    tickSize: snapshot.market.tick_size,
   });
 
   // Position-size sensitivity curve across 0.25x .. 4x hypothetical sizes
@@ -2997,11 +3681,14 @@ export function evaluatePerpsExitResilience(
     concentration.classification === "THIN_BOOK"
       ? "CRITICAL_RISK"
       : concentration.classification === "HIGH_TOP_LEVEL_CONCENTRATION" ||
-          closingSideCorrupted
+          closingSideCorrupted ||
+          (concentration.uniform_tick_grid_detected === true &&
+            (concentration.uniform_tick_grid_share_pct ?? 0) >= 50)
         ? "ELEVATED_RISK"
         : concOverflowed
           ? "INFO"
-          : concentration.classification === "MODERATE_CONCENTRATION"
+          : concentration.classification === "MODERATE_CONCENTRATION" ||
+              concentration.uniform_tick_grid_detected === true
             ? "MODERATE"
             : "FAVORABLE";
 
@@ -3196,7 +3883,9 @@ export function evaluatePerpsExitResilience(
         concentration.classification === "UNAVAILABLE_NUMERIC_OVERFLOW" ||
         concentration.top_3_levels_share_pct === null
           ? "Unavailable (numeric overflow)"
-          : `Top 3 levels: ${concentration.top_3_levels_share_pct}%`,
+          : concentration.uniform_tick_grid_detected === true
+            ? `Top 3 levels: ${concentration.top_3_levels_share_pct}% · Uniform 1-tick grid (${concentration.uniform_tick_grid_share_pct}%)`
+            : `Top 3 levels: ${concentration.top_3_levels_share_pct}%`,
       explanation: concentration.rationale,
     },
     {
@@ -3327,6 +4016,11 @@ export function evaluatePerpsExitResilience(
       `Order-book concentration risk: top 3 ${concentration.closing_side} levels hold ${concentration.top_3_levels_share_pct}% of visible liquidity (${fmtUsdOpt(concentration.top_3_levels_usd)}).`,
     );
   }
+  if (concentration.uniform_tick_grid_detected === true) {
+    mainRisks.push(
+      `Uniform 1-tick price-level grid detected: ${concentration.uniform_tick_grid_share_pct}% of visible closing ${concentration.closing_side} base depth sits in consecutive 1-tick uniform-size runs (largest run: ${concentration.largest_uniform_run_levels} levels). Public REST L2 data cannot identify independent makers or liquidity source; low Top-3 price-level share does not imply counterparty diversification.`,
+    );
+  }
   if (
     concentration.position_share_of_visible_book_pct !== null &&
     concentration.position_share_of_visible_book_pct >= 20
@@ -3428,6 +4122,8 @@ export function evaluatePerpsExitResilience(
       collateral_assumption_note: collateralNote,
       current_unrealized_pnl_usd: currentUnrealizedPnl,
       baseline_illustrative_mm: baselineIllustrativeMm,
+      illustrative_single_position_liquidation_price:
+        illustrativeLiquidationPrice,
       market_limits: marketLimits,
     },
     exit_execution_estimate: baseWalk,

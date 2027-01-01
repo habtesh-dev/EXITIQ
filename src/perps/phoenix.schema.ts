@@ -208,6 +208,7 @@ export const PhoenixOrderbookResponseSchema = z
     symbol: z.string().min(1),
     bids: z.array(PhoenixOrderbookLevelSchema),
     asks: z.array(PhoenixOrderbookLevelSchema),
+    mid: z.number().nullable().optional(),
   })
   .passthrough();
 
@@ -291,6 +292,18 @@ export type PerpsTierSelectionStatus =
   | "LEGACY_SINGLE_TIER_FALLBACK"
   | "UNAVAILABLE_MISSING_METADATA"
   | "UNAVAILABLE_INVALID_METADATA";
+
+export type PerpsUniformTickGridStatus =
+  | "EVALUATED"
+  | "UNAVAILABLE_MISSING_TICK_SIZE"
+  | "UNAVAILABLE_PRECISION"
+  | "UNAVAILABLE_NUMERIC_OVERFLOW";
+
+export type PerpsIllustrativeLiquidationPriceStatus =
+  | "ESTIMATED"
+  | "ALREADY_BELOW_ILLUSTRATIVE_MM"
+  | "NO_POSITIVE_LIQUIDATION_PRICE"
+  | "UNAVAILABLE";
 
 export interface PerpsLeverageTier {
   max_leverage: number;
@@ -858,6 +871,8 @@ export interface PerpsMarketListItem {
   maintenance_bps_of_initial: number;
   funding_interval_seconds: number;
   isolated_only: boolean;
+  /** Verified market tick size in quote units per base unit, or `null` when missing/non-positive/non-finite. */
+  tick_size?: number | null;
   market_pubkey: string | null;
   slot: number | null;
 }
