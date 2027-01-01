@@ -3164,8 +3164,9 @@
         ? asksDisplay
             .map((r) => {
               const barW = Math.min(100, (r.cumUsd / maxAskCum) * 100);
+              const askTitle = `${r.consumed ? "Walked by hypothetical Short close · " : ""}Ask ${fmtPrice(r.price)} · Size ${fmtBaseSize(r.size)} ${snap.symbol} · Cum. ${fmtUsd(r.cumUsd, 0)}`;
               return `
-                <div class="ob-row${r.consumed ? " ob-row-consumed-ask" : ""}" title="${r.consumed ? "Walked by hypothetical Short close · " : ""}Ask ${fmtPrice(r.price)} · Size ${fmtBaseSize(r.size)} ${snap.symbol} · Cum. ${fmtUsd(r.cumUsd, 0)}">
+                <div class="ob-row${r.consumed ? " ob-row-consumed-ask" : ""}" title="${esc(askTitle)}">
                   <div class="ob-depth-fill ob-ask-fill" style="width:${barW.toFixed(1)}%"></div>
                   <span class="ob-col-price ob-price-ask">${esc(fmtPrice(r.price))}</span>
                   <span class="ob-col-size">${esc(fmtBaseSize(r.size))}</span>
@@ -3181,8 +3182,9 @@
         ? bidsDisplay
             .map((r) => {
               const barW = Math.min(100, (r.cumUsd / maxBidCum) * 100);
+              const bidTitle = `${r.consumed ? "Walked by hypothetical Long close · " : ""}Bid ${fmtPrice(r.price)} · Size ${fmtBaseSize(r.size)} ${snap.symbol} · Cum. ${fmtUsd(r.cumUsd, 0)}`;
               return `
-                <div class="ob-row${r.consumed ? " ob-row-consumed-bid" : ""}" title="${r.consumed ? "Walked by hypothetical Long close · " : ""}Bid ${fmtPrice(r.price)} · Size ${fmtBaseSize(r.size)} ${snap.symbol} · Cum. ${fmtUsd(r.cumUsd, 0)}">
+                <div class="ob-row${r.consumed ? " ob-row-consumed-bid" : ""}" title="${esc(bidTitle)}">
                   <div class="ob-depth-fill ob-bid-fill" style="width:${barW.toFixed(1)}%"></div>
                   <span class="ob-col-price ob-price-bid">${esc(fmtPrice(r.price))}</span>
                   <span class="ob-col-size">${esc(fmtBaseSize(r.size))}</span>

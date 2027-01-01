@@ -3542,4 +3542,325 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     expect(globalErrEl.classList.contains("hidden")).toBe(false);
     expect(globalErrEl.innerHTML).toContain("collateral");
   });
+
+  it("B-04: escapes Ask and Bid title attributes in buildLiveOrderbookLadderHtml and full renderPerpsAssessment without breaking valid symbols", async () => {
+    const appSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/app.js"),
+      "utf-8",
+    );
+    const storageBacking = new Map<string, string>();
+    let mockMarketSnapshot: Record<string, unknown> | null = null;
+
+    const makeDummyEl = () => {
+      const classes = new Set<string>();
+      return {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setAttribute: () => {},
+        getAttribute: () => null,
+        classList: {
+          add: (c: string) => {
+            classes.add(c);
+          },
+          remove: (c: string) => {
+            classes.delete(c);
+          },
+          toggle: (c: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c);
+              else classes.add(c);
+            } else if (force) {
+              classes.add(c);
+            } else {
+              classes.delete(c);
+            }
+          },
+          contains: (c: string) => classes.has(c),
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        style: {},
+        value: "",
+        textContent: "",
+        innerHTML: "",
+        disabled: false,
+        checked: false,
+      };
+    };
+
+    const trackedElements: Record<string, ReturnType<typeof makeDummyEl>> = {
+      "perps-results-view": makeDummyEl(),
+      "perps-market-bar": makeDummyEl(),
+      "perps-market-freshness-meta": makeDummyEl(),
+      "perps-comparison-slot": makeDummyEl(),
+      "perps-stale-notice": makeDummyEl(),
+      "nav-saved-count": makeDummyEl(),
+      "perps-bar-saved-count": makeDummyEl(),
+      "saved-list-count": makeDummyEl(),
+    };
+
+    const appSandbox: Record<string, unknown> = {
+      EXITIQ_UI: dashboardUtils,
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      addEventListener: () => {},
+      scrollTo: () => {},
+      document: {
+        getElementById: (id: string) => trackedElements[id] || makeDummyEl(),
+        querySelector: () => makeDummyEl(),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      location: { origin: "http://127.0.0.1:3000", search: "", hash: "" },
+      localStorage: {
+        getItem: (key: string) =>
+          storageBacking.has(key) ? storageBacking.get(key)! : null,
+        setItem: (key: string, val: string) => {
+          storageBacking.set(key, String(val));
+        },
+        removeItem: (key: string) => {
+          storageBacking.delete(key);
+        },
+      },
+      fetch: async (url: string) => {
+        if (url.startsWith("/api/perps/market/") && mockMarketSnapshot) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => mockMarketSnapshot,
+          };
+        }
+        throw new Error(`Unexpected fetch URL in B-04 test: ${url}`);
+      },
+      structuredClone,
+      URLSearchParams,
+      encodeURIComponent,
+      console,
+      setTimeout,
+      clearTimeout,
+      Intl,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      Date,
+      JSON,
+      Boolean,
+      RegExp,
+      Error,
+      Promise,
+      Set,
+      Map,
+    };
+    appSandbox.window = appSandbox;
+    appSandbox.globalThis = appSandbox;
+    vm.runInNewContext(appSource, appSandbox);
+
+    const perpsUi = appSandbox.EXITIQ_PERPS_UI as {
+      applyStorageModeFromServer: (mode: string) => void;
+      buildLiveOrderbookLadderHtml: (
+        snap: unknown,
+        matchingAssess?: unknown,
+        maxLevels?: number,
+      ) => string;
+      saveCurrentPerpsSnapshot: (
+        assessment: unknown,
+      ) => Promise<{ ok: boolean }>;
+      openSavedPerpsAssessment: (
+        savedId: string,
+        runLiveReassessment?: boolean,
+      ) => Promise<void>;
+    };
+
+    const makeSnap = (symbol: string): PerpsMarketSnapshot => ({
+      schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
+      source: "PHOENIX_PERPS_PUBLIC_REST_API",
+      source_base_url: "https://perp-api.phoenix.trade",
+      read_only: true,
+      symbol,
+      market: {
+        symbol,
+        name: `${symbol} Perp`,
+        asset_class: "crypto",
+        market_status: "active",
+        max_leverage: 25,
+        taker_fee_bps: 3.5,
+        maker_fee_bps: 0.5,
+        maintenance_bps_of_initial: 5000,
+        funding_interval_seconds: 3600,
+        isolated_only: false,
+        market_pubkey: "PhxSOLPerp111111111111111111111111111111111",
+        slot: 540_000,
+      },
+      mark_price: 100,
+      mark_price_slot: 540_001,
+      orderbook_slot: 540_000,
+      best_bid: 99.9,
+      best_ask: 100.1,
+      mid_price: 100,
+      spread_bps: 20,
+      bids: [
+        [99.9, 1000],
+        [99.5, 2000],
+      ],
+      asks: [
+        [100.1, 1000],
+        [100.5, 2000],
+      ],
+      total_bid_depth_usd: 298_900,
+      total_ask_depth_usd: 301_100,
+      bid_levels_count: 2,
+      ask_levels_count: 2,
+      funding: {
+        available: true,
+        latest_rate_pct_per_interval: "0.0012",
+        annualized_rate_pct_est: "10.51",
+        latest_timestamp_utc: "2026-12-16T00:00:00.000Z",
+        interval_seconds: 3600,
+        sample_count: 1,
+        warning: null,
+      },
+      risk_parameters: {
+        max_leverage: 25,
+        initial_margin_rate_pct: 4,
+        maintenance_factor_bps: 5000,
+        implied_single_position_mmr_pct: 2,
+        cancel_order_factor_bps: 7500,
+        backstop_factor_bps: 2000,
+        high_risk_factor_bps: 1000,
+        taker_fee_rate: 0.00035,
+        maker_fee_rate: 0.00005,
+      },
+      data_freshness: {
+        fetched_at_utc: "2026-12-16T00:00:00.000Z",
+        age_seconds: 1,
+        freshness_status: "live",
+        from_cache: false,
+        upstream_warning: null,
+        endpoints_queried: [
+          "/v1/view/exchange/markets",
+          "/v1/view/orderbook/SOL",
+        ],
+        slot_skew: 1,
+        mixed_feed_freshness: false,
+        slot_skew_warning: null,
+      },
+    });
+
+    const extractObRowOpeningTags = (html: string): string[] =>
+      html.match(/<div class="ob-row[^"]*"[^>]*>/g) || [];
+
+    // A. Quote-breaking attribute injection payload
+    const quotePayload = 'SOL" data-injected="1';
+    const quoteHtml = perpsUi.buildLiveOrderbookLadderHtml(
+      makeSnap(quotePayload),
+      { position: { side: "long" }, exit_execution_estimate: { levels_consumed: 1 } },
+      8,
+    );
+    const quoteRows = extractObRowOpeningTags(quoteHtml);
+    expect(quoteRows).toHaveLength(4); // 2 asks + 2 bids
+    for (const tag of quoteRows) {
+      // Exact opening tag: class + single well-formed double-quoted title attribute, zero extra attributes
+      expect(tag).toMatch(/^<div class="ob-row[^"]*" title="[^"]+">$/);
+      expect(tag).toContain("SOL&quot; data-injected=&quot;1");
+      expect(tag).not.toContain('data-injected="1"');
+    }
+    expect(quoteHtml).not.toContain(' data-injected="1"');
+    expect(quoteHtml).toContain("<span>Size (SOL&quot; data-injected=&quot;1)</span>");
+
+    // B. HTML / script-like payload
+    const xssPayload =
+      'SOL"><img src=x onerror=alert(1)><script>alert(1)</script>';
+    const xssHtml = perpsUi.buildLiveOrderbookLadderHtml(
+      makeSnap(xssPayload),
+      { position: { side: "short" }, exit_execution_estimate: { levels_consumed: 1 } },
+      8,
+    );
+    const xssRows = extractObRowOpeningTags(xssHtml);
+    expect(xssRows).toHaveLength(4);
+    for (const tag of xssRows) {
+      expect(tag).toMatch(/^<div class="ob-row[^"]*" title="[^"]+">$/);
+      expect(tag).toContain(
+        "SOL&quot;&gt;&lt;img src=x onerror=alert(1)&gt;&lt;script&gt;alert(1)&lt;/script&gt;",
+      );
+    }
+    const extractAllOpeningTags = (html: string): string[] =>
+      html.match(/<[a-zA-Z][^>]*>/g) || [];
+    const hasInjectedTagAttr = (html: string, attrRe: RegExp): boolean =>
+      extractAllOpeningTags(html).some((tag) =>
+        attrRe.test(tag.replace(/"[^"]*"/g, '""')),
+      );
+
+    expect(xssHtml).not.toContain("<img");
+    expect(xssHtml).not.toContain("<script");
+    expect(hasInjectedTagAttr(xssHtml, /\sonerror=/i)).toBe(false);
+
+    // C. Special-character payload (&, ', <, >)
+    const specialPayload = "A&B'C<D>";
+    const specialHtml = perpsUi.buildLiveOrderbookLadderHtml(
+      makeSnap(specialPayload),
+      null,
+      8,
+    );
+    const specialRows = extractObRowOpeningTags(specialHtml);
+    expect(specialRows).toHaveLength(4);
+    for (const tag of specialRows) {
+      expect(tag).toMatch(/^<div class="ob-row[^"]*" title="[^"]+">$/);
+      expect(tag).toContain("A&amp;B&#39;C&lt;D&gt;");
+    }
+    expect(specialHtml).toContain("<span>Size (A&amp;B&#39;C&lt;D&gt;)</span>");
+
+    // D. Valid Phoenix market symbols regression (SOL, kBONK, BTC_PERP)
+    for (const validSym of ["SOL", "kBONK", "BTC_PERP"]) {
+      const validHtml = perpsUi.buildLiveOrderbookLadderHtml(
+        makeSnap(validSym),
+        { position: { side: "long" }, exit_execution_estimate: { levels_consumed: 1 } },
+        8,
+      );
+      const validRows = extractObRowOpeningTags(validHtml);
+      expect(validRows, validSym).toHaveLength(4);
+      expect(validRows.some((t) => t.includes(`Ask `) && t.includes(` ${validSym} · Cum.`)), validSym).toBe(true);
+      expect(
+        validRows.some(
+          (t) =>
+            t.includes("Walked by hypothetical Long close · Bid ") &&
+            t.includes(` ${validSym} · Cum.`),
+        ),
+        validSym,
+      ).toBe(true);
+      expect(validHtml, validSym).toContain(`<span>Size (${validSym})</span>`);
+    }
+
+    // E. Production integration: save -> reopen -> loadPerpsMarketTelemetry -> renderPerpsAssessment -> #perps-results-view
+    perpsUi.applyStorageModeFromServer("BROWSER_LOCAL_STORAGE_DEMO");
+    const hostileSnap = makeSnap(xssPayload);
+    const hostileAssessment = {
+      ...evaluatePerpsExitResilience(
+        { symbol: "SOL", side: "long", notional_usd: 50_000, leverage: 5 },
+        hostileSnap,
+      ),
+      assessment_id: "b4b4b4b4-1111-4222-8333-444444444444",
+    };
+    mockMarketSnapshot = hostileSnap as unknown as Record<string, unknown>;
+    expect((await perpsUi.saveCurrentPerpsSnapshot(hostileAssessment)).ok).toBe(
+      true,
+    );
+    await perpsUi.openSavedPerpsAssessment(
+      "b4b4b4b4-1111-4222-8333-444444444444",
+      false,
+    );
+
+    const renderedResultsHtml = trackedElements["perps-results-view"]!.innerHTML;
+    const renderedMarketBarHtml = trackedElements["perps-market-bar"]!.innerHTML;
+    expect(renderedResultsHtml).toContain("ob-row");
+    expect(renderedResultsHtml).not.toContain("<img");
+    expect(renderedResultsHtml).not.toContain("<script");
+    expect(hasInjectedTagAttr(renderedResultsHtml, /\sonerror=/i)).toBe(false);
+    expect(renderedResultsHtml).toContain(
+      "SOL&quot;&gt;&lt;img src=x onerror=alert(1)&gt;&lt;script&gt;alert(1)&lt;/script&gt;",
+    );
+    expect(renderedMarketBarHtml).not.toContain("<img");
+    expect(renderedMarketBarHtml).not.toContain("<script");
+  });
 });
