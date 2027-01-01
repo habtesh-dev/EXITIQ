@@ -3863,4 +3863,437 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     expect(renderedMarketBarHtml).not.toContain("<img");
     expect(renderedMarketBarHtml).not.toContain("<script");
   });
+
+  it("B-05: dynamically renders active Phoenix market count across loading, success, zero, failure, malformed, refresh, race, and direct overview navigation", async () => {
+    const indexHtml = readFileSync(
+      resolve(PROJECT_ROOT, "public/index.html"),
+      "utf-8",
+    );
+    const appSource = readFileSync(
+      resolve(PROJECT_ROOT, "public/app.js"),
+      "utf-8",
+    );
+
+    // A. Static HTML checks: no hardcoded "115 Markets", truthful loading label
+    expect(indexHtml).not.toContain("115 Markets");
+    expect(indexHtml).toMatch(
+      /<strong\s+id="overview-active-markets-count"\s+class="v2-ov-proof-val">Loading markets…<\/strong>/,
+    );
+
+    type MockFetchResp = {
+      ok: boolean;
+      status: number;
+      headers: { get: (k: string) => string | null };
+      json: () => Promise<unknown>;
+    };
+    const makeJsonResp = (status: number, body: unknown): MockFetchResp => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: () => null },
+      json: async () => body,
+    });
+
+    let marketsFetchCount = 0;
+    let fetchHandler: (url: string) => Promise<MockFetchResp> = async () =>
+      makeJsonResp(200, { markets: [] });
+
+    const makeDummyEl = () => {
+      const classes = new Set<string>();
+      return {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setAttribute: () => {},
+        getAttribute: () => null,
+        classList: {
+          add: (c: string) => {
+            classes.add(c);
+          },
+          remove: (c: string) => {
+            classes.delete(c);
+          },
+          toggle: (c: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c);
+              else classes.add(c);
+            } else if (force) {
+              classes.add(c);
+            } else {
+              classes.delete(c);
+            }
+          },
+          contains: (c: string) => classes.has(c),
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        style: {},
+        value: "",
+        textContent: "",
+        innerHTML: "",
+        disabled: false,
+        checked: false,
+      };
+    };
+
+    const trackedElements: Record<string, ReturnType<typeof makeDummyEl>> = {
+      "overview-active-markets-count": makeDummyEl(),
+      "markets-count-meta": makeDummyEl(),
+      "markets-table-body": makeDummyEl(),
+      "perps-market-select": makeDummyEl(),
+      "perps-market-bar": makeDummyEl(),
+      "perps-market-freshness-meta": makeDummyEl(),
+      "view-overview": makeDummyEl(),
+      "view-perps": makeDummyEl(),
+      "view-markets": makeDummyEl(),
+    };
+    trackedElements["overview-active-markets-count"]!.textContent =
+      "Loading markets…";
+    trackedElements["markets-count-meta"]!.textContent =
+      "Loading live Phoenix markets…";
+
+    const appSandbox: Record<string, unknown> = {
+      EXITIQ_UI: dashboardUtils,
+      __EXITIQ_SKIP_AUTO_INIT__: true,
+      addEventListener: () => {},
+      scrollTo: () => {},
+      document: {
+        getElementById: (id: string) => trackedElements[id] || makeDummyEl(),
+        querySelector: () => makeDummyEl(),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      location: { origin: "http://127.0.0.1:3000", search: "?view=overview", hash: "" },
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      fetch: async (url: string) => {
+        if (url === "/api/perps/markets") {
+          marketsFetchCount += 1;
+        }
+        return fetchHandler(url);
+      },
+      structuredClone,
+      URLSearchParams,
+      encodeURIComponent,
+      console,
+      setTimeout,
+      clearTimeout,
+      Intl,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      Date,
+      JSON,
+      Boolean,
+      RegExp,
+      Error,
+      Promise,
+      Set,
+      Map,
+    };
+    appSandbox.window = appSandbox;
+    appSandbox.globalThis = appSandbox;
+    vm.runInNewContext(appSource, appSandbox);
+
+    const perpsUi = appSandbox.EXITIQ_PERPS_UI as {
+      loadPerpsMarkets: () => Promise<boolean>;
+      renderMarketsExplorerTable: () => void;
+      switchView: (viewName: string, opts?: Record<string, unknown>) => Promise<void>;
+    };
+
+    const makeMarket = (
+      symbol: string,
+      opts?: { assetClass?: string; status?: unknown },
+    ) => ({
+      symbol,
+      name: `${symbol} Perp`,
+      asset_class: opts?.assetClass ?? "crypto",
+      ...(opts && "status" in opts
+        ? { market_status: opts.status }
+        : { market_status: "active" }),
+      max_leverage: 25,
+      taker_fee_bps: 3.5,
+      funding_interval_seconds: 3600,
+    });
+
+    const overviewCountEl = trackedElements["overview-active-markets-count"]!;
+    const explorerCountEl = trackedElements["markets-count-meta"]!;
+    const marketSelectEl = trackedElements["perps-market-select"]!;
+    const explorerBodyEl = trackedElements["markets-table-body"]!;
+
+    // B & J. Direct Overview navigation starts loading, shows truthful loading text while pending,
+    //        and repeated Overview navigation does NOT duplicate an in-flight request
+    let releaseOverviewFetch!: () => void;
+    const overviewFetchGate = new Promise<void>((res) => {
+      releaseOverviewFetch = res;
+    });
+    marketsFetchCount = 0;
+    fetchHandler = async (url) => {
+      if (url === "/api/perps/markets") {
+        await overviewFetchGate;
+        return makeJsonResp(200, {
+          total_markets: 999, // intentionally mismatched to prove count derives from validated active array
+          markets: [makeMarket("SOL")],
+          data_freshness: { freshness_status: "live" },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const nav1 = perpsUi.switchView("overview");
+    // While in flight: truthful loading state
+    expect(overviewCountEl.textContent).toBe("Loading markets…");
+    expect(explorerCountEl.textContent).toBe("Loading live Phoenix markets…");
+
+    // Repeated overview navigation while in-flight reuses promise (no duplicate fetch)
+    const nav2 = perpsUi.switchView("overview");
+    expect(marketsFetchCount).toBe(1);
+
+    releaseOverviewFetch();
+    await Promise.all([nav1, nav2]);
+
+    // C (1 active market): ignores mismatched total_markets: 999, displays "1 Active Market"
+    expect(overviewCountEl.textContent).toBe("1 Active Market");
+    expect(explorerCountEl.textContent).toBe(
+      "Showing 1 of 1 active live Phoenix perpetual markets (perp-api.phoenix.trade)",
+    );
+    expect(marketSelectEl.innerHTML).toContain('value="SOL"');
+
+    // Navigating to overview again after load reuses cached state (0 additional fetches)
+    await perpsUi.switchView("overview");
+    expect(marketsFetchCount).toBe(1);
+
+    // C (3 active markets + mixed inactive entry): counts only validated active markets
+    fetchHandler = async () =>
+      makeJsonResp(200, {
+        total_markets: 4,
+        markets: [
+          makeMarket("SOL"),
+          makeMarket("JUP"),
+          makeMarket("NVDA", { assetClass: "equities" }),
+          makeMarket("OLD_PAUSED", { status: "paused" }),
+        ],
+        data_freshness: { freshness_status: "live" },
+      });
+    expect(await perpsUi.loadPerpsMarkets()).toBe(true);
+    expect(overviewCountEl.textContent).toBe("3 Active Markets");
+    expect(explorerCountEl.textContent).toBe(
+      "Showing 3 of 3 active live Phoenix perpetual markets (perp-api.phoenix.trade)",
+    );
+    expect(marketSelectEl.innerHTML).toContain('value="SOL"');
+    expect(marketSelectEl.innerHTML).toContain('value="JUP"');
+    expect(marketSelectEl.innerHTML).toContain('value="NVDA"');
+    expect(marketSelectEl.innerHTML).not.toContain("OLD_PAUSED");
+    expect(explorerBodyEl.innerHTML).toContain("NVDA");
+    expect(explorerBodyEl.innerHTML).not.toContain("OLD_PAUSED");
+
+    // D. Successful empty response (markets: []) -> "0 Active Markets" (not unavailable)
+    fetchHandler = async () =>
+      makeJsonResp(200, {
+        total_markets: 0,
+        markets: [],
+        data_freshness: { freshness_status: "live" },
+      });
+    expect(await perpsUi.loadPerpsMarkets()).toBe(true);
+    expect(overviewCountEl.textContent).toBe("0 Active Markets");
+    expect(overviewCountEl.textContent).not.toContain("unavailable");
+    expect(explorerCountEl.textContent).toBe(
+      "Showing 0 of 0 active live Phoenix perpetual markets (perp-api.phoenix.trade)",
+    );
+
+    // E. HTTP 503 failure -> unavailable state (never false 0)
+    fetchHandler = async () =>
+      makeJsonResp(503, { error: "Phoenix upstream unavailable" });
+    expect(await perpsUi.loadPerpsMarkets()).toBe(false);
+    expect(overviewCountEl.textContent).toBe("Markets unavailable");
+    expect(overviewCountEl.textContent).not.toContain("0");
+    expect(explorerCountEl.textContent).toBe(
+      "Active Phoenix markets unavailable (perp-api.phoenix.trade)",
+    );
+
+    // F. Network failure (fetch rejects) -> no unhandled rejection, unavailable state
+    fetchHandler = async () => {
+      throw new Error("ECONNREFUSED");
+    };
+    expect(await perpsUi.loadPerpsMarkets()).toBe(false);
+    expect(overviewCountEl.textContent).toBe("Markets unavailable");
+    expect(explorerCountEl.textContent).toBe(
+      "Active Phoenix markets unavailable (perp-api.phoenix.trade)",
+    );
+
+    // G. Malformed responses: invalid JSON, missing markets, null markets, null/primitive/empty-symbol/invalid-status entries
+    const malformedCases: Array<{
+      name: string;
+      responder: () => MockFetchResp;
+    }> = [
+      {
+        name: "JSON parsing failure",
+        responder: () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => {
+            throw new SyntaxError("Unexpected token <");
+          },
+        }),
+      },
+      {
+        name: "missing markets property",
+        responder: () => makeJsonResp(200, { total_markets: 5 }),
+      },
+      {
+        name: "null markets",
+        responder: () => makeJsonResp(200, { markets: null }),
+      },
+      {
+        name: "null entry in markets",
+        responder: () => makeJsonResp(200, { markets: [makeMarket("SOL"), null] }),
+      },
+      {
+        name: "primitive entry in markets",
+        responder: () => makeJsonResp(200, { markets: ["SOL"] }),
+      },
+      {
+        name: "empty symbol",
+        responder: () => makeJsonResp(200, { markets: [makeMarket("   ")] }),
+      },
+      {
+        name: "null market_status",
+        responder: () =>
+          makeJsonResp(200, {
+            markets: [makeMarket("SOL", { status: null })],
+          }),
+      },
+      {
+        name: "empty string market_status",
+        responder: () =>
+          makeJsonResp(200, {
+            markets: [makeMarket("SOL", { status: "   " })],
+          }),
+      },
+      {
+        name: "numeric market_status",
+        responder: () =>
+          makeJsonResp(200, {
+            markets: [makeMarket("SOL", { status: 1 })],
+          }),
+      },
+    ];
+
+    for (const tc of malformedCases) {
+      fetchHandler = async () => tc.responder();
+      expect(await perpsUi.loadPerpsMarkets(), tc.name).toBe(false);
+      expect(overviewCountEl.textContent, tc.name).toBe("Markets unavailable");
+      expect(explorerCountEl.textContent, tc.name).toBe(
+        "Active Phoenix markets unavailable (perp-api.phoenix.trade)",
+      );
+    }
+
+    // H. Refresh after prior success: load 3 markets -> failing refresh clears stale count & data
+    fetchHandler = async () =>
+      makeJsonResp(200, {
+        markets: [makeMarket("SOL"), makeMarket("JUP"), makeMarket("RAY")],
+        data_freshness: { freshness_status: "live" },
+      });
+    expect(await perpsUi.loadPerpsMarkets()).toBe(true);
+    expect(overviewCountEl.textContent).toBe("3 Active Markets");
+
+    let releaseFailedRefresh!: () => void;
+    const failedRefreshGate = new Promise<void>((res) => {
+      releaseFailedRefresh = res;
+    });
+    fetchHandler = async () => {
+      await failedRefreshGate;
+      return makeJsonResp(503, { error: "Upstream refresh timeout" });
+    };
+    const refreshPromise = perpsUi.loadPerpsMarkets();
+    // Immediately enters loading state on refresh (does not show stale "3 Active Markets")
+    expect(overviewCountEl.textContent).toBe("Loading markets…");
+    expect(explorerCountEl.textContent).toBe("Loading live Phoenix markets…");
+    releaseFailedRefresh();
+    expect(await refreshPromise).toBe(false);
+    expect(overviewCountEl.textContent).toBe("Markets unavailable");
+    expect(explorerCountEl.textContent).toBe(
+      "Active Phoenix markets unavailable (perp-api.phoenix.trade)",
+    );
+    expect(explorerBodyEl.innerHTML).not.toContain("RAY");
+
+    // I. Out-of-order requests: req 1 delayed (10 markets), req 2 faster (2 markets)
+    //    Resolve req 2 first, then req 1 -> stale req 1 must NOT overwrite newer req 2 state
+    let releaseReq1!: () => void;
+    let releaseReq2!: () => void;
+    const req1Gate = new Promise<void>((res) => {
+      releaseReq1 = res;
+    });
+    const req2Gate = new Promise<void>((res) => {
+      releaseReq2 = res;
+    });
+    let seqCall = 0;
+    fetchHandler = async () => {
+      seqCall += 1;
+      if (seqCall === 1) {
+        await req1Gate;
+        return makeJsonResp(200, {
+          markets: Array.from({ length: 10 }, (_, idx) =>
+            makeMarket(`MKT${idx}`),
+          ),
+          data_freshness: { freshness_status: "live" },
+        });
+      }
+      await req2Gate;
+      return makeJsonResp(200, {
+        markets: [makeMarket("SOL"), makeMarket("BTC")],
+        data_freshness: { freshness_status: "live" },
+      });
+    };
+
+    const pReq1 = perpsUi.loadPerpsMarkets();
+    const pReq2 = perpsUi.loadPerpsMarkets();
+    releaseReq2();
+    expect(await pReq2).toBe(true);
+    expect(overviewCountEl.textContent).toBe("2 Active Markets");
+
+    releaseReq1();
+    expect(await pReq1).toBe(false);
+    expect(overviewCountEl.textContent).toBe("2 Active Markets");
+    expect(explorerCountEl.textContent).toBe(
+      "Showing 2 of 2 active live Phoenix perpetual markets (perp-api.phoenix.trade)",
+    );
+    expect(explorerBodyEl.innerHTML).not.toContain("MKT0");
+
+    // Also verify obsolete req 3 (delayed success) cannot overwrite newer req 4 (fast failure)
+    let releaseReq3!: () => void;
+    let releaseReq4!: () => void;
+    const req3Gate = new Promise<void>((res) => {
+      releaseReq3 = res;
+    });
+    const req4Gate = new Promise<void>((res) => {
+      releaseReq4 = res;
+    });
+    let seqCall2 = 0;
+    fetchHandler = async () => {
+      seqCall2 += 1;
+      if (seqCall2 === 1) {
+        await req3Gate;
+        return makeJsonResp(200, {
+          markets: [makeMarket("SOL"), makeMarket("ETH"), makeMarket("JUP")],
+          data_freshness: { freshness_status: "live" },
+        });
+      }
+      await req4Gate;
+      return makeJsonResp(503, { error: "Outage" });
+    };
+    const pReq3 = perpsUi.loadPerpsMarkets();
+    const pReq4 = perpsUi.loadPerpsMarkets();
+    releaseReq4();
+    expect(await pReq4).toBe(false);
+    expect(overviewCountEl.textContent).toBe("Markets unavailable");
+
+    releaseReq3();
+    expect(await pReq3).toBe(false);
+    expect(overviewCountEl.textContent).toBe("Markets unavailable");
+  });
 });

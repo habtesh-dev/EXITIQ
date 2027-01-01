@@ -41,6 +41,9 @@
     historyOpen: false,
     perpsMarkets: [],
     perpsMarketsLoaded: false,
+    perpsMarketsStatus: "loading", // "loading" | "ready" | "unavailable"
+    perpsMarketsRequestSeq: 0,
+    perpsMarketsInFlightPromise: null,
     perpsSelectedSymbol: "SOL",
     perpsSelectedSide: "long",
     perpsSnapshot: null,
@@ -654,6 +657,7 @@
     ctaStartAssessment: document.getElementById("cta-start-assessment"),
     ctaOpenHistorical: document.getElementById("cta-open-historical"),
     ctaOpenLearn: document.getElementById("cta-open-learn"),
+    overviewActiveMarketsCount: document.getElementById("overview-active-markets-count"),
     overviewHistoricalLink: document.getElementById("overview-historical-link"),
     learnToAssessmentBtn: document.getElementById("learn-to-assessment-btn"),
 
@@ -975,6 +979,11 @@
       if (section) {
         section.classList.toggle("hidden", key !== targetView);
       }
+    }
+
+    if (targetView === "overview") {
+      syncActiveMarketsCountUi();
+      await ensurePerpsMarketsLoaded(false);
     }
 
     if (targetView === "historical") {
@@ -4349,31 +4358,132 @@
     }
   }
 
-  async function loadPerpsMarkets() {
-    const resp = await fetch("/api/perps/markets");
-    const data = await safeParseJson(resp);
-    if (!resp.ok || !data || !Array.isArray(data.markets)) {
-      const msg = formatApiError(
-        resp,
-        data,
-        "Live Phoenix perpetual markets are currently unavailable",
+  function isValidBrowserPerpsMarketItem(item) {
+    if (!isPlainBrowserRecord(item)) return false;
+    if (!isNonEmptyBrowserString(item.symbol)) return false;
+    if (item.market_status !== undefined) {
+      if (!isNonEmptyBrowserString(item.market_status)) return false;
+    }
+    return true;
+  }
+
+  function formatActiveMarketsCountLabel(status, count) {
+    if (status === "loading") {
+      return "Loading markets…";
+    }
+    if (status === "ready" && Number.isSafeInteger(count) && count >= 0) {
+      return count === 1 ? "1 Active Market" : `${count} Active Markets`;
+    }
+    return "Markets unavailable";
+  }
+
+  function syncActiveMarketsCountUi() {
+    if (el.overviewActiveMarketsCount) {
+      el.overviewActiveMarketsCount.textContent = formatActiveMarketsCountLabel(
+        state.perpsMarketsStatus,
+        state.perpsMarkets.length,
       );
+    }
+    if (el.marketsCountMeta) {
+      if (state.perpsMarketsStatus === "loading") {
+        el.marketsCountMeta.textContent = "Loading live Phoenix markets…";
+      } else if (state.perpsMarketsStatus === "unavailable") {
+        el.marketsCountMeta.textContent =
+          "Active Phoenix markets unavailable (perp-api.phoenix.trade)";
+      }
+    }
+  }
+
+  function ensurePerpsMarketsLoaded(forceReload = false) {
+    if (!forceReload && state.perpsMarketsLoaded && state.perpsMarketsStatus === "ready") {
+      syncActiveMarketsCountUi();
+      return Promise.resolve(true);
+    }
+    if (!forceReload && state.perpsMarketsInFlightPromise) {
+      return state.perpsMarketsInFlightPromise;
+    }
+    return loadPerpsMarkets();
+  }
+
+  async function loadPerpsMarkets() {
+    const reqSeq = ++state.perpsMarketsRequestSeq;
+    state.perpsMarketsStatus = "loading";
+    syncActiveMarketsCountUi();
+    renderMarketsExplorerTable();
+
+    const applyFailure = (msg) => {
+      if (reqSeq !== state.perpsMarketsRequestSeq) return false;
+      state.perpsMarkets = [];
+      state.perpsMarketsLoaded = false;
+      state.perpsMarketsStatus = "unavailable";
+      syncActiveMarketsCountUi();
+      renderPerpsMarketDropdown();
+      renderMarketsExplorerTable();
       renderPerpsUnavailableState(msg, () => void ensurePerpsInitialized(true));
       return false;
+    };
+
+    const runPromise = (async () => {
+      let resp;
+      try {
+        resp = await fetch("/api/perps/markets");
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? `Live Phoenix perpetual markets are currently unavailable: ${err.message}`
+            : "Live Phoenix perpetual markets are currently unavailable";
+        return applyFailure(msg);
+      }
+
+      if (reqSeq !== state.perpsMarketsRequestSeq) return false;
+
+      const data = await safeParseJson(resp);
+      if (reqSeq !== state.perpsMarketsRequestSeq) return false;
+
+      if (
+        !resp.ok ||
+        !isPlainBrowserRecord(data) ||
+        !Array.isArray(data.markets) ||
+        !data.markets.every(isValidBrowserPerpsMarketItem)
+      ) {
+        const msg = formatApiError(
+          resp,
+          data,
+          "Live Phoenix perpetual markets are currently unavailable",
+        );
+        return applyFailure(msg);
+      }
+
+      const activeMarkets = data.markets.filter(
+        (m) => m.market_status === undefined || m.market_status === "active",
+      );
+
+      state.perpsMarkets = activeMarkets;
+      state.perpsMarketsLoaded = true;
+      state.perpsMarketsStatus = "ready";
+      if (
+        !state.perpsMarkets.some((m) => m.symbol === state.perpsSelectedSymbol) &&
+        state.perpsMarkets.length > 0
+      ) {
+        state.perpsSelectedSymbol = state.perpsMarkets[0].symbol;
+      }
+      updatePerpsBannerFromFreshness(
+        data.data_freshness?.freshness_status || "live",
+      );
+      renderPerpsMarketDropdown();
+      syncActiveMarketsCountUi();
+      renderMarketsExplorerTable();
+      return true;
+    })();
+
+    state.perpsMarketsInFlightPromise = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      if (reqSeq === state.perpsMarketsRequestSeq) {
+        state.perpsMarketsInFlightPromise = null;
+      }
     }
-    state.perpsMarkets = data.markets;
-    state.perpsMarketsLoaded = true;
-    if (
-      !state.perpsMarkets.some((m) => m.symbol === state.perpsSelectedSymbol) &&
-      state.perpsMarkets.length > 0
-    ) {
-      state.perpsSelectedSymbol = state.perpsMarkets[0].symbol;
-    }
-    updatePerpsBannerFromFreshness(
-      data.data_freshness?.freshness_status || "live",
-    );
-    renderPerpsMarketDropdown();
-    return true;
   }
 
   async function loadPerpsMarketTelemetry(symbol) {
@@ -4995,6 +5105,21 @@
 
   function renderMarketsExplorerTable() {
     if (!el.marketsTableBody) return;
+    if (state.perpsMarketsStatus === "loading") {
+      if (el.marketsCountMeta) {
+        el.marketsCountMeta.textContent = "Loading live Phoenix markets…";
+      }
+      el.marketsTableBody.innerHTML = `<tr><td colspan="6" class="empty-inline" style="padding:18px;">Loading active Phoenix perpetual markets…</td></tr>`;
+      return;
+    }
+    if (state.perpsMarketsStatus === "unavailable") {
+      if (el.marketsCountMeta) {
+        el.marketsCountMeta.textContent =
+          "Active Phoenix markets unavailable (perp-api.phoenix.trade)";
+      }
+      el.marketsTableBody.innerHTML = `<tr><td colspan="6" class="empty-inline" style="padding:18px;">Active Phoenix perpetual markets are currently unavailable.</td></tr>`;
+      return;
+    }
     const filtered = getFilteredExplorerMarkets();
     if (el.marketsCountMeta) {
       el.marketsCountMeta.textContent = `Showing ${filtered.length} of ${state.perpsMarkets.length} active live Phoenix perpetual markets (perp-api.phoenix.trade)`;
@@ -5152,7 +5277,7 @@
 
   async function ensureMarketsExplorerInitialized(forceReload = false) {
     if (forceReload || !state.perpsMarketsLoaded) {
-      await loadPerpsMarkets();
+      await ensurePerpsMarketsLoaded(forceReload);
     }
     renderMarketsExplorerTable();
     if (
@@ -5699,7 +5824,7 @@
 
   async function ensurePerpsInitialized(forceReload = false) {
     if (forceReload || !state.perpsMarketsLoaded) {
-      const ok = await loadPerpsMarkets();
+      const ok = await ensurePerpsMarketsLoaded(forceReload);
       if (!ok) return;
     }
     if (forceReload || !state.perpsSnapshot) {
@@ -5875,7 +6000,7 @@
 
       await switchView("perps", { skipPerpsAutoInit: true });
       if (!state.perpsMarketsLoaded) {
-        const ok = await loadPerpsMarkets();
+        const ok = await ensurePerpsMarketsLoaded(false);
         if (!ok) return;
       }
       if (el.perpsMarketSelect) el.perpsMarketSelect.value = sym;
@@ -6167,6 +6292,9 @@
       saveCurrentPerpsSnapshot,
       openSavedPerpsAssessment,
       renderPerpsAssessment,
+      loadPerpsMarkets,
+      renderMarketsExplorerTable,
+      switchView,
       buildPayloadFromAssessment,
       applyAssessmentInputsToForm,
       buildPerpsPayloadFromForm,
