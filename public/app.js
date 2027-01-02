@@ -257,6 +257,190 @@
     "intra_tx_sweep_bps",
     "timestamp_utc",
   ]);
+  const STRICT_BROWSER_ISO_8601_PATTERN =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+  const SAFE_BROWSER_CALENDAR_ID_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
+  const VALID_BROWSER_MARKET_CALENDAR_STATUSES = new Set([
+    "available",
+    "not_found",
+    "unavailable",
+    "not_queried",
+  ]);
+  const VALID_BROWSER_MARKET_CALENDAR_STATES = new Set(["open", "afterHours"]);
+  const ALLOWED_BROWSER_MARKET_CALENDAR_CONTEXT_KEYS = new Set([
+    "available",
+    "status",
+    "freshness_status",
+    "fetched_at_utc",
+    "market_calendar_id",
+    "loaded_at_utc",
+    "current_state",
+    "next_market_state",
+    "utc_next_transition",
+    "disclosure",
+    "warning",
+  ]);
+  const ALLOWED_BROWSER_MARKET_CALENDAR_SNAPSHOT_KEYS = new Set([
+    ...ALLOWED_BROWSER_MARKET_CALENDAR_CONTEXT_KEYS,
+    "from_cache",
+  ]);
+
+  function parseStrictBrowserIso8601Ms(raw) {
+    if (typeof raw !== "string" || raw.length === 0 || raw.length > 64) {
+      return null;
+    }
+    const match = STRICT_BROWSER_ISO_8601_PATTERN.exec(raw);
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const tz = match[8];
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      hour > 23 ||
+      minute > 59 ||
+      second > 59
+    ) {
+      return null;
+    }
+    const utcDateCheck = new Date(Date.UTC(year, month - 1, day));
+    if (
+      utcDateCheck.getUTCFullYear() !== year ||
+      utcDateCheck.getUTCMonth() !== month - 1 ||
+      utcDateCheck.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    if (tz && tz !== "Z") {
+      const tzHours = Number(tz.slice(1, 3));
+      const tzMins = Number(tz.slice(4, 6));
+      if (tzHours > 23 || tzMins > 59) {
+        return null;
+      }
+    }
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function isValidBrowserMarketCalendarRecord(mcc, allowFromCache = false) {
+    if (!isPlainBrowserRecord(mcc)) return false;
+    const allowedKeys = allowFromCache
+      ? ALLOWED_BROWSER_MARKET_CALENDAR_SNAPSHOT_KEYS
+      : ALLOWED_BROWSER_MARKET_CALENDAR_CONTEXT_KEYS;
+    if (!hasOnlyAllowedBrowserOwnKeys(mcc, allowedKeys)) {
+      return false;
+    }
+    if (typeof mcc.available !== "boolean") return false;
+    if (
+      typeof mcc.status !== "string" ||
+      !VALID_BROWSER_MARKET_CALENDAR_STATUSES.has(mcc.status)
+    ) {
+      return false;
+    }
+    if (
+      mcc.freshness_status !== "live" &&
+      mcc.freshness_status !== "stale" &&
+      mcc.freshness_status !== "unavailable"
+    ) {
+      return false;
+    }
+    if (
+      allowFromCache &&
+      mcc.from_cache !== undefined &&
+      typeof mcc.from_cache !== "boolean"
+    ) {
+      return false;
+    }
+    if (
+      mcc.fetched_at_utc !== null &&
+      !(
+        isNonEmptyBrowserString(mcc.fetched_at_utc) &&
+        parseStrictBrowserIso8601Ms(mcc.fetched_at_utc) !== null
+      )
+    ) {
+      return false;
+    }
+    if (
+      mcc.market_calendar_id !== null &&
+      !isNonEmptyBrowserString(mcc.market_calendar_id)
+    ) {
+      return false;
+    }
+    if (
+      mcc.loaded_at_utc !== null &&
+      !(
+        isNonEmptyBrowserString(mcc.loaded_at_utc) &&
+        parseStrictBrowserIso8601Ms(mcc.loaded_at_utc) !== null
+      )
+    ) {
+      return false;
+    }
+    if (
+      mcc.current_state !== null &&
+      !(
+        typeof mcc.current_state === "string" &&
+        VALID_BROWSER_MARKET_CALENDAR_STATES.has(mcc.current_state)
+      )
+    ) {
+      return false;
+    }
+    if (
+      mcc.next_market_state !== null &&
+      !(
+        typeof mcc.next_market_state === "string" &&
+        VALID_BROWSER_MARKET_CALENDAR_STATES.has(mcc.next_market_state)
+      )
+    ) {
+      return false;
+    }
+    if (
+      mcc.utc_next_transition !== null &&
+      !(
+        isNonEmptyBrowserString(mcc.utc_next_transition) &&
+        parseStrictBrowserIso8601Ms(mcc.utc_next_transition) !== null
+      )
+    ) {
+      return false;
+    }
+    if (!isNonEmptyBrowserString(mcc.disclosure)) return false;
+    if (mcc.warning !== null && typeof mcc.warning !== "string") return false;
+
+    if (mcc.available === true) {
+      if (
+        mcc.status !== "available" ||
+        mcc.freshness_status === "unavailable" ||
+        mcc.current_state === null ||
+        mcc.market_calendar_id === null ||
+        mcc.loaded_at_utc === null ||
+        mcc.fetched_at_utc === null
+      ) {
+        return false;
+      }
+    } else {
+      if (
+        mcc.status === "available" ||
+        mcc.freshness_status !== "unavailable" ||
+        mcc.current_state !== null ||
+        mcc.next_market_state !== null ||
+        mcc.utc_next_transition !== null ||
+        mcc.market_calendar_id !== null ||
+        mcc.loaded_at_utc !== null
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isValidBrowserMarketCalendarContext(mcc) {
+    return isValidBrowserMarketCalendarRecord(mcc, false);
+  }
 
   function isGenuinePlainObjectPrototype(proto) {
     if (proto === null || typeof proto !== "object") return false;
@@ -791,6 +975,13 @@
         typeof serializedRfc !== "string" ||
         getUtf8ByteLength(serializedRfc) >= MAX_BROWSER_FILLS_SUMMARY_BYTES
       ) {
+        return false;
+      }
+    }
+
+    // Optional additive M5-A market_calendar_context (omitted on v1.0–M4 snapshots)
+    if (value.market_calendar_context !== undefined) {
+      if (!isValidBrowserMarketCalendarContext(value.market_calendar_context)) {
         return false;
       }
     }
@@ -3582,6 +3773,9 @@
         </div>
       `;
     })();
+    const telemetryCalendarStripHtml = renderPerpsTelemetryCalendarStripHtml(
+      snapshot.market_calendar,
+    );
 
     el.perpsMarketBar.innerHTML = `
       ${telemetryWarnings
@@ -3619,6 +3813,7 @@
         </div>
       </div>
       ${telemetryStatsStripHtml}
+      ${telemetryCalendarStripHtml}
     `;
   }
 
@@ -5104,6 +5299,237 @@
     `;
   }
 
+  function formatM5CalendarUtcTimestamp(isoStr) {
+    const ms = parseStrictBrowserIso8601Ms(isoStr);
+    if (ms === null) return null;
+    const d = new Date(ms);
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const datePart = `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+    const sec = d.getUTCSeconds();
+    const timePart =
+      sec === 0
+        ? `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`
+        : `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(sec)}`;
+    return `${datePart} ${timePart} UTC`;
+  }
+
+  function formatM5SafeCalendarId(rawId) {
+    if (!isNonEmptyBrowserString(rawId)) return null;
+    const trimmed = rawId.trim();
+    if (
+      trimmed.includes("://") ||
+      !SAFE_BROWSER_CALENDAR_ID_PATTERN.test(trimmed)
+    ) {
+      return null;
+    }
+    return trimmed;
+  }
+
+  function resolveM5CalendarViewModel(rawCalendar, options = {}) {
+    if (rawCalendar === undefined) {
+      return { kind: "omitted" };
+    }
+    const allowFromCache = Boolean(options.allowFromCache);
+    if (!isValidBrowserMarketCalendarRecord(rawCalendar, allowFromCache)) {
+      return {
+        kind: "unavailable",
+        stateKey: "unavailable",
+        failClosed: true,
+        isStale: false,
+        badgeLabel: "SESSION: UNAVAILABLE",
+        badgeClass: "badge-unavailable",
+        freshnessLabel: "UNAVAILABLE",
+        freshnessClass: "badge-unavailable",
+        summaryText:
+          "Market calendar session context failed structural validation and is displayed as unavailable. Core order-book exit-risk calculations above are unaffected.",
+        nextTransitionUtc: null,
+        nextStateLabel: null,
+        loadedAtUtc: null,
+        calendarId: null,
+      };
+    }
+
+    if (rawCalendar.status === "not_queried") {
+      return { kind: "not_queried" };
+    }
+
+    if (rawCalendar.available !== true || rawCalendar.status !== "available") {
+      const isNotFound = rawCalendar.status === "not_found";
+      return {
+        kind: "unavailable",
+        stateKey: "unavailable",
+        failClosed: false,
+        isStale: false,
+        badgeLabel: "SESSION: UNAVAILABLE",
+        badgeClass: "badge-unavailable",
+        freshnessLabel: "UNAVAILABLE",
+        freshnessClass: "badge-unavailable",
+        summaryText: isNotFound
+          ? "No Phoenix calendar transition record was found (HTTP 404). Session status is unavailable and is not inferred as open or 24/7."
+          : "Market calendar session status is currently unavailable (timeout, upstream error, or blocked redirect). Session state is not inferred, and core exit-risk calculations above are unaffected.",
+        nextTransitionUtc: null,
+        nextStateLabel: null,
+        loadedAtUtc: null,
+        calendarId: null,
+      };
+    }
+
+    const isAfterHours = rawCalendar.current_state === "afterHours";
+    const stateKey = isAfterHours ? "afterHours" : "open";
+    const stateLabel = isAfterHours ? "AFTER-HOURS" : "OPEN";
+    const isStale = rawCalendar.freshness_status === "stale";
+    const isCachedLive =
+      !isStale && allowFromCache && rawCalendar.from_cache === true;
+    const nextTransitionUtc =
+      rawCalendar.utc_next_transition !== null
+        ? formatM5CalendarUtcTimestamp(rawCalendar.utc_next_transition)
+        : null;
+    const nextStateLabel =
+      rawCalendar.next_market_state === "open"
+        ? "Open"
+        : rawCalendar.next_market_state === "afterHours"
+          ? "After-Hours"
+          : null;
+    const loadedAtUtc =
+      rawCalendar.loaded_at_utc !== null
+        ? formatM5CalendarUtcTimestamp(rawCalendar.loaded_at_utc)
+        : null;
+    const calendarId = formatM5SafeCalendarId(rawCalendar.market_calendar_id);
+
+    if (isStale) {
+      return {
+        kind: "available",
+        stateKey,
+        failClosed: false,
+        isStale: true,
+        badgeLabel: `STALE · ${stateLabel}`,
+        badgeClass: "badge-calendar-stale",
+        freshnessLabel: "STALE CACHE",
+        freshnessClass: "badge-stale",
+        summaryText: isAfterHours
+          ? "Previously obtained session status was AFTER-HOURS, but this calendar cache entry is stale and may not reflect the current session. Informational only — core exit-risk calculations are unaffected."
+          : "Previously obtained session status was OPEN, but this calendar cache entry is stale and may not reflect the current session. Informational only — core exit-risk calculations are unaffected.",
+        nextTransitionUtc,
+        nextStateLabel,
+        loadedAtUtc,
+        calendarId,
+      };
+    }
+
+    return {
+      kind: "available",
+      stateKey,
+      failClosed: false,
+      isStale: false,
+      badgeLabel: `SESSION: ${stateLabel}`,
+      badgeClass: isAfterHours
+        ? "badge-calendar-afterhours"
+        : "badge-calendar-open",
+      freshnessLabel: isCachedLive ? "CACHED" : "LIVE",
+      freshnessClass: isCachedLive ? "badge-cached" : "badge-live",
+      summaryText: isAfterHours
+        ? "Phoenix market calendar reports after-hours pricing mode. Phoenix documents tightened mark-price movement bounds during after-hours/internal-pricing periods. Informational only — core exit-risk calculations are unaffected."
+        : "Phoenix market calendar reports regular open session hours. Informational only — does not guarantee execution or alter core exit-risk calculations.",
+      nextTransitionUtc,
+      nextStateLabel,
+      loadedAtUtc,
+      calendarId,
+    };
+  }
+
+  function renderPerpsTelemetryCalendarStripHtml(snapshotCalendar) {
+    const vm = resolveM5CalendarViewModel(snapshotCalendar, {
+      allowFromCache: true,
+    });
+    if (vm.kind === "omitted" || vm.kind === "not_queried") {
+      return "";
+    }
+    const transitionInline = vm.nextTransitionUtc
+      ? `<span>Next Transition: <strong data-m5-telemetry-transition>${esc(vm.nextTransitionUtc)}${vm.nextStateLabel ? ` → ${esc(vm.nextStateLabel)}` : ""}</strong></span>`
+      : vm.kind === "available"
+        ? `<span>Next Transition: <strong data-m5-telemetry-transition>Not scheduled / unavailable</strong></span>`
+        : "";
+    return `
+      <div class="m5-telemetry-calendar-strip${vm.isStale ? " is-stale" : ""}${vm.kind === "unavailable" ? " is-unavailable" : ""}" data-m5-telemetry-calendar data-m5-calendar-state="${esc(vm.stateKey)}" data-m5-calendar-stale="${String(vm.isStale)}" data-m5-calendar-fail-closed="${String(vm.failClosed)}">
+        <div class="m5-telemetry-calendar-items">
+          <span>Market Session:</span>
+          <span class="badge ${esc(vm.badgeClass)}" data-m5-telemetry-badge>${esc(vm.badgeLabel)}</span>
+          ${transitionInline}
+        </div>
+        <div class="m5-telemetry-calendar-meta">
+          <span class="badge ${esc(vm.freshnessClass)}" data-m5-telemetry-freshness>${esc(vm.freshnessLabel)}</span>
+          <span class="muted-caption">Informational only · Read-only</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPerpsMarketCalendarHtml(calendarContext) {
+    const vm = resolveM5CalendarViewModel(calendarContext, {
+      allowFromCache: false,
+    });
+    if (vm.kind === "omitted" || vm.kind === "not_queried") {
+      return "";
+    }
+
+    const bodyHtml =
+      vm.kind === "unavailable"
+        ? `
+          <div class="m4-unavailable-box m5-calendar-unavailable-box" data-m5-calendar-unavailable>
+            <strong>Market session disclosure unavailable.</strong>
+            ${esc(vm.summaryText)}
+          </div>
+          <p class="m4-disclosure-note">
+            <strong>Read-Only Session Boundary:</strong> Calendar metadata is informational only, does not change core exit-risk math, and external calendar URIs are never followed or displayed.
+          </p>
+        `
+        : `
+          ${
+            vm.isStale
+              ? `<div class="m4-warning-banner" role="status" data-m5-calendar-stale-warning><strong>Stale Session Cache:</strong> This previously fetched session state is stale and must not be treated as live market-session status.</div>`
+              : ""
+          }
+          <div class="m5-session-grid">
+            <div class="m4-stat-cell">
+              <span class="m4-stat-label">Reported Session State</span>
+              <strong class="m4-stat-val" data-m5-calendar-state-label>${esc(vm.stateKey === "afterHours" ? "After-Hours" : "Open")}${vm.isStale ? " (Stale)" : ""}</strong>
+              <span class="m4-stat-sub">${vm.stateKey === "afterHours" ? "Phoenix afterHours pricing mode" : "Phoenix regular open session"}</span>
+            </div>
+            <div class="m4-stat-cell">
+              <span class="m4-stat-label">Next Scheduled Transition (UTC)</span>
+              <strong class="m4-stat-val${vm.nextTransitionUtc ? "" : " is-unavailable"}" data-m5-calendar-transition>${esc(vm.nextTransitionUtc || "Not scheduled / unavailable")}</strong>
+              <span class="m4-stat-sub">${vm.nextTransitionUtc && vm.nextStateLabel ? `Next state: ${esc(vm.nextStateLabel)}` : "Displayed only when a valid UTC timestamp is available"}</span>
+            </div>
+            <div class="m4-stat-cell">
+              <span class="m4-stat-label">Calendar Freshness &amp; Source</span>
+              <strong class="m4-stat-val" data-m5-calendar-freshness-label>${esc(vm.freshnessLabel)}</strong>
+              <span class="m4-stat-sub">${vm.calendarId ? `Calendar ID: ${esc(vm.calendarId)}` : "Phoenix public calendar endpoint"}${vm.loadedAtUtc ? ` · Loaded ${esc(vm.loadedAtUtc)}` : ""}</span>
+            </div>
+          </div>
+          <p class="m4-disclosure-note" data-m5-calendar-disclosure>
+            <strong>Informational Read-Only Context:</strong> ${esc(vm.summaryText)} External calendar URIs and raw provider payloads are never followed or displayed.
+          </p>
+        `;
+
+    return `
+      <section class="v2-subcard m4-section-card m5-session-card${vm.isStale ? " is-stale" : ""}" data-m5-section="market-calendar" data-m5-calendar-state="${esc(vm.stateKey)}" data-m5-calendar-stale="${String(vm.isStale)}" data-m5-calendar-fail-closed="${String(vm.failClosed)}">
+        <div class="v2-subcard-head">
+          <div>
+            <h4>Market Session Disclosure</h4>
+            <span class="muted-caption">Read-only Phoenix calendar transition context · Does not alter exit-risk calculations</span>
+          </div>
+          <div class="m4-head-badges">
+            <span class="badge ${esc(vm.badgeClass)}" data-m5-calendar-badge>${esc(vm.badgeLabel)}</span>
+            <span class="badge ${esc(vm.freshnessClass)}" data-m5-calendar-freshness>${esc(vm.freshnessLabel)}</span>
+          </div>
+        </div>
+        <div class="v2-subcard-body">
+          ${bodyHtml}
+        </div>
+      </section>
+    `;
+  }
+
   function buildPerpsPlainTextSummary(result) {
     const pos = result.position;
     const exec = result.exit_execution_estimate;
@@ -5199,6 +5625,20 @@
       } else {
         lines.push(
           `Observed Recent Fills: ${String(rfc.status || "unavailable").toUpperCase()} (${rfc.warning || "optional feed notice"})`,
+        );
+      }
+    }
+    if (result.market_calendar_context !== undefined) {
+      const calVm = resolveM5CalendarViewModel(result.market_calendar_context, {
+        allowFromCache: false,
+      });
+      if (calVm.kind === "available") {
+        lines.push(
+          `Market Session (${calVm.freshnessLabel}): ${calVm.badgeLabel}${calVm.nextTransitionUtc ? ` | Next Transition: ${calVm.nextTransitionUtc}${calVm.nextStateLabel ? ` → ${calVm.nextStateLabel}` : ""}` : ""} (informational read-only context)`,
+        );
+      } else if (calVm.kind === "unavailable") {
+        lines.push(
+          `Market Session: UNAVAILABLE (session state not inferred; informational read-only context)`,
         );
       }
     }
@@ -5673,6 +6113,8 @@
           </div>
           ${risksHtml}
         </div>
+
+        ${renderPerpsMarketCalendarHtml(result.market_calendar_context)}
 
         ${renderPerpsMarketStatsHtml(result.market_stats_context, matchingMarketStats, ctx)}
 
@@ -7007,6 +7449,24 @@
         `
         : "";
 
+      const inspectorCalendarHtml = (() => {
+        const vm = resolveM5CalendarViewModel(snap.market_calendar, {
+          allowFromCache: true,
+        });
+        if (vm.kind === "omitted" || vm.kind === "not_queried") return "";
+        return `
+          <div class="m4-inspector-section" data-m5-inspector-calendar data-m5-calendar-state="${esc(vm.stateKey)}" data-m5-calendar-stale="${String(vm.isStale)}">
+            <div class="m4-inspector-section-head">
+              <span>Market Session Disclosure</span>
+              <span class="badge ${esc(vm.badgeClass)}">${esc(vm.badgeLabel)}</span>
+            </div>
+            <p class="muted-caption">
+              ${esc(vm.summaryText)}${vm.nextTransitionUtc ? ` Next transition: <strong>${esc(vm.nextTransitionUtc)}${vm.nextStateLabel ? ` → ${esc(vm.nextStateLabel)}` : ""}</strong>.` : ""}
+            </p>
+          </div>
+        `;
+      })();
+
       el.marketsInspectorBody.innerHTML = `
         <div class="v4-inspector-head">
           <div>
@@ -7046,6 +7506,7 @@
           ${inspectorBalance.trackHtml}
         </div>
 
+        ${inspectorCalendarHtml}
         ${inspectorStatsHtml}
         ${inspectorFillsHtml}
 
@@ -8182,6 +8643,10 @@
       renderOrderbookConcentrationHtml,
       renderPerpsMarketStatsHtml,
       renderPerpsRecentFillsHtml,
+      renderPerpsMarketCalendarHtml,
+      renderPerpsTelemetryCalendarStripHtml,
+      parseStrictBrowserIso8601Ms,
+      isValidBrowserMarketCalendarContext,
       freshnessBadgeHtml,
       formatPerpsFeedFreshnessBadgeHtml,
       renderPerpsTelemetryBar,

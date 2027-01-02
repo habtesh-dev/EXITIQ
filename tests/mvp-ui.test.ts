@@ -4968,6 +4968,7 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     const quickPillJup = makeEl("pill-jup");
     (quickPillJup.dataset as Record<string, string>).perpSym = "JUP";
 
+    const storage = new Map<string, string>();
     const uiSandbox: Record<string, unknown> = {
       EXITIQ_UI: utilsSandbox.EXITIQ_UI,
       __EXITIQ_SKIP_AUTO_INIT__: true,
@@ -4978,9 +4979,13 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
       setTimeout,
       clearTimeout,
       localStorage: {
-        getItem: () => null,
-        setItem: () => {},
-        removeItem: () => {},
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storage.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          storage.delete(k);
+        },
       },
       navigator: { clipboard: { writeText: async () => {} } },
       location: {
@@ -5052,6 +5057,7 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     return {
       perpsUi: uiSandbox.EXITIQ_PERPS_UI as Record<string, unknown>,
       elMap,
+      storage,
       quickPillSol,
       quickPillJup,
       getEl: (id: string) => elMap.get(id)!,
@@ -6818,5 +6824,633 @@ describe("EXITIQ MVP v0.1 — Dashboard Refinement, Dual-Panel Charts & UX Tests
     expect(String(getEl("perps-results-view").innerHTML)).toContain(
       "JUP Perpetual",
     );
+  });
+
+  // =========================================================================
+  // M5-B: RWA MARKET-SESSION DISCLOSURE, BROWSER VALIDATION & ISOLATION
+  // =========================================================================
+
+  it("M5-B: renders OPEN, AFTER-HOURS, UNAVAILABLE, STALE, UTC transitions, and omits legacy/not_queried without 24/7 claims", () => {
+    const { perpsUi, getEl } = createM4UiHarness();
+    const renderCalendar = perpsUi.renderPerpsMarketCalendarHtml as (
+      ctx: unknown,
+    ) => string;
+    const renderTelemetryStrip =
+      perpsUi.renderPerpsTelemetryCalendarStripHtml as (cal: unknown) => string;
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+    const buildPlain = perpsUi.buildPerpsPlainTextSummary as (
+      res: unknown,
+    ) => string;
+
+    const baseCal = {
+      available: true,
+      status: "available" as const,
+      freshness_status: "live" as const,
+      fetched_at_utc: "2026-05-01T14:05:00.000Z",
+      market_calendar_id: "us-equities-nyse",
+      loaded_at_utc: "2026-05-01T14:00:00Z",
+      current_state: "open" as const,
+      next_market_state: "afterHours" as const,
+      utc_next_transition: "2026-05-01T20:00:00Z",
+      disclosure: "Informational calendar context.",
+      warning: null,
+    };
+
+    // 1. OPEN rendering + valid UTC transition
+    const openHtml = renderCalendar(baseCal);
+    expect(openHtml).toContain('data-m5-section="market-calendar"');
+    expect(openHtml).toContain('data-m5-calendar-state="open"');
+    expect(openHtml).toContain('data-m5-calendar-stale="false"');
+    expect(openHtml).toContain("SESSION: OPEN");
+    expect(openHtml).toContain("2026-05-01 20:00 UTC");
+    expect(openHtml).toContain("Next state: After-Hours");
+    expect(openHtml).toContain("us-equities-nyse");
+    expect(openHtml).toContain("LIVE");
+
+    // 2. AFTER-HOURS rendering + null transition (no invented time)
+    const afterHoursCal = {
+      ...baseCal,
+      current_state: "afterHours" as const,
+      next_market_state: null,
+      utc_next_transition: null,
+    };
+    const ahHtml = renderCalendar(afterHoursCal);
+    expect(ahHtml).toContain('data-m5-calendar-state="afterHours"');
+    expect(ahHtml).toContain("SESSION: AFTER-HOURS");
+    expect(ahHtml).toContain("After-Hours");
+    expect(ahHtml).toContain("Not scheduled / unavailable");
+    expect(ahHtml).toContain("after-hours/internal-pricing");
+
+    // 3. UNAVAILABLE rendering (404 not_found and unavailable timeout/redirect)
+    const notFoundCal = {
+      available: false,
+      status: "not_found" as const,
+      freshness_status: "unavailable" as const,
+      fetched_at_utc: "2026-05-01T14:05:00.000Z",
+      market_calendar_id: null,
+      loaded_at_utc: null,
+      current_state: null,
+      next_market_state: null,
+      utc_next_transition: null,
+      disclosure: "Informational calendar context.",
+      warning: "HTTP 404",
+    };
+    const nfHtml = renderCalendar(notFoundCal);
+    expect(nfHtml).toContain('data-m5-calendar-state="unavailable"');
+    expect(nfHtml).toContain("SESSION: UNAVAILABLE");
+    expect(nfHtml).toContain("HTTP 404");
+    expect(nfHtml).toContain("not inferred as open or 24/7");
+    expect(nfHtml).not.toContain("SESSION: OPEN");
+
+    const unavailCal = {
+      ...notFoundCal,
+      status: "unavailable" as const,
+      fetched_at_utc: null,
+      warning: "timeout",
+    };
+    const unavailHtml = renderCalendar(unavailCal);
+    expect(unavailHtml).toContain('data-m5-calendar-state="unavailable"');
+    expect(unavailHtml).toContain("SESSION: UNAVAILABLE");
+    expect(unavailHtml).toContain("timeout, upstream error, or blocked redirect");
+
+    // 4. STALE available state disclosure — MUST NEVER be labeled LIVE
+    const staleOpenCal = {
+      ...baseCal,
+      freshness_status: "stale" as const,
+      warning: "Serving cached Phoenix market calendar data (stale)",
+    };
+    const staleHtml = renderCalendar(staleOpenCal);
+    expect(staleHtml).toContain('data-m5-calendar-stale="true"');
+    expect(staleHtml).toContain("STALE · OPEN");
+    expect(staleHtml).toContain("STALE CACHE");
+    expect(staleHtml).toContain("data-m5-calendar-stale-warning");
+    expect(staleHtml).not.toContain('data-m5-calendar-freshness>LIVE<');
+
+    const staleStrip = renderTelemetryStrip({
+      ...staleOpenCal,
+      from_cache: true,
+    });
+    expect(staleStrip).toContain("STALE · OPEN");
+    expect(staleStrip).toContain("STALE CACHE");
+    expect(staleStrip).not.toContain(">LIVE<");
+
+    // 5. Missing (undefined) and not_queried (crypto / missing metadata) -> omitted cleanly, zero 24/7 claims
+    expect(renderCalendar(undefined)).toBe("");
+    expect(
+      renderCalendar({
+        ...notFoundCal,
+        status: "not_queried",
+        fetched_at_utc: null,
+        warning: null,
+      }),
+    ).toBe("");
+    expect(renderTelemetryStrip(undefined)).toBe("");
+    expect(
+      renderTelemetryStrip({
+        ...notFoundCal,
+        status: "not_queried",
+        from_cache: false,
+        fetched_at_utc: null,
+        warning: null,
+      }),
+    ).toBe("");
+
+    // 6. Plain-text summary reflects session state safely without raw URIs
+    const spySnap = makeM4Snapshot({
+      symbol: "SPY",
+      market: { ...makeM4Snapshot().market, symbol: "SPY", name: "SPDR S&P 500" },
+      market_calendar: { ...baseCal, from_cache: false },
+    });
+    const spyAssess = evaluatePerpsExitResilience(
+      { symbol: "SPY", side: "long", notional_usd: 100_000, leverage: 5 },
+      spySnap,
+    );
+    renderFull(spyAssess);
+    const rendered = String(getEl("perps-results-view").innerHTML);
+    expect(rendered).toContain('data-m5-section="market-calendar"');
+    expect(rendered).toContain("SESSION: OPEN");
+    expect(rendered).toContain("2026-05-01 20:00 UTC");
+    expect(rendered).toContain("Est. Cost to Close");
+
+    const plain = buildPlain(spyAssess);
+    expect(plain).toContain("Market Session (LIVE): SESSION: OPEN");
+    expect(plain).toContain("2026-05-01 20:00 UTC");
+    expect(plain).not.toContain("calendarUri");
+  });
+
+  it("M5-B: rejects invalid timestamps, 'closed' enum, contradictory states, XSS/calendarUri, and fails closed without corrupting valid assessments", () => {
+    const { perpsUi, getEl } = createM4UiHarness();
+    const parseIso = perpsUi.parseStrictBrowserIso8601Ms as (
+      v: unknown,
+    ) => number | null;
+    const isValidCal = perpsUi.isValidBrowserMarketCalendarContext as (
+      v: unknown,
+    ) => boolean;
+    const isValidAssess = perpsUi.isValidBrowserPerpsAssessment as (
+      v: unknown,
+    ) => boolean;
+    const renderCalendar = perpsUi.renderPerpsMarketCalendarHtml as (
+      v: unknown,
+    ) => string;
+    const renderFull = perpsUi.renderPerpsAssessment as (res: unknown) => void;
+
+    // Strict ISO-8601 validation
+    expect(parseIso("2026-05-01T20:00:00Z")).not.toBeNull();
+    expect(parseIso("2024-02-29T12:00:00+00:00")).not.toBeNull();
+    for (const badTs of [
+      "2026-02-30T00:00:00Z",
+      "2026-02-29T00:00:00Z",
+      "2026-05-01T20:00:00",
+      "2026-05-01T20:00:00+25:00",
+      "not-a-timestamp",
+      "",
+      null,
+      1777640000000,
+    ]) {
+      expect(parseIso(badTs)).toBeNull();
+    }
+
+    const validCal = {
+      available: true,
+      status: "available",
+      freshness_status: "live",
+      fetched_at_utc: "2026-05-01T14:05:00.000Z",
+      market_calendar_id: "us-equities-nyse",
+      loaded_at_utc: "2026-05-01T14:00:00Z",
+      current_state: "open",
+      next_market_state: "afterHours",
+      utc_next_transition: "2026-05-01T20:00:00Z",
+      disclosure: "Informational calendar context.",
+      warning: null,
+    };
+    expect(isValidCal(validCal)).toBe(true);
+
+    // Invalid enum ("closed"), invalid timestamps, contradictory fields, extra keys, __proto__
+    const invalidCalendars: unknown[] = [
+      null,
+      [],
+      "open",
+      { ...validCal, current_state: "closed" },
+      { ...validCal, next_market_state: "closed" },
+      { ...validCal, current_state: "halted" },
+      { ...validCal, utc_next_transition: "2026-02-30T00:00:00Z" },
+      { ...validCal, loaded_at_utc: "2026-05-01T14:00:00" },
+      { ...validCal, fetched_at_utc: "bad-ts" },
+      { ...validCal, available: true, current_state: null },
+      { ...validCal, available: true, status: "not_found" },
+      { ...validCal, available: true, freshness_status: "unavailable" },
+      { ...validCal, available: false, status: "not_found", freshness_status: "unavailable", current_state: "open" },
+      { ...validCal, available: false, status: "available", freshness_status: "unavailable", current_state: null },
+      { ...validCal, calendarUri: "https://evil.example/cal.json" },
+      { ...validCal, rawJson: "{}" },
+      JSON.parse(
+        `{"__proto__":{},"available":false,"status":"not_found","freshness_status":"unavailable","fetched_at_utc":null,"market_calendar_id":null,"loaded_at_utc":null,"current_state":null,"next_market_state":null,"utc_next_transition":null,"disclosure":"ok","warning":null}`,
+      ),
+    ];
+
+    for (const badCal of invalidCalendars) {
+      expect(isValidCal(badCal)).toBe(false);
+      const html = renderCalendar(badCal);
+      expect(html).toContain('data-m5-calendar-state="unavailable"');
+      expect(html).toContain('data-m5-calendar-fail-closed="true"');
+      expect(html).toContain("SESSION: UNAVAILABLE");
+      expect(html).not.toContain("https://evil.example/cal.json");
+      expect(html).not.toContain("calendarUri");
+    }
+
+    // XSS / untrusted upstream text injection attempts NEVER render unescaped HTML or raw provider text
+    const xssCal = {
+      ...validCal,
+      market_calendar_id: '<img src=x onerror="alert(1)">',
+      disclosure: '<script>alert("xss")</script> https://evil.example/secret',
+      warning: '<svg onload=alert(1)> raw upstream leak',
+    };
+    const xssHtml = renderCalendar(xssCal);
+    expect(xssHtml).not.toContain("<img");
+    expect(xssHtml).not.toContain("<script");
+    expect(xssHtml).not.toContain("<svg");
+    expect(xssHtml).not.toContain("https://evil.example/secret");
+    expect(xssHtml).not.toContain("raw upstream leak");
+
+    // Existing valid assessment rendering remains intact even when market_calendar_context is malformed
+    const baseAssess = evaluatePerpsExitResilience(
+      { symbol: "SOL", side: "long", notional_usd: 100_000, leverage: 5 },
+      makeM4Snapshot(),
+    );
+    const corruptedCalAssess = {
+      ...structuredClone(baseAssess),
+      market_calendar_context: { ...validCal, current_state: "closed" },
+    };
+    expect(isValidAssess(corruptedCalAssess)).toBe(false);
+    renderFull(corruptedCalAssess);
+    const fullHtml = String(getEl("perps-results-view").innerHTML);
+    expect(fullHtml).toContain("SOL Perpetual");
+    expect(fullHtml).toContain("Est. Cost to Close");
+    expect(fullHtml).toContain("Visible Depth Coverage");
+    expect(fullHtml).toContain('data-m5-calendar-fail-closed="true"');
+    expect(fullHtml).toContain("SESSION: UNAVAILABLE");
+
+    // Legacy assessment without market_calendar_context + unknown additive top-level field remain valid
+    const legacyWithAdditiveTopLevel = {
+      ...structuredClone(baseAssess),
+      future_optional_note: "preserved-for-forward-compat",
+    };
+    delete (legacyWithAdditiveTopLevel as Record<string, unknown>)
+      .market_calendar_context;
+    expect(isValidAssess(legacyWithAdditiveTopLevel)).toBe(true);
+  });
+
+  it("M5-B: isolates calendar context across market switches, historical snapshots, and browser localStorage round-trips", async () => {
+    const spySnapAfterHours = makeM4Snapshot({
+      symbol: "SPY",
+      orderbook_slot: 480_000_100,
+      market: { ...makeM4Snapshot().market, symbol: "SPY", name: "SPDR S&P 500" },
+      market_calendar: {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+        fetched_at_utc: "2026-05-01T21:00:00.000Z",
+        market_calendar_id: "us-equities-nyse",
+        loaded_at_utc: "2026-05-01T20:30:00Z",
+        current_state: "afterHours",
+        next_market_state: "open",
+        utc_next_transition: "2026-05-04T13:30:00Z",
+        disclosure: "Informational calendar context.",
+        warning: null,
+      },
+    });
+    const spySnapLiveOpen = makeM4Snapshot({
+      symbol: "SPY",
+      orderbook_slot: 480_000_200,
+      market: { ...makeM4Snapshot().market, symbol: "SPY", name: "SPDR S&P 500" },
+      market_calendar: {
+        available: true,
+        status: "available",
+        freshness_status: "live",
+        from_cache: false,
+        fetched_at_utc: "2026-05-04T14:00:00.000Z",
+        market_calendar_id: "us-equities-nyse",
+        loaded_at_utc: "2026-05-04T13:30:00Z",
+        current_state: "open",
+        next_market_state: "afterHours",
+        utc_next_transition: "2026-05-04T20:00:00Z",
+        disclosure: "Informational calendar context.",
+        warning: null,
+      },
+    });
+    const solSnapCrypto = makeM4Snapshot({
+      symbol: "SOL",
+      orderbook_slot: 480_000_300,
+      market_calendar: {
+        available: false,
+        status: "not_queried",
+        freshness_status: "unavailable",
+        from_cache: false,
+        fetched_at_utc: null,
+        market_calendar_id: null,
+        loaded_at_utc: null,
+        current_state: null,
+        next_market_state: null,
+        utc_next_transition: null,
+        disclosure: "Informational calendar context.",
+        warning: null,
+      },
+    });
+
+    const spySavedAssess = evaluatePerpsExitResilience(
+      { symbol: "SPY", side: "long", notional_usd: 100_000, leverage: 5 },
+      spySnapAfterHours,
+    );
+    const spyLegacyAssess = structuredClone(spySavedAssess) as unknown as Record<
+      string,
+      unknown
+    >;
+    delete spyLegacyAssess.market_calendar_context;
+
+    const jsonResp = (body: unknown) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => body,
+    });
+
+    let resolveDelayedSpy!: (v: unknown) => void;
+    let spyCallNum = 0;
+    const { perpsUi, getEl, storage } = createM4UiHarness(
+      async (url: string) => {
+        if (url === "/api/perps/market/SPY") {
+          spyCallNum += 1;
+          if (spyCallNum === 1) {
+            return await new Promise((r) => {
+              resolveDelayedSpy = r;
+            });
+          }
+          return jsonResp(spySnapLiveOpen);
+        }
+        if (url === "/api/perps/market/SOL") {
+          return jsonResp(solSnapCrypto);
+        }
+        return {
+          ok: false,
+          status: 404,
+          headers: { get: () => "application/json" },
+          json: async () => ({ error: "not found" }),
+        };
+      },
+    );
+
+    const applyStorageMode = perpsUi.applyStorageModeFromServer as (
+      mode: string,
+    ) => void;
+    applyStorageMode("BROWSER_LOCAL_STORAGE_DEMO");
+
+    // 1. Market switching without state leakage (including delayed out-of-order response)
+    const loadTelemetry = perpsUi.loadPerpsMarketTelemetry as (
+      sym: string,
+    ) => Promise<unknown>;
+    const pSlowSpy = loadTelemetry("SPY");
+    // Switch immediately to SOL before SPY resolves
+    await loadTelemetry("SOL");
+    expect(String(getEl("perps-market-bar").innerHTML)).toContain("SOL");
+    expect(String(getEl("perps-market-bar").innerHTML)).not.toContain(
+      "data-m5-telemetry-calendar",
+    );
+    // Delayed SPY AFTER-HOURS response arrives -> MUST NOT overwrite SOL telemetry bar
+    resolveDelayedSpy(jsonResp(spySnapAfterHours));
+    await pSlowSpy;
+    expect(String(getEl("perps-market-bar").innerHTML)).toContain("SOL");
+    expect(String(getEl("perps-market-bar").innerHTML)).not.toContain(
+      "AFTER-HOURS",
+    );
+
+    // Switch to SPY (live OPEN) -> shows OPEN; switch back to SOL -> clears SPY session strip
+    await loadTelemetry("SPY");
+    expect(String(getEl("perps-market-bar").innerHTML)).toContain(
+      "SESSION: OPEN",
+    );
+    await loadTelemetry("SOL");
+    expect(String(getEl("perps-market-bar").innerHTML)).not.toContain(
+      "SESSION: OPEN",
+    );
+    expect(String(getEl("perps-market-bar").innerHTML)).not.toContain(
+      "data-m5-telemetry-calendar",
+    );
+
+    // 2. Browser-storage round-trip preserves valid calendar context and filters corrupted records
+    const saveBrowser = perpsUi.saveBrowserPerpsSnapshot as (
+      a: unknown,
+      meta: unknown,
+    ) => { saved_id: string } | null;
+    const readRecords = perpsUi.readValidBrowserPerpsRecords as () => Array<{
+      saved_id: string;
+      assessment: { market_calendar_context?: { current_state: string | null } };
+    }>;
+    const openSaved = perpsUi.openSavedPerpsAssessment as (
+      id: string,
+      reassess?: boolean,
+    ) => Promise<void>;
+
+    const savedAfterHours = saveBrowser(spySavedAssess, {
+      saved_id: "11111111-1111-4111-8111-111111111111",
+      saved_at_utc: "2026-05-01T21:01:00.000Z",
+    });
+    const savedLegacy = saveBrowser(spyLegacyAssess, {
+      saved_id: "22222222-2222-4222-8222-222222222222",
+      saved_at_utc: "2026-05-01T20:00:00.000Z",
+    });
+    expect(savedAfterHours?.saved_id).toBe(
+      "11111111-1111-4111-8111-111111111111",
+    );
+    expect(savedLegacy?.saved_id).toBe("22222222-2222-4222-8222-222222222222");
+
+    // Inject a corrupted record directly into browser localStorage
+    const rawKey = "exitiq_browser_perps_snapshots_v1";
+    const existingRaw = JSON.parse(storage.get(rawKey) || "[]") as unknown[];
+    existingRaw.push({
+      saved_id: "33333333-3333-4333-8333-333333333333",
+      saved_at_utc: "2026-05-01T21:05:00.000Z",
+      assessment: {
+        ...structuredClone(spySavedAssess),
+        market_calendar_context: {
+          ...spySavedAssess.market_calendar_context!,
+          current_state: "closed",
+          calendarUri: "https://evil.example/cal.json",
+        },
+      },
+    });
+    storage.set(rawKey, JSON.stringify(existingRaw));
+
+    const validRecs = readRecords();
+    expect(validRecs.map((r) => r.saved_id).sort()).toEqual([
+      "11111111-1111-4111-8111-111111111111",
+      "22222222-2222-4222-8222-222222222222",
+    ]);
+    const loadedAh = validRecs.find(
+      (r) => r.saved_id === "11111111-1111-4111-8111-111111111111",
+    );
+    expect(loadedAh?.assessment.market_calendar_context?.current_state).toBe(
+      "afterHours",
+    );
+
+    // 3. Historical assessment isolation: opening saved AFTER-HOURS SPY while live SPY is OPEN
+    // MUST display stored AFTER-HOURS in the assessment report (never overwritten by live OPEN!)
+    await openSaved("11111111-1111-4111-8111-111111111111", false);
+    const savedAhHtml = String(getEl("perps-results-view").innerHTML);
+    expect(savedAhHtml).toContain("SAVED SNAPSHOT");
+    expect(savedAhHtml).toContain("SESSION: AFTER-HOURS");
+    expect(savedAhHtml).toContain("2026-05-04 13:30 UTC");
+    expect(savedAhHtml).not.toContain("SESSION: OPEN");
+
+    // 4. Opening legacy saved SPY (no calendar context) while live SPY is OPEN
+    // MUST NOT inject live OPEN into the historical assessment!
+    await openSaved("22222222-2222-4222-8222-222222222222", false);
+    const savedLegacyHtml = String(getEl("perps-results-view").innerHTML);
+    expect(savedLegacyHtml).toContain("SAVED SNAPSHOT");
+    expect(savedLegacyHtml).not.toContain('data-m5-section="market-calendar"');
+    expect(savedLegacyHtml).not.toContain("SESSION: OPEN");
+
+    // Verify M5-B CSS classes & responsive rules exist in public/styles.css
+    const stylesCss = readFileSync(
+      resolve(PROJECT_ROOT, "public/styles.css"),
+      "utf-8",
+    );
+    expect(stylesCss).toContain(".badge-calendar-open");
+    expect(stylesCss).toContain(".badge-calendar-afterhours");
+    expect(stylesCss).toContain(".badge-calendar-stale");
+    expect(stylesCss).toContain(".m5-session-grid");
+    expect(stylesCss).toContain(".m5-telemetry-calendar-strip");
+  });
+
+  it("M5B-01: inspectExplorerMarket() renders OPEN, AFTER-HOURS, and STALE calendar states on HTTP 200 and handles HTTP 503/null body and rejected fetch cleanly", async () => {
+    const baseSpyCal = {
+      available: true,
+      status: "available" as const,
+      freshness_status: "live" as const,
+      from_cache: false,
+      fetched_at_utc: "2026-05-01T14:05:00.000Z",
+      market_calendar_id: "us-equities-nyse",
+      loaded_at_utc: "2026-05-01T14:00:00Z",
+      current_state: "open" as const,
+      next_market_state: "afterHours" as const,
+      utc_next_transition: "2026-05-01T20:00:00Z",
+      disclosure: "Informational calendar context.",
+      warning: null,
+    };
+
+    const makeSpySnap = (calOverrides: Record<string, unknown>) =>
+      makeM4Snapshot({
+        symbol: "SPY",
+        market: {
+          ...makeM4Snapshot().market,
+          symbol: "SPY",
+          name: "SPDR S&P 500",
+        },
+        market_calendar: {
+          ...baseSpyCal,
+          ...calOverrides,
+        } as PerpsMarketSnapshot["market_calendar"],
+      });
+
+    let mode: "open" | "afterHours" | "stale" | "503_null" | "reject" = "open";
+    const { perpsUi, getEl } = createM4UiHarness(async (url: string) => {
+      if (url === "/api/perps/market/SPY") {
+        if (mode === "reject") {
+          throw new Error("ECONNREFUSED upstream");
+        }
+        if (mode === "503_null") {
+          return {
+            ok: false,
+            status: 503,
+            headers: { get: () => "text/plain" },
+            json: async () => {
+              throw new SyntaxError("Unexpected token");
+            },
+          };
+        }
+        const snap =
+          mode === "open"
+            ? makeSpySnap({ current_state: "open", freshness_status: "live" })
+            : mode === "afterHours"
+              ? makeSpySnap({
+                  current_state: "afterHours",
+                  next_market_state: "open",
+                  utc_next_transition: "2026-05-04T13:30:00Z",
+                })
+              : makeSpySnap({
+                  current_state: "open",
+                  freshness_status: "stale",
+                  from_cache: true,
+                  warning: "Serving cached Phoenix market calendar data (stale)",
+                });
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          json: async () => snap,
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        headers: { get: () => "application/json" },
+        json: async () => ({ error: "not found" }),
+      };
+    });
+
+    const inspectMarket = perpsUi.inspectExplorerMarket as (
+      sym: string,
+    ) => Promise<void>;
+
+    // 1. HTTP 200 OPEN
+    mode = "open";
+    await inspectMarket("SPY");
+    const openHtml = String(getEl("markets-inspector-body").innerHTML);
+    expect(openHtml).not.toContain("Fetching live Phoenix order book");
+    expect(openHtml).toContain("data-m5-inspector-calendar");
+    expect(openHtml).toContain('data-m5-calendar-state="open"');
+    expect(openHtml).toContain('data-m5-calendar-stale="false"');
+    expect(openHtml).toContain("SESSION: OPEN");
+    expect(openHtml).toContain("2026-05-01 20:00 UTC");
+
+    // 2. HTTP 200 AFTER-HOURS
+    mode = "afterHours";
+    await inspectMarket("SPY");
+    const ahHtml = String(getEl("markets-inspector-body").innerHTML);
+    expect(ahHtml).not.toContain("Fetching live Phoenix order book");
+    expect(ahHtml).toContain('data-m5-calendar-state="afterHours"');
+    expect(ahHtml).toContain("SESSION: AFTER-HOURS");
+    expect(ahHtml).toContain("2026-05-04 13:30 UTC");
+
+    // 3. HTTP 200 STALE
+    mode = "stale";
+    await inspectMarket("SPY");
+    const staleHtml = String(getEl("markets-inspector-body").innerHTML);
+    expect(staleHtml).not.toContain("Fetching live Phoenix order book");
+    expect(staleHtml).toContain('data-m5-calendar-stale="true"');
+    expect(staleHtml).toContain("STALE · OPEN");
+    expect(staleHtml).toContain("stale and may not reflect the current session");
+
+    // 4. HTTP 503 with null/unusable response body -> clean error alert + retry, no null dereference or ReferenceError
+    mode = "503_null";
+    await expect(inspectMarket("SPY")).resolves.toBeUndefined();
+    const err503Html = String(getEl("markets-inspector-body").innerHTML);
+    expect(err503Html).not.toContain("Fetching live Phoenix order book");
+    expect(err503Html).not.toContain("snap is not defined");
+    expect(err503Html).not.toContain("market_calendar");
+    expect(err503Html).toContain("alert-danger");
+    expect(err503Html).toContain("UNAVAILABLE");
+    expect(err503Html).toContain("inspector-retry-btn");
+
+    // 5. Rejected fetch() network error -> clean error alert, no unhandled rejection or ReferenceError
+    mode = "reject";
+    await expect(inspectMarket("SPY")).resolves.toBeUndefined();
+    const errRejectHtml = String(getEl("markets-inspector-body").innerHTML);
+    expect(errRejectHtml).not.toContain("Fetching live Phoenix order book");
+    expect(errRejectHtml).not.toContain("snap is not defined");
+    expect(errRejectHtml).not.toContain("market_calendar");
+    expect(errRejectHtml).toContain("alert-danger");
+    expect(errRejectHtml).toContain('role="alert"');
+    expect(errRejectHtml).toContain("Failed to inspect market");
   });
 });

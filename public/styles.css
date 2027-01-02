@@ -6973,3 +6973,87 @@ td.mono,
     padding: 9px 14px;
   }
 }
+
+/* ========================================================================== */
+/* M5-B: RWA Market-Session Disclosure Badges & Responsive Layout             */
+/* ========================================================================== */
+
+.badge-calendar-open {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+
+.badge-calendar-afterhours {
+  background: #fffbeb;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+}
+
+.badge-calendar-stale {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+}
+
+.m5-telemetry-calendar-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 8px 20px;
+  border-top: 1px solid var(--border-subtle);
+  background: #f8fafc;
+  font-size: 0.77rem;
+  color: var(--ink-muted);
+}
+
+.m5-telemetry-calendar-strip.is-stale {
+  background: #fffbeb;
+}
+
+.m5-telemetry-calendar-strip.is-unavailable {
+  background: #f8fafc;
+}
+
+.m5-telemetry-calendar-items,
+.m5-telemetry-calendar-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.m5-telemetry-calendar-items strong {
+  font-family: var(--num);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.m5-session-card.is-stale {
+  border-color: #f59e0b;
+}
+
+.m5-session-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 960px) {
+  .m5-session-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .m5-session-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .m5-telemetry-calendar-strip {
+    padding: 8px 14px;
+  }
+}
