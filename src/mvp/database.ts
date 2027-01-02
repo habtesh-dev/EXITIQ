@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { SecurityGuardrailError } from "../providers/jupiter.js";
 import type { PerpsExitAssessmentResult } from "../perps/exit-engine.js";
 import { MAX_FILLS_SUMMARY_BYTES } from "../perps/fills-analyzer.js";
+import { parseStrictIso8601TimestampMs } from "../perps/phoenix.schema.js";
 import { PERPS_ASSESSMENT_SCHEMA_VERSION } from "../perps/phoenix.schema.js";
 import {
   MvpAssessmentResultSchema,
@@ -158,6 +159,29 @@ const ALLOWED_RECENT_FILL_SWEEP_KEYS = new Set<string>([
   "distinct_price_levels",
   "intra_tx_sweep_bps",
   "timestamp_utc",
+]);
+
+const VALID_MARKET_CALENDAR_STATUSES = new Set<string>([
+  "available",
+  "not_found",
+  "unavailable",
+  "not_queried",
+]);
+
+const VALID_MARKET_CALENDAR_STATES = new Set<string>(["open", "afterHours"]);
+
+const ALLOWED_MARKET_CALENDAR_CONTEXT_KEYS = new Set<string>([
+  "available",
+  "status",
+  "freshness_status",
+  "fetched_at_utc",
+  "market_calendar_id",
+  "loaded_at_utc",
+  "current_state",
+  "next_market_state",
+  "utc_next_transition",
+  "disclosure",
+  "warning",
 ]);
 
 function hasOnlyAllowedOwnKeys(
@@ -606,6 +630,108 @@ export function isValidStoredPerpsAssessment(
       Buffer.byteLength(serializedRfc, "utf-8") >= MAX_FILLS_SUMMARY_BYTES
     ) {
       return false;
+    }
+  }
+
+  // Optional M5-A market_calendar_context (strict own-key validation; never permits calendarUri or raw payloads)
+  if (value.market_calendar_context !== undefined) {
+    const mcc = value.market_calendar_context;
+    if (!isPlainRecord(mcc)) return false;
+    if (!hasOnlyAllowedOwnKeys(mcc, ALLOWED_MARKET_CALENDAR_CONTEXT_KEYS)) {
+      return false;
+    }
+    if (typeof mcc.available !== "boolean") return false;
+    if (
+      typeof mcc.status !== "string" ||
+      !VALID_MARKET_CALENDAR_STATUSES.has(mcc.status)
+    ) {
+      return false;
+    }
+    if (
+      mcc.freshness_status !== "live" &&
+      mcc.freshness_status !== "stale" &&
+      mcc.freshness_status !== "unavailable"
+    ) {
+      return false;
+    }
+    if (
+      mcc.fetched_at_utc !== null &&
+      !(
+        isNonEmptyString(mcc.fetched_at_utc) &&
+        parseStrictIso8601TimestampMs(mcc.fetched_at_utc) !== null
+      )
+    ) {
+      return false;
+    }
+    if (
+      mcc.market_calendar_id !== null &&
+      !isNonEmptyString(mcc.market_calendar_id)
+    ) {
+      return false;
+    }
+    if (
+      mcc.loaded_at_utc !== null &&
+      !(
+        isNonEmptyString(mcc.loaded_at_utc) &&
+        parseStrictIso8601TimestampMs(mcc.loaded_at_utc) !== null
+      )
+    ) {
+      return false;
+    }
+    if (
+      mcc.current_state !== null &&
+      !(
+        typeof mcc.current_state === "string" &&
+        VALID_MARKET_CALENDAR_STATES.has(mcc.current_state)
+      )
+    ) {
+      return false;
+    }
+    if (
+      mcc.next_market_state !== null &&
+      !(
+        typeof mcc.next_market_state === "string" &&
+        VALID_MARKET_CALENDAR_STATES.has(mcc.next_market_state)
+      )
+    ) {
+      return false;
+    }
+    if (
+      mcc.utc_next_transition !== null &&
+      !(
+        isNonEmptyString(mcc.utc_next_transition) &&
+        parseStrictIso8601TimestampMs(mcc.utc_next_transition) !== null
+      )
+    ) {
+      return false;
+    }
+    if (!isNonEmptyString(mcc.disclosure)) return false;
+    if (mcc.warning !== null && typeof mcc.warning !== "string") return false;
+
+    // Cross-field consistency: available vs unavailable/not_found/not_queried
+    if (mcc.available === true) {
+      if (
+        mcc.status !== "available" ||
+        mcc.freshness_status === "unavailable" ||
+        mcc.current_state === null ||
+        mcc.market_calendar_id === null ||
+        mcc.loaded_at_utc === null ||
+        mcc.fetched_at_utc === null
+      ) {
+        return false;
+      }
+    } else {
+      if (
+        mcc.status === "available" ||
+        mcc.freshness_status !== "unavailable" ||
+        mcc.current_state !== null ||
+        mcc.next_market_state !== null ||
+        mcc.utc_next_transition !== null ||
+        mcc.market_calendar_id !== null ||
+        mcc.loaded_at_utc !== null
+      ) {
+        return false;
+      }
     }
   }
 

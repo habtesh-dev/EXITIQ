@@ -7,6 +7,7 @@ import {
   PERPS_EXECUTION_DISCLAIMER,
   PERPS_FILLS_SIGN_CONVENTION_NOTE,
   PERPS_MARGIN_DISCLAIMER,
+  PERPS_MARKET_CALENDAR_DISCLOSURE,
   PERPS_OI_HEADROOM_SCOPE_NOTE,
   PERPS_RECENT_FILLS_DISCLOSURE,
   PERPS_STRESS_DISCLAIMER,
@@ -18,6 +19,7 @@ import {
   convertLotsToBaseUnits,
   normalizeOrderbookLevelsWithDiagnostics,
   parseOpenInterestCapBaseLots,
+  parseStrictIso8601TimestampMs,
   safeRoundFinite,
   type OrderbookSanitizationSummary,
   type PerpsBookIntegrityStatus,
@@ -32,6 +34,8 @@ import {
   type PerpsFreshnessStatus,
   type PerpsIllustrativeLiquidationPriceStatus,
   type PerpsLeverageTier,
+  type PerpsMarketCalendarStatus,
+  type PerpsMarketCalendarSummary,
   type PerpsMarketSnapshot,
   type PerpsMarketStatsSummary,
   type PerpsMeasurementReasonCode,
@@ -40,6 +44,7 @@ import {
   type PerpsRecentFillsSummary,
   type PerpsTierSelectionStatus,
   type PerpsUniformTickGridStatus,
+  type PhoenixMarketCalendarStateView,
   type PhoenixOrderbookLevel,
 } from "./phoenix.schema.js";
 
@@ -1403,6 +1408,20 @@ export interface PerpsRecentFillsContext {
   warning: string | null;
 }
 
+export interface PerpsMarketCalendarContext {
+  available: boolean;
+  status: PerpsMarketCalendarStatus;
+  freshness_status: PerpsFreshnessStatus;
+  fetched_at_utc: string | null;
+  market_calendar_id: string | null;
+  loaded_at_utc: string | null;
+  current_state: PhoenixMarketCalendarStateView | null;
+  next_market_state: PhoenixMarketCalendarStateView | null;
+  utc_next_transition: string | null;
+  disclosure: string;
+  warning: string | null;
+}
+
 export interface PerpsExitAssessmentResult {
   schema_version: typeof PERPS_ASSESSMENT_SCHEMA_VERSION;
   assessment_kind: "PERPS_EXIT_INTELLIGENCE";
@@ -1487,6 +1506,8 @@ export interface PerpsExitAssessmentResult {
   market_stats_context?: PerpsMarketStatsContext;
   /** Optional additive M4 recent-fills market-activity context (`GET /v1/trades/{symbol}/fills?limit=200`). Omitted on pre-M4 snapshots without `recent_fills`. */
   recent_fills_context?: PerpsRecentFillsContext;
+  /** Optional additive M5-A sanitized market-calendar transition context (`GET /v1/market/{symbol}/next-market-calendar-transition`). Omitted on legacy snapshots without `market_calendar`; never contains `calendarUri` or raw payloads. */
+  market_calendar_context?: PerpsMarketCalendarContext;
 }
 
 /**
@@ -4407,6 +4428,134 @@ export function evaluatePerpsExitResilience(
     return ctx;
   };
 
+  const buildMarketCalendarContext = (
+    calendar: PerpsMarketCalendarSummary,
+  ): PerpsMarketCalendarContext => {
+    const validState = (
+      val: unknown,
+    ): val is PhoenixMarketCalendarStateView =>
+      val === "open" || val === "afterHours";
+    const disclosure =
+      typeof calendar.disclosure === "string" &&
+      calendar.disclosure.trim().length > 0
+        ? calendar.disclosure
+        : PERPS_MARKET_CALENDAR_DISCLOSURE;
+    const validFetchedAt =
+      typeof calendar.fetched_at_utc === "string" &&
+      parseStrictIso8601TimestampMs(calendar.fetched_at_utc) !== null
+        ? calendar.fetched_at_utc
+        : null;
+
+    if (calendar.available === true && calendar.status === "available") {
+      const validCurrentState = validState(calendar.current_state)
+        ? calendar.current_state
+        : null;
+      const validCalendarId =
+        typeof calendar.market_calendar_id === "string" &&
+        calendar.market_calendar_id.trim().length > 0
+          ? calendar.market_calendar_id.trim()
+          : null;
+      const validLoadedAt =
+        typeof calendar.loaded_at_utc === "string" &&
+        parseStrictIso8601TimestampMs(calendar.loaded_at_utc) !== null
+          ? calendar.loaded_at_utc
+          : null;
+      const nextStateOk =
+        calendar.next_market_state === null ||
+        validState(calendar.next_market_state);
+      const nextTransitionOk =
+        calendar.utc_next_transition === null ||
+        (typeof calendar.utc_next_transition === "string" &&
+          parseStrictIso8601TimestampMs(calendar.utc_next_transition) !== null);
+      const validFreshness: PerpsFreshnessStatus =
+        calendar.freshness_status === "live" ||
+        calendar.freshness_status === "stale"
+          ? calendar.freshness_status
+          : "unavailable";
+
+      if (
+        validCurrentState !== null &&
+        validCalendarId !== null &&
+        validLoadedAt !== null &&
+        validFetchedAt !== null &&
+        nextStateOk &&
+        nextTransitionOk &&
+        validFreshness !== "unavailable"
+      ) {
+        return {
+          available: true,
+          status: "available",
+          freshness_status: validFreshness,
+          fetched_at_utc: validFetchedAt,
+          market_calendar_id: validCalendarId,
+          loaded_at_utc: validLoadedAt,
+          current_state: validCurrentState,
+          next_market_state:
+            calendar.next_market_state === null
+              ? null
+              : calendar.next_market_state,
+          utc_next_transition:
+            calendar.utc_next_transition === null
+              ? null
+              : calendar.utc_next_transition,
+          disclosure,
+          warning:
+            typeof calendar.warning === "string" ? calendar.warning : null,
+        };
+      }
+
+      // Fail closed if a direct caller supplied malformed calendar data marked available
+      return {
+        available: false,
+        status: "unavailable",
+        freshness_status: "unavailable",
+        fetched_at_utc: null,
+        market_calendar_id: null,
+        loaded_at_utc: null,
+        current_state: null,
+        next_market_state: null,
+        utc_next_transition: null,
+        disclosure,
+        warning:
+          "Market calendar data failed structural validation and is reported as unavailable.",
+      };
+    }
+
+    const neutralStatus: Exclude<PerpsMarketCalendarStatus, "available"> =
+      calendar.status === "not_found" || calendar.status === "not_queried"
+        ? calendar.status
+        : "unavailable";
+
+    return {
+      available: false,
+      status: neutralStatus,
+      freshness_status: "unavailable",
+      fetched_at_utc: neutralStatus === "not_found" ? validFetchedAt : null,
+      market_calendar_id: null,
+      loaded_at_utc: null,
+      current_state: null,
+      next_market_state: null,
+      utc_next_transition: null,
+      disclosure,
+      warning: typeof calendar.warning === "string" ? calendar.warning : null,
+    };
+  };
+
+  const marketCalendarContext =
+    snapshot.market_calendar !== undefined
+      ? buildMarketCalendarContext(snapshot.market_calendar)
+      : undefined;
+
+  if (
+    marketCalendarContext !== undefined &&
+    marketCalendarContext.available &&
+    marketCalendarContext.current_state === "afterHours"
+  ) {
+    mainRisks.push(
+      `Market calendar session is afterHours (${marketCalendarContext.market_calendar_id ?? "calendar"}): Phoenix documents tightened mark-price movement bounds during afterHours/internal-pricing periods relative to regular session hours.${marketCalendarContext.utc_next_transition ? ` Next scheduled transition: ${marketCalendarContext.utc_next_transition}.` : ""}`,
+    );
+  }
+
   const result: PerpsExitAssessmentResult = {
     schema_version: PERPS_ASSESSMENT_SCHEMA_VERSION,
     assessment_kind: "PERPS_EXIT_INTELLIGENCE",
@@ -4481,6 +4630,9 @@ export function evaluatePerpsExitResilience(
     result.recent_fills_context = buildRecentFillsContext(
       snapshot.recent_fills,
     );
+  }
+  if (marketCalendarContext !== undefined) {
+    result.market_calendar_context = marketCalendarContext;
   }
 
   return result;

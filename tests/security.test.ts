@@ -279,8 +279,8 @@ describe("EXITIQ Spike 01 — Security Guardrails", () => {
   });
 });
 
-describe("EXITIQ M4-A — Phoenix C-1 Read-Only Transport & Static Security Guardrails", () => {
-  it("allows exactly the six read-only Phoenix endpoints with strict per-route query allowlisting", () => {
+describe("EXITIQ M4-A / M5-A — Phoenix C-1 Read-Only Transport & Static Security Guardrails", () => {
+  it("allows exactly the seven read-only Phoenix endpoints with strict per-route query allowlisting", () => {
     expect(assertReadOnlyPhoenixEndpoint("/v1/view/exchange/markets").href).toBe(
       "https://perp-api.phoenix.trade/v1/view/exchange/markets",
     );
@@ -304,6 +304,18 @@ describe("EXITIQ M4-A — Phoenix C-1 Read-Only Transport & Static Security Guar
     );
     expect(fillsUrl.pathname).toBe("/v1/trades/SOL/fills");
     expect(fillsUrl.search).toBe("?limit=200");
+
+    // 7th allowlisted read-only endpoint (M5-A): requiredQuery: null
+    const calendarUrl = assertReadOnlyPhoenixEndpoint(
+      "/v1/market/SPY/next-market-calendar-transition",
+    );
+    expect(calendarUrl.href).toBe(
+      "https://perp-api.phoenix.trade/v1/market/SPY/next-market-calendar-transition",
+    );
+    expect(calendarUrl.pathname).toBe(
+      "/v1/market/SPY/next-market-calendar-transition",
+    );
+    expect(calendarUrl.search).toBe("");
   });
 
   it("blocks URL smuggling, query tampering, alternate limits, and forbidden route segments", () => {
@@ -324,13 +336,27 @@ describe("EXITIQ M4-A — Phoenix C-1 Read-Only Transport & Static Security Guar
       "/v1/trades/SOL/fills?limit=200&",
       "/v1/trades/SOL/fills?limit=+200",
       "/v1/trades/SOL/fills?limit=200.0",
-      // Any query on the 5 non-fills routes
+      // Any query on the 6 non-fills routes (including M5-A calendar endpoint with requiredQuery: null)
       "/v1/view/exchange/markets?",
       "/v1/view/exchange/markets?limit=200",
       "/v1/view/orderbook/SOL?include_splines=true",
       "/v1/market/SOL/mark-price?foo=bar",
       "/v1/funding/SOL/rates?limit=200",
       "/v1/market/SOL/stats/latest?limit=200",
+      "/v1/market/SPY/next-market-calendar-transition?",
+      "/v1/market/SPY/next-market-calendar-transition?limit=200",
+      "/v1/market/SPY/next-market-calendar-transition?foo=bar",
+      "/v1/market/SPY/next-market-calendar-transition?calendarUri=https://evil.example/cal.json",
+      // Unlisted calendar endpoints or external calendarUri targets
+      "/v1/market/SPY/calendar",
+      "/v1/market/SPY/market-calendar",
+      "/v1/market/SPY/next-market-calendar-transition/extra",
+      "https://arweave.net/some-calendar-uri",
+      "https://evil.example/calendar.json",
+      "/v1/market/SPY/next-market-calendar-transition#frag",
+      "/v1/market/SPY%2fnext-market-calendar-transition",
+      "/v1/market/../market/SPY/next-market-calendar-transition",
+      `/v1/market/${"A".repeat(25)}/next-market-calendar-transition`,
       // Protocol-relative and absolute URLs
       "//evil.example/v1/view/exchange/markets",
       "//perp-api.phoenix.trade/v1/view/exchange/markets",
@@ -463,6 +489,11 @@ describe("EXITIQ M4-A — Phoenix C-1 Read-Only Transport & Static Security Guar
       // unexpected query parameter
       new URL("https://perp-api.phoenix.trade/v1/trades/SOL/fills?limit=500"),
       new URL("https://perp-api.phoenix.trade/v1/market/SOL/stats/latest?foo=bar"),
+      new URL("https://perp-api.phoenix.trade/v1/market/SPY/next-market-calendar-transition?foo=bar"),
+      new URL("https://perp-api.phoenix.trade/v1/market/SPY/next-market-calendar-transition?limit=200"),
+      new URL("https://perp-api.phoenix.trade/v1/market/SPY/next-market-calendar-transition#frag"),
+      new URL("https://evil.example/v1/market/SPY/next-market-calendar-transition"),
+      new URL("http://perp-api.phoenix.trade/v1/market/SPY/next-market-calendar-transition"),
       // malformed / forbidden path
       new URL("https://perp-api.phoenix.trade/v1/trade/order"),
     ];

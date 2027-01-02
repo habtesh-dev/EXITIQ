@@ -1,4 +1,6 @@
+import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import type https from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -24,6 +26,8 @@ import {
   PhoenixPerpsClient,
   PhoenixUpstreamError,
   assertReadOnlyPhoenixEndpoint,
+  createDefaultIPv4Transport,
+  getMarketCalendarQueryDecision,
   mapPhoenixMarketToListItem,
   matchesCanonicalPhoenixSymbol,
   type PhoenixTransport,
@@ -42,6 +46,7 @@ import {
   PERPS_ASSESSMENT_SCHEMA_VERSION,
   PERPS_EXECUTION_DISCLAIMER,
   PERPS_MARGIN_DISCLAIMER,
+  PERPS_MARKET_CALENDAR_DISCLOSURE,
   PERPS_OI_HEADROOM_SCOPE_NOTE,
   PERPS_RECENT_FILLS_DISCLOSURE,
   PERPS_STRESS_DISCLAIMER,
@@ -49,6 +54,8 @@ import {
   PerpsExitAssessmentRequestSchema,
   PhoenixFillsResponseSchema,
   PhoenixLatestMarketStatsResponseSchema,
+  PhoenixMarketsResponseSchema,
+  PhoenixNextMarketCalendarTransitionResponseSchema,
   PhoenixOrderbookResponseSchema,
   computeAggregateDepthUsd,
   computeExactBaseLotsFromNotional,
@@ -61,6 +68,7 @@ import {
   normalizeOrderbookLevelsWithDiagnostics,
   parseJsSafeUint64TimestampMs,
   parseOpenInterestCapBaseLots,
+  parseStrictIso8601TimestampMs,
   roundSchemaMetric,
   safeRoundFinite,
   type PerpsMarketSnapshot,
@@ -10806,5 +10814,1420 @@ describe("Milestone M4-A: Query-Safe Transport, Live Market Stats & Recent Fills
     expect(concSol.market_stats?.open_interest_base).toBe(7777);
     expect(concJup.symbol).toBe("JUP");
     expect(concJup.market_stats?.open_interest_base).toBe(1_314_406);
+  });
+});
+
+describe("Milestone M5-A: RWA Market-Calendar Integration, Safe Gating & Strict Persistence Validation", () => {
+  const CALENDAR_URI_SENTINEL =
+    "https://external-calendar-host.invalid/calendars/us-equities-v1.json";
+
+  function makeMarketFixture(params: {
+    symbol: string;
+    assetId: number;
+    metadata?: Record<string, unknown> | null;
+  }) {
+    const base: Record<string, unknown> = {
+      symbol: params.symbol,
+      assetId: params.assetId,
+      marketStatus: "active",
+      marketPubkey: `Phx${params.symbol}Perp111111111111111111111111111`,
+      tickSize: 0.01,
+      baseLotsDecimals: 2,
+      takerFee: 0.00035,
+      makerFee: 0.00005,
+      leverageTiers: [{ maxLeverage: 10, maxSizeBaseLots: 100_000_000 }],
+      riskFactors: {
+        maintenance: 50,
+        maintenanceBps: 5000,
+        backstop: 20,
+        backstopBps: 2000,
+        highRisk: 10,
+        highRiskBps: 1000,
+        upnl: 100,
+        upnlBps: 10000,
+        cancelOrder: 75,
+        cancelOrderBps: 7500,
+      },
+      fundingIntervalSeconds: 3600,
+      fundingPeriodSeconds: 28800,
+      isolatedOnly: false,
+      statsSnapshot: { slot: 480_000_000 },
+    };
+    if (params.metadata !== undefined) {
+      base.metadata = params.metadata;
+    }
+    return base;
+  }
+
+  function buildM5MarketsFixture() {
+    return [
+      makeMarketFixture({
+        symbol: "SOL",
+        assetId: 1,
+        metadata: { name: "Solana", assetClass: "crypto" },
+      }),
+      makeMarketFixture({
+        symbol: "SPY",
+        assetId: 2,
+        metadata: {
+          name: "SPDR S&P 500 ETF",
+          assetClass: "equities",
+          calendar: {
+            id: "us-equities-nyse",
+            description: "NYSE regular & after-hours schedule",
+            calendarUri: CALENDAR_URI_SENTINEL,
+            contentSha256: "abc123",
+            nextMarketTransitionUtc: "2026-05-01T20:00:00Z",
+          },
+        },
+      }),
+      makeMarketFixture({
+        symbol: "XAU",
+        assetId: 3,
+        metadata: { name: "Gold", assetClass: "commodities" },
+      }),
+      makeMarketFixture({
+        symbol: "CALONLY",
+        assetId: 4,
+        metadata: {
+          name: "Calendar Without AssetClass",
+          assetClass: null,
+          calendar: {
+            id: "custom-session-cal",
+            calendarUri: CALENDAR_URI_SENTINEL,
+          },
+        },
+      }),
+      makeMarketFixture({
+        symbol: "UNCLASS",
+        assetId: 5,
+        metadata: { name: "Unclassified Market", assetClass: null },
+      }),
+      makeMarketFixture({
+        symbol: "NOMETA",
+        assetId: 6,
+        metadata: null,
+      }),
+      makeMarketFixture({
+        symbol: "NVDA",
+        assetId: 7,
+        metadata: { name: "NVIDIA", assetClass: "equities" },
+      }),
+      makeMarketFixture({
+        symbol: "AAPL",
+        assetId: 8,
+        metadata: { name: "Apple", assetClass: "equities" },
+      }),
+    ];
+  }
+
+  function createM5MockTransport(opts?: {
+    calendarResponder?: (
+      symbol: string,
+      url: URL,
+    ) => Promise<{ status: number; bodyText: string }> | { status: number; bodyText: string };
+    requestedUrls?: string[];
+  }): PhoenixTransport {
+    const markets = buildM5MarketsFixture();
+    return async (url) => {
+      opts?.requestedUrls?.push(url.href);
+      if (url.pathname === "/v1/view/exchange/markets") {
+        return { status: 200, bodyText: JSON.stringify(markets) };
+      }
+      const obMatch = /^\/v1\/view\/orderbook\/([A-Za-z0-9_-]+)$/.exec(
+        url.pathname,
+      );
+      if (obMatch) {
+        const sym = obMatch[1]!;
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 480_000_010,
+            symbol: sym,
+            bids: [
+              [99.95, 2000],
+              [99.9, 4000],
+            ],
+            asks: [
+              [100.05, 2000],
+              [100.1, 4000],
+            ],
+          }),
+        };
+      }
+      const mpMatch = /^\/v1\/market\/([A-Za-z0-9_-]+)\/mark-price$/.exec(
+        url.pathname,
+      );
+      if (mpMatch) {
+        const sym = mpMatch[1]!;
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            slot: 480_000_010,
+            symbol: sym,
+            markPrice: { price: 100, slot: 480_000_010 },
+          }),
+        };
+      }
+      const frMatch = /^\/v1\/funding\/([A-Za-z0-9_-]+)\/rates$/.exec(
+        url.pathname,
+      );
+      if (frMatch) {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({ symbol: frMatch[1], rates: [] }),
+        };
+      }
+      const statsMatch = /^\/v1\/market\/([A-Za-z0-9_-]+)\/stats\/latest$/.exec(
+        url.pathname,
+      );
+      if (statsMatch) {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            symbol: statsMatch[1],
+            timestamp_ms: "1777640000000",
+            mark_price: 100,
+            oracle_price: 100,
+            prev_day_mark_price: 99,
+            open_interest: 1000,
+            day_volume_usd: 5_000_000,
+            day_volume_base: 50_000,
+            current_funding_rate: 0.0001,
+            eight_hour_funding_rate: 0.0008,
+            annualized_funding_rate: 0.1,
+          }),
+        };
+      }
+      const fillsMatch = /^\/v1\/trades\/([A-Za-z0-9_-]+)\/fills$/.exec(
+        url.pathname,
+      );
+      if (fillsMatch) {
+        return {
+          status: 200,
+          bodyText: JSON.stringify({ data: [], hasMore: false }),
+        };
+      }
+      const calMatch =
+        /^\/v1\/market\/([A-Za-z0-9_-]+)\/next-market-calendar-transition$/.exec(
+          url.pathname,
+        );
+      if (calMatch) {
+        const sym = calMatch[1]!;
+        if (opts?.calendarResponder) {
+          return await opts.calendarResponder(sym, url);
+        }
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            market: sym,
+            marketCalendarId: "us-equities-nyse",
+            calendarUri: CALENDAR_URI_SENTINEL,
+            loadedAt: "2026-05-01T14:00:00.000Z",
+            currentState: "open",
+            nextMarketState: "afterHours",
+            utcNextTransition: "2026-05-01T20:00:00Z",
+          }),
+        };
+      }
+      return { status: 404, bodyText: JSON.stringify({ error: "not found" }) };
+    };
+  }
+
+  it("enforces strict OpenAPI-derived wire schema, enum bounds (open | afterHours only), and strict ISO-8601 validation", () => {
+    // Valid "open" with full transition fields
+    const validOpen = PhoenixNextMarketCalendarTransitionResponseSchema.parse({
+      market: "SPY",
+      marketCalendarId: "us-equities-nyse",
+      calendarUri: CALENDAR_URI_SENTINEL,
+      loadedAt: "2026-05-01T14:00:00.123456789Z",
+      currentState: "open",
+      nextMarketState: "afterHours",
+      utcNextTransition: "2026-05-01T20:00:00-04:00",
+    });
+    expect(validOpen.currentState).toBe("open");
+    expect(validOpen.nextMarketState).toBe("afterHours");
+
+    // Valid "afterHours" with omitted optional/nullable transition fields
+    const validOmitted = PhoenixNextMarketCalendarTransitionResponseSchema.parse(
+      {
+        market: "SPY-PERP",
+        marketCalendarId: "us-equities-nyse",
+        calendarUri: CALENDAR_URI_SENTINEL,
+        loadedAt: "2026-05-01T21:00:00Z",
+        currentState: "afterHours",
+      },
+    );
+    expect(validOmitted.nextMarketState).toBeUndefined();
+    expect(validOmitted.utcNextTransition).toBeUndefined();
+
+    // Valid with explicit null optional/nullable fields
+    const validNulls = PhoenixNextMarketCalendarTransitionResponseSchema.parse({
+      market: "SPY",
+      marketCalendarId: "us-equities-nyse",
+      calendarUri: CALENDAR_URI_SENTINEL,
+      loadedAt: "2026-05-01T21:00:00+00:00",
+      currentState: "afterHours",
+      nextMarketState: null,
+      utcNextTransition: null,
+    });
+    expect(validNulls.nextMarketState).toBeNull();
+    expect(validNulls.utcNextTransition).toBeNull();
+
+    // Reject invented "closed" or unknown states
+    for (const badState of ["closed", "CLOSED", "halted", "preMarket", ""]) {
+      expect(() =>
+        PhoenixNextMarketCalendarTransitionResponseSchema.parse({
+          market: "SPY",
+          marketCalendarId: "us-equities-nyse",
+          calendarUri: CALENDAR_URI_SENTINEL,
+          loadedAt: "2026-05-01T14:00:00Z",
+          currentState: badState,
+        }),
+      ).toThrow();
+      expect(() =>
+        PhoenixNextMarketCalendarTransitionResponseSchema.parse({
+          market: "SPY",
+          marketCalendarId: "us-equities-nyse",
+          calendarUri: CALENDAR_URI_SENTINEL,
+          loadedAt: "2026-05-01T14:00:00Z",
+          currentState: "open",
+          nextMarketState: badState,
+        }),
+      ).toThrow();
+    }
+
+    // Strict ISO-8601 validation rejects rolled-over dates, missing timezone, invalid offsets
+    for (const badTs of [
+      "2026-02-30T00:00:00Z",
+      "2026-05-01T14:00:00",
+      "2026-05-01T14:00:00+25:00",
+      "2026-05-01",
+      "not-a-timestamp",
+      "1777640000000",
+    ]) {
+      expect(parseStrictIso8601TimestampMs(badTs)).toBeNull();
+      expect(() =>
+        PhoenixNextMarketCalendarTransitionResponseSchema.parse({
+          market: "SPY",
+          marketCalendarId: "us-equities-nyse",
+          calendarUri: CALENDAR_URI_SENTINEL,
+          loadedAt: badTs,
+          currentState: "open",
+        }),
+      ).toThrow();
+      expect(() =>
+        PhoenixNextMarketCalendarTransitionResponseSchema.parse({
+          market: "SPY",
+          marketCalendarId: "us-equities-nyse",
+          calendarUri: CALENDAR_URI_SENTINEL,
+          loadedAt: "2026-05-01T14:00:00Z",
+          currentState: "open",
+          utcNextTransition: badTs,
+        }),
+      ).toThrow();
+    }
+  });
+
+  it("gates calendar requests strictly via metadata.calendar and raw assetClass without inferring missing-metadata state", async () => {
+    expect(
+      getMarketCalendarQueryDecision({
+        metadata: { assetClass: "crypto" },
+      }),
+    ).toEqual({ shouldQuery: false, reason: "crypto_without_calendar" });
+    expect(
+      getMarketCalendarQueryDecision({
+        metadata: { assetClass: null },
+      }),
+    ).toEqual({ shouldQuery: false, reason: "missing_metadata_no_calendar" });
+    expect(getMarketCalendarQueryDecision({ metadata: null })).toEqual({
+      shouldQuery: false,
+      reason: "missing_metadata_no_calendar",
+    });
+    expect(
+      getMarketCalendarQueryDecision({
+        metadata: {
+          assetClass: null,
+          calendar: { id: "custom-session-cal" },
+        },
+      }),
+    ).toEqual({ shouldQuery: true, reason: "configured_calendar" });
+    expect(
+      getMarketCalendarQueryDecision({
+        metadata: { assetClass: "equities" },
+      }),
+    ).toEqual({ shouldQuery: true, reason: "non_crypto_asset_class" });
+    expect(
+      getMarketCalendarQueryDecision({
+        metadata: { assetClass: "commodities" },
+      }),
+    ).toEqual({ shouldQuery: true, reason: "non_crypto_asset_class" });
+
+    const requestedUrls: string[] = [];
+    const client = new PhoenixPerpsClient({
+      transport: createM5MockTransport({ requestedUrls }),
+      nowMs: () => 1_777_640_000_000,
+    });
+
+    // 1. Crypto market (SOL) -> ZERO calendar requests
+    const solSnap = await client.getMarketSnapshot("SOL");
+    expect(solSnap.market.has_market_calendar).toBe(false);
+    expect(solSnap.market_calendar?.available).toBe(false);
+    expect(solSnap.market_calendar?.status).toBe("not_queried");
+    expect(solSnap.market_calendar?.current_state).toBeNull();
+    expect(
+      solSnap.data_freshness.endpoints_queried.some((e) =>
+        e.includes("next-market-calendar-transition"),
+      ),
+    ).toBe(false);
+
+    // 2. Unclassified (assetClass: null, no calendar) & null metadata -> ZERO calendar requests, NO inferred state
+    const unclassSnap = await client.getMarketSnapshot("UNCLASS");
+    const noMetaSnap = await client.getMarketSnapshot("NOMETA");
+    for (const s of [unclassSnap, noMetaSnap]) {
+      expect(s.market_calendar?.available).toBe(false);
+      expect(s.market_calendar?.status).toBe("not_queried");
+      expect(s.market_calendar?.current_state).toBeNull();
+      expect(s.market_calendar?.freshness_status).toBe("unavailable");
+      expect(
+        s.data_freshness.endpoints_queried.some((e) =>
+          e.includes("next-market-calendar-transition"),
+        ),
+      ).toBe(false);
+    }
+    expect(
+      requestedUrls.filter((u) =>
+        u.includes("next-market-calendar-transition"),
+      ),
+    ).toHaveLength(0);
+
+    // 3. Configured metadata.calendar (even with assetClass: null) AND commodities/equities -> queries calendar
+    const spySnap = await client.getMarketSnapshot("SPY");
+    const xauSnap = await client.getMarketSnapshot("XAU");
+    const calOnlySnap = await client.getMarketSnapshot("CALONLY");
+
+    expect(spySnap.market.has_market_calendar).toBe(true);
+    expect(spySnap.market_calendar?.available).toBe(true);
+    expect(spySnap.market_calendar?.status).toBe("available");
+    expect(spySnap.market_calendar?.current_state).toBe("open");
+    expect(spySnap.market_calendar?.next_market_state).toBe("afterHours");
+    expect(spySnap.market_calendar?.utc_next_transition).toBe(
+      "2026-05-01T20:00:00Z",
+    );
+    expect(spySnap.data_freshness.endpoints_queried).toContain(
+      "/v1/market/SPY/next-market-calendar-transition",
+    );
+    expect(xauSnap.market_calendar?.available).toBe(true);
+    expect(calOnlySnap.market_calendar?.available).toBe(true);
+
+    // 4. calendarUri is NEVER fetched, NEVER cached, and NEVER exposed
+    expect(
+      requestedUrls.some((u) => u.includes("external-calendar-host.invalid")),
+    ).toBe(false);
+    expect(JSON.stringify(spySnap)).not.toContain(CALENDAR_URI_SENTINEL);
+    expect(JSON.stringify(spySnap)).not.toContain("calendarUri");
+    expect(JSON.stringify(spySnap)).not.toContain("calendar_uri");
+    const diag = client.getCacheDiagnostics();
+    expect(diag.calendarCacheContainsCalendarUri).toBe(false);
+    expect(diag.calendarKeys.sort()).toEqual(["CALONLY", "SPY", "XAU"]);
+    expect(diag.maxSymbolCacheEntries).toBe(128);
+  });
+
+  it("handles HTTP 404 as neutral not_found without retries and never interprets 404 as crypto, 24/7, or open", async () => {
+    let clock = 1_777_640_000_000;
+    let calCalls = 0;
+    let return404 = true;
+
+    const client = new PhoenixPerpsClient({
+      nowMs: () => clock,
+      maxRetries: 1, // prove 404 is NOT retried even with maxRetries=1
+      transport: createM5MockTransport({
+        calendarResponder: (sym) => {
+          calCalls += 1;
+          if (return404) {
+            return {
+              status: 404,
+              bodyText: JSON.stringify({ error: "calendar not found" }),
+            };
+          }
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              market: sym,
+              marketCalendarId: "us-equities-nyse",
+              calendarUri: CALENDAR_URI_SENTINEL,
+              loadedAt: "2026-05-01T14:00:00Z",
+              currentState: "open",
+              nextMarketState: "afterHours",
+              utcNextTransition: "2026-05-01T20:00:00Z",
+            }),
+          };
+        },
+      }),
+    });
+
+    const snap404 = await client.getMarketSnapshot("SPY");
+    expect(calCalls).toBe(1); // 0 retries on 404
+    expect(snap404.mark_price).toBe(100);
+    expect(snap404.data_freshness.freshness_status).toBe("live");
+    expect(snap404.market_calendar).toMatchObject({
+      available: false,
+      status: "not_found",
+      freshness_status: "unavailable",
+      from_cache: false,
+      market_calendar_id: null,
+      loaded_at_utc: null,
+      current_state: null,
+      next_market_state: null,
+      utc_next_transition: null,
+    });
+    expect(snap404.market_calendar?.warning).toContain("404");
+    expect(snap404.market_calendar?.warning).not.toMatch(/24\/7|crypto/i);
+
+    // Cached 404 within 60s avoids hammering upstream
+    clock += 30_000;
+    const snap404Cached = await client.getMarketSnapshot("SPY");
+    expect(calCalls).toBe(1);
+    expect(snap404Cached.market_calendar?.status).toBe("not_found");
+    expect(snap404Cached.market_calendar?.from_cache).toBe(true);
+    expect(snap404Cached.market_calendar?.current_state).toBeNull();
+
+    // After 60s TTL, valid 200 succeeds; if later 404 occurs after TTL, never serves stale "open"
+    clock += 35_000;
+    return404 = false;
+    const snapLive = await client.getMarketSnapshot("SPY");
+    expect(calCalls).toBe(2);
+    expect(snapLive.market_calendar?.status).toBe("available");
+    expect(snapLive.market_calendar?.current_state).toBe("open");
+
+    clock += 65_000;
+    return404 = true;
+    const snap404AfterLive = await client.getMarketSnapshot("SPY");
+    expect(calCalls).toBe(3);
+    expect(snap404AfterLive.market_calendar?.available).toBe(false);
+    expect(snap404AfterLive.market_calendar?.status).toBe("not_found");
+    expect(snap404AfterLive.market_calendar?.current_state).toBeNull();
+  });
+
+  it("enforces 60s calendar TTL, bounded 128-entry eviction, clone isolation, and non-fatal 503/timeout/invalid-payload handling", async () => {
+    let clock = 1_777_640_000_000;
+    let calMode: "open" | "afterHours" | "503" | "timeout" | "closed" | "bad_iso" | "mismatch" =
+      "afterHours";
+    let calCalls = 0;
+
+    const client = new PhoenixPerpsClient({
+      nowMs: () => clock,
+      maxRetries: 0,
+      maxSymbolCacheEntries: 2, // prove bounded FIFO eviction on calendarCache
+      transport: createM5MockTransport({
+        calendarResponder: (sym) => {
+          calCalls += 1;
+          if (calMode === "503") {
+            return {
+              status: 503,
+              bodyText: JSON.stringify({ error: "calendar service unavailable" }),
+            };
+          }
+          if (calMode === "timeout") {
+            throw new PhoenixUpstreamError(
+              "Phoenix request timed out after 8000ms",
+              504,
+              `/v1/market/${sym}/next-market-calendar-transition`,
+            );
+          }
+          if (calMode === "closed") {
+            return {
+              status: 200,
+              bodyText: JSON.stringify({
+                market: sym,
+                marketCalendarId: "us-equities-nyse",
+                calendarUri: CALENDAR_URI_SENTINEL,
+                loadedAt: "2026-05-01T21:00:00Z",
+                currentState: "closed",
+              }),
+            };
+          }
+          if (calMode === "bad_iso") {
+            return {
+              status: 200,
+              bodyText: JSON.stringify({
+                market: sym,
+                marketCalendarId: "us-equities-nyse",
+                calendarUri: CALENDAR_URI_SENTINEL,
+                loadedAt: "2026-02-30T21:00:00Z",
+                currentState: "open",
+              }),
+            };
+          }
+          if (calMode === "mismatch") {
+            return {
+              status: 200,
+              bodyText: JSON.stringify({
+                market: "WRONG_SYM",
+                marketCalendarId: "us-equities-nyse",
+                calendarUri: CALENDAR_URI_SENTINEL,
+                loadedAt: "2026-05-01T21:00:00Z",
+                currentState: "open",
+              }),
+            };
+          }
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              market: sym,
+              marketCalendarId: "us-equities-nyse",
+              calendarUri: CALENDAR_URI_SENTINEL,
+              loadedAt: "2026-05-01T21:00:00Z",
+              currentState: calMode,
+              nextMarketState: calMode === "afterHours" ? "open" : "afterHours",
+              utcNextTransition: "2026-05-02T13:30:00Z",
+            }),
+          };
+        },
+      }),
+    });
+
+    // Cold-cache invalid payloads & 503 & timeout fail closed without breaking snapshot
+    for (const mode of ["503", "timeout", "closed", "bad_iso", "mismatch"] as const) {
+      calMode = mode;
+      const failSnap = await client.getMarketSnapshot("SPY");
+      expect(failSnap.mark_price).toBe(100);
+      expect(failSnap.data_freshness.freshness_status).toBe("live");
+      expect(failSnap.market_calendar?.available).toBe(false);
+      expect(failSnap.market_calendar?.status).toBe("unavailable");
+      expect(failSnap.market_calendar?.current_state).toBeNull();
+      expect(failSnap.market_calendar?.warning).toBeTruthy();
+    }
+
+    // Valid afterHours response caches for 60s
+    calMode = "afterHours";
+    const beforeValidCalls = calCalls;
+    const liveSnap = await client.getMarketSnapshot("SPY");
+    expect(calCalls).toBe(beforeValidCalls + 1);
+    expect(liveSnap.market_calendar?.available).toBe(true);
+    expect(liveSnap.market_calendar?.current_state).toBe("afterHours");
+    expect(liveSnap.market_calendar?.from_cache).toBe(false);
+
+    // Caller mutation cannot poison calendarCache
+    liveSnap.market_calendar!.current_state = "open";
+
+    clock += 59_000;
+    const cachedSnap = await client.getMarketSnapshot("SPY");
+    expect(calCalls).toBe(beforeValidCalls + 1); // still within 60s TTL
+    expect(cachedSnap.market_calendar?.from_cache).toBe(true);
+    expect(cachedSnap.market_calendar?.freshness_status).toBe("live");
+    expect(cachedSnap.market_calendar?.current_state).toBe("afterHours");
+
+    // Past 60s TTL + 503 outage -> serves warm cached entry explicitly tagged STALE
+    clock += 5_000;
+    calMode = "503";
+    const staleSnap = await client.getMarketSnapshot("SPY");
+    expect(staleSnap.market_calendar?.available).toBe(true);
+    expect(staleSnap.market_calendar?.from_cache).toBe(true);
+    expect(staleSnap.market_calendar?.freshness_status).toBe("stale");
+    expect(staleSnap.market_calendar?.current_state).toBe("afterHours");
+    expect(staleSnap.market_calendar?.warning).toContain("stale");
+    // Core orderbook snapshot remains live
+    expect(staleSnap.data_freshness.freshness_status).toBe("live");
+
+    // Bounded cache eviction (maxSymbolCacheEntries = 2): SPY, NVDA, then AAPL evicts SPY
+    calMode = "open";
+    await client.getMarketSnapshot("NVDA");
+    await client.getMarketSnapshot("AAPL");
+    const diag = client.getCacheDiagnostics();
+    expect(diag.calendarSize).toBe(2);
+    expect(diag.calendarKeys).toEqual(["NVDA", "AAPL"]);
+    expect(diag.calendarCacheContainsCalendarUri).toBe(false);
+  });
+
+  it("preserves identical core exit-risk math across calendar states and persists/validates market_calendar_context in SQLite v3", async () => {
+    const client = new PhoenixPerpsClient({
+      nowMs: () => 1_777_640_000_000,
+      transport: createM5MockTransport({
+        calendarResponder: (sym) => ({
+          status: 200,
+          bodyText: JSON.stringify({
+            market: sym,
+            marketCalendarId: "us-equities-nyse",
+            calendarUri: CALENDAR_URI_SENTINEL,
+            loadedAt: "2026-05-01T21:00:00Z",
+            currentState: "afterHours",
+            nextMarketState: "open",
+            utcNextTransition: "2026-05-04T13:30:00Z",
+          }),
+        }),
+      }),
+    });
+
+    const spySnap = await client.getMarketSnapshot("SPY");
+    const spySnapNoCalendar: PerpsMarketSnapshot = { ...spySnap };
+    delete spySnapNoCalendar.market_calendar;
+
+    const req = {
+      symbol: "SPY",
+      side: "long" as const,
+      notional_usd: 100_000,
+      leverage: 5,
+    };
+    const withCal = evaluatePerpsExitResilience(req, spySnap);
+    const withoutCal = evaluatePerpsExitResilience(req, spySnapNoCalendar);
+
+    // Core order-book, friction, margin, stress, and liquidation math MUST be byte-for-byte identical
+    expect(withCal.exit_execution_estimate).toEqual(
+      withoutCal.exit_execution_estimate,
+    );
+    expect(withCal.position).toEqual(withoutCal.position);
+    expect(withCal.stress_scenarios).toEqual(withoutCal.stress_scenarios);
+    expect(withCal.orderbook_concentration).toEqual(
+      withoutCal.orderbook_concentration,
+    );
+    expect(withCal.depth_ladder).toEqual(withoutCal.depth_ladder);
+    expect(withCal.size_sensitivity_curve).toEqual(
+      withoutCal.size_sensitivity_curve,
+    );
+    expect(withCal.resilience_assessment.overall_liquidity_verdict).toBe(
+      withoutCal.resilience_assessment.overall_liquidity_verdict,
+    );
+
+    // Legacy snapshot without market_calendar omits market_calendar_context
+    expect(withoutCal.market_calendar_context).toBeUndefined();
+    expect(isValidStoredPerpsAssessment(withoutCal)).toBe(true);
+
+    // M5-A assessment includes sanitized market_calendar_context (no calendarUri)
+    expect(withCal.market_calendar_context).toEqual({
+      available: true,
+      status: "available",
+      freshness_status: "live",
+      fetched_at_utc: "2026-05-01T12:53:20.000Z",
+      market_calendar_id: "us-equities-nyse",
+      loaded_at_utc: "2026-05-01T21:00:00Z",
+      current_state: "afterHours",
+      next_market_state: "open",
+      utc_next_transition: "2026-05-04T13:30:00Z",
+      disclosure: PERPS_MARKET_CALENDAR_DISCLOSURE,
+      warning: null,
+    });
+    expect(JSON.stringify(withCal)).not.toContain(CALENDAR_URI_SENTINEL);
+    expect(JSON.stringify(withCal)).not.toContain("calendarUri");
+    expect(
+      withCal.resilience_assessment.main_risks.some((r) =>
+        r.includes("afterHours"),
+      ),
+    ).toBe(true);
+
+    // SQLite schema version remains 3 and round-trips M5-A and legacy M4 snapshots cleanly
+    expect(CURRENT_SQLITE_SCHEMA_VERSION).toBe(3);
+    const repo = new MvpAssessmentRepository(":memory:");
+    try {
+      const savedM5 = repo.savePerpsAssessment(withCal);
+      const loadedM5 = repo.getPerpsAssessmentById(savedM5.saved_id);
+      expect(loadedM5?.assessment.market_calendar_context).toEqual(
+        withCal.market_calendar_context,
+      );
+
+      const savedLegacy = repo.savePerpsAssessment(withoutCal);
+      const loadedLegacy = repo.getPerpsAssessmentById(savedLegacy.saved_id);
+      expect(loadedLegacy?.assessment.market_calendar_context).toBeUndefined();
+    } finally {
+      repo.close();
+    }
+
+    // Strict own-key & consistency validation in isValidStoredPerpsAssessment
+    expect(isValidStoredPerpsAssessment(withCal)).toBe(true);
+
+    // 1. Reject extra keys like calendarUri or rawJson
+    expect(
+      isValidStoredPerpsAssessment({
+        ...withCal,
+        market_calendar_context: {
+          ...withCal.market_calendar_context!,
+          calendarUri: CALENDAR_URI_SENTINEL,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...withCal,
+        market_calendar_context: {
+          ...withCal.market_calendar_context!,
+          rawJson: "{}",
+        },
+      }),
+    ).toBe(false);
+
+    // 2. Reject prototype-pollution own key (__proto__)
+    const protoInjected = JSON.parse(JSON.stringify(withCal)) as Record<
+      string,
+      unknown
+    >;
+    protoInjected.market_calendar_context = JSON.parse(
+      `{"__proto__":{},"available":false,"status":"not_queried","freshness_status":"unavailable","fetched_at_utc":null,"market_calendar_id":null,"loaded_at_utc":null,"current_state":null,"next_market_state":null,"utc_next_transition":null,"disclosure":"ok","warning":null}`,
+    );
+    expect(isValidStoredPerpsAssessment(protoInjected)).toBe(false);
+
+    // 3. Reject invented "closed" state
+    expect(
+      isValidStoredPerpsAssessment({
+        ...withCal,
+        market_calendar_context: {
+          ...withCal.market_calendar_context!,
+          current_state: "closed",
+        },
+      }),
+    ).toBe(false);
+
+    // 4. Reject invalid ISO-8601 timestamps
+    expect(
+      isValidStoredPerpsAssessment({
+        ...withCal,
+        market_calendar_context: {
+          ...withCal.market_calendar_context!,
+          loaded_at_utc: "2026-02-30T00:00:00Z",
+        },
+      }),
+    ).toBe(false);
+
+    // 5. Reject contradictory available/status/current_state combinations
+    expect(
+      isValidStoredPerpsAssessment({
+        ...withCal,
+        market_calendar_context: {
+          ...withCal.market_calendar_context!,
+          available: true,
+          current_state: null,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isValidStoredPerpsAssessment({
+        ...withCal,
+        market_calendar_context: {
+          ...withCal.market_calendar_context!,
+          available: false,
+          status: "not_found",
+          freshness_status: "unavailable",
+          current_state: "open",
+        },
+      }),
+    ).toBe(false);
+
+    // 6. Direct engine caller supplying malformed calendar fails closed
+    const badDirect = evaluatePerpsExitResilience(req, {
+      ...spySnap,
+      market_calendar: {
+        ...spySnap.market_calendar!,
+        available: true,
+        status: "available",
+        current_state: "closed" as unknown as "open",
+      },
+    });
+    expect(badDirect.market_calendar_context?.available).toBe(false);
+    expect(badDirect.market_calendar_context?.status).toBe("unavailable");
+    expect(badDirect.market_calendar_context?.current_state).toBeNull();
+    expect(isValidStoredPerpsAssessment(badDirect)).toBe(true);
+  });
+
+  it("M5A-01: blocks HTTP 302 redirect on calendar endpoint via real IPv4 transport without retries, stale leakage, or breaking core snapshots/assessments", async () => {
+    let clock = 1_777_640_000_000;
+    let redirectCalendar = false;
+    let calendarAttemptCount = 0;
+    const requestedHosts: string[] = [];
+    const requestedPaths: string[] = [];
+    const markets = buildM5MarketsFixture();
+
+    const mockHttpsRequest = ((
+      options: { hostname?: string; path?: string },
+      callback?: (res: EventEmitter) => void,
+    ) => {
+      const host = String(options.hostname ?? "");
+      const path = String(options.path ?? "");
+      requestedHosts.push(host);
+      requestedPaths.push(path);
+
+      const req = new EventEmitter() as EventEmitter & {
+        end: () => void;
+        destroy: () => void;
+      };
+      req.destroy = () => {};
+      req.end = () => {
+        const res = new EventEmitter() as EventEmitter & {
+          statusCode?: number;
+          headers: Record<string, string>;
+          resume: () => void;
+          destroy: () => void;
+        };
+        res.resume = () => {};
+        res.destroy = () => {};
+
+        let status = 200;
+        let body = "";
+        const headers: Record<string, string> = {
+          "content-type": "application/json",
+        };
+
+        if (path === "/v1/view/exchange/markets") {
+          body = JSON.stringify(markets);
+        } else if (path === "/v1/view/orderbook/SPY") {
+          body = JSON.stringify({
+            slot: 480_000_010,
+            symbol: "SPY",
+            bids: [
+              [99.95, 2000],
+              [99.9, 4000],
+            ],
+            asks: [
+              [100.05, 2000],
+              [100.1, 4000],
+            ],
+          });
+        } else if (path === "/v1/market/SPY/mark-price") {
+          body = JSON.stringify({
+            slot: 480_000_010,
+            symbol: "SPY",
+            markPrice: { price: 100, slot: 480_000_010 },
+          });
+        } else if (path === "/v1/funding/SPY/rates") {
+          body = JSON.stringify({ symbol: "SPY", rates: [] });
+        } else if (path === "/v1/market/SPY/stats/latest") {
+          body = JSON.stringify({
+            symbol: "SPY",
+            timestamp_ms: "1777640000000",
+            mark_price: 100,
+            oracle_price: 100,
+            prev_day_mark_price: 99,
+            open_interest: 1000,
+            day_volume_usd: 5_000_000,
+            day_volume_base: 50_000,
+            current_funding_rate: 0.0001,
+            eight_hour_funding_rate: 0.0008,
+            annualized_funding_rate: 0.1,
+          });
+        } else if (path === "/v1/trades/SPY/fills?limit=200") {
+          body = JSON.stringify({ data: [], hasMore: false });
+        } else if (path === "/v1/market/SPY/next-market-calendar-transition") {
+          calendarAttemptCount += 1;
+          if (redirectCalendar) {
+            status = 302;
+            headers.location =
+              "https://attacker-redirect.invalid/calendar?api_key=supersecret123";
+          } else {
+            body = JSON.stringify({
+              market: "SPY",
+              marketCalendarId: "us-equities-nyse",
+              calendarUri: CALENDAR_URI_SENTINEL,
+              loadedAt: "2026-05-01T14:00:00Z",
+              currentState: "open",
+              nextMarketState: "afterHours",
+              utcNextTransition: "2026-05-01T20:00:00Z",
+            });
+          }
+        } else {
+          status = 404;
+          body = JSON.stringify({ error: "not found" });
+        }
+
+        res.statusCode = status;
+        res.headers = headers;
+        callback?.(res);
+        if (status >= 200 && status < 300) {
+          res.emit("data", Buffer.from(body, "utf-8"));
+          res.emit("end");
+        }
+      };
+      return req;
+    }) as unknown as typeof https.request;
+
+    const client = new PhoenixPerpsClient({
+      transport: createDefaultIPv4Transport(mockHttpsRequest),
+      nowMs: () => clock,
+      maxRetries: 1, // prove redirect is NOT retried even with maxRetries=1
+    });
+
+    // 1. Seed warm valid "open" calendar cache first
+    const warmSnap = await client.getMarketSnapshot("SPY");
+    expect(calendarAttemptCount).toBe(1);
+    expect(warmSnap.market_calendar?.available).toBe(true);
+    expect(warmSnap.market_calendar?.current_state).toBe("open");
+
+    // 2. Advance clock past 60s calendar TTL and return HTTP 302 redirect
+    clock += 65_000;
+    redirectCalendar = true;
+    const redirectSnap = await client.getMarketSnapshot("SPY");
+
+    // Redirect blocked with zero retries, zero contact with redirect destination,
+    // no stale "open" calendar served, and no sensitive URL/secret leaked
+    expect(calendarAttemptCount).toBe(2); // exactly 1 attempt on redirect (0 retries)
+    expect(requestedHosts.every((h) => h === "perp-api.phoenix.trade")).toBe(
+      true,
+    );
+    expect(
+      requestedPaths.some((p) => p.includes("attacker-redirect.invalid")),
+    ).toBe(false);
+    expect(redirectSnap.market_calendar).toMatchObject({
+      available: false,
+      status: "unavailable",
+      freshness_status: "unavailable",
+      from_cache: false,
+      market_calendar_id: null,
+      loaded_at_utc: null,
+      current_state: null,
+      next_market_state: null,
+      utc_next_transition: null,
+    });
+    expect(redirectSnap.market_calendar?.warning).toContain(
+      "redirect blocked",
+    );
+    expect(redirectSnap.market_calendar?.warning).not.toContain(
+      "attacker-redirect.invalid",
+    );
+    expect(redirectSnap.market_calendar?.warning).not.toContain(
+      "supersecret123",
+    );
+
+    // Core snapshot and exit assessment still succeed cleanly
+    expect(redirectSnap.mark_price).toBe(100);
+    expect(redirectSnap.data_freshness.freshness_status).toBe("live");
+    const assessment = evaluatePerpsExitResilience(
+      { symbol: "SPY", side: "long", notional_usd: 100_000, leverage: 5 },
+      redirectSnap,
+    );
+    expect(assessment.exit_execution_estimate.coverage_pct).toBe(100);
+    expect(assessment.market_calendar_context?.available).toBe(false);
+    expect(assessment.market_calendar_context?.status).toBe("unavailable");
+    expect(assessment.market_calendar_context?.current_state).toBeNull();
+    expect(isValidStoredPerpsAssessment(assessment)).toBe(true);
+  });
+
+  it("M5A-02: handles calendar in-flight deduplication, out-of-order 200, older loadedAt after TTL, and superseded stale 404 deterministically", async () => {
+    type RawHttp = { status: number; bodyText: string };
+    function createDeferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    // 1. In-flight deduplication: concurrent requests for SPY share 1 upstream call
+    {
+      let clock = 1_777_640_000_000;
+      let calCalls = 0;
+      const calEntered = createDeferred<void>();
+      const calResponse = createDeferred<RawHttp>();
+      const client = new PhoenixPerpsClient({
+        nowMs: () => clock,
+        maxRetries: 0,
+        transport: createM5MockTransport({
+          calendarResponder: async () => {
+            calCalls += 1;
+            calEntered.resolve();
+            return await calResponse.promise;
+          },
+        }),
+      });
+
+      const p1 = client.getMarketSnapshot("SPY");
+      await calEntered.promise;
+      // Second concurrent request joins existing in-flight promise (within 60s TTL)
+      const p2 = client.getMarketSnapshot("SPY");
+      expect(calCalls).toBe(1);
+      expect(client.getCacheDiagnostics().calendarInFlightCount).toBe(1);
+
+      calResponse.resolve({
+        status: 200,
+        bodyText: JSON.stringify({
+          market: "SPY",
+          marketCalendarId: "us-equities-nyse",
+          calendarUri: CALENDAR_URI_SENTINEL,
+          loadedAt: "2026-05-01T14:00:00Z",
+          currentState: "open",
+          nextMarketState: "afterHours",
+          utcNextTransition: "2026-05-01T20:00:00Z",
+        }),
+      });
+
+      const [s1, s2] = await Promise.all([p1, p2]);
+      expect(calCalls).toBe(1);
+      expect(s1.market_calendar?.current_state).toBe("open");
+      expect(s2.market_calendar?.current_state).toBe("open");
+      expect(client.getCacheDiagnostics().calendarInFlightCount).toBe(0);
+    }
+
+    // 2. Out-of-order HTTP 200 completion: older request cannot overwrite newer cached entry
+    {
+      let clock = 1_777_640_000_000;
+      let calCall = 0;
+      const r1Entered = createDeferred<void>();
+      const r1Deferred = createDeferred<RawHttp>();
+      const client = new PhoenixPerpsClient({
+        nowMs: () => clock,
+        maxRetries: 0,
+        transport: createM5MockTransport({
+          calendarResponder: async () => {
+            calCall += 1;
+            if (calCall === 1) {
+              r1Entered.resolve();
+              return await r1Deferred.promise;
+            }
+            return {
+              status: 200,
+              bodyText: JSON.stringify({
+                market: "SPY",
+                marketCalendarId: "us-equities-nyse",
+                calendarUri: CALENDAR_URI_SENTINEL,
+                loadedAt: "2026-05-01T15:00:00Z",
+                currentState: "open",
+                nextMarketState: "afterHours",
+                utcNextTransition: "2026-05-01T20:00:00Z",
+              }),
+            };
+          },
+        }),
+      });
+
+      const pOld = client.getMarketSnapshot("SPY");
+      await r1Entered.promise;
+
+      // Advance past 60s TTL so a newer refresh launches and completes first
+      clock += 65_000;
+      const sNew = await client.getMarketSnapshot("SPY");
+      expect(sNew.market_calendar?.current_state).toBe("open");
+      expect(sNew.market_calendar?.freshness_status).toBe("live");
+      expect(sNew.market_calendar?.from_cache).toBe(false);
+
+      // Advance only 5s (within sNew's 60s TTL) and resolve older R1 with afterHours
+      clock += 5_000;
+      r1Deferred.resolve({
+        status: 200,
+        bodyText: JSON.stringify({
+          market: "SPY",
+          marketCalendarId: "us-equities-nyse",
+          calendarUri: CALENDAR_URI_SENTINEL,
+          loadedAt: "2026-05-01T14:00:00Z",
+          currentState: "afterHours",
+          nextMarketState: "open",
+          utcNextTransition: "2026-05-01T15:00:00Z",
+        }),
+      });
+      const sOld = await pOld;
+      expect(sOld.market_calendar?.current_state).toBe("open");
+      expect(sOld.market_calendar?.from_cache).toBe(true);
+      expect(sOld.market_calendar?.freshness_status).toBe("live");
+      expect(sOld.market_calendar?.warning).toBeNull();
+
+      // Verify cache was NOT overwritten by older R1
+      const sCheck = await client.getMarketSnapshot("SPY");
+      expect(sCheck.market_calendar?.current_state).toBe("open");
+      expect(sCheck.market_calendar?.from_cache).toBe(true);
+    }
+
+    // 3. Older loadedAt response after TTL expiry preserves cached state tagged STALE (never "live")
+    {
+      let clock = 1_777_640_000_000;
+      let loadedAt = "2026-05-01T15:00:00Z";
+      let state: "open" | "afterHours" = "open";
+      const client = new PhoenixPerpsClient({
+        nowMs: () => clock,
+        maxRetries: 0,
+        transport: createM5MockTransport({
+          calendarResponder: () => ({
+            status: 200,
+            bodyText: JSON.stringify({
+              market: "SPY",
+              marketCalendarId: "us-equities-nyse",
+              calendarUri: CALENDAR_URI_SENTINEL,
+              loadedAt,
+              currentState: state,
+              nextMarketState: state === "open" ? "afterHours" : "open",
+              utcNextTransition: "2026-05-01T20:00:00Z",
+            }),
+          }),
+        }),
+      });
+
+      const s1 = await client.getMarketSnapshot("SPY");
+      expect(s1.market_calendar?.current_state).toBe("open");
+      expect(s1.market_calendar?.freshness_status).toBe("live");
+
+      // Advance past 60s TTL and return an older loadedAt timestamp
+      clock += 65_000;
+      loadedAt = "2026-05-01T14:00:00Z";
+      state = "afterHours";
+      const sOlder = await client.getMarketSnapshot("SPY");
+      expect(sOlder.market_calendar?.current_state).toBe("open");
+      expect(sOlder.market_calendar?.loaded_at_utc).toBe(
+        "2026-05-01T15:00:00Z",
+      );
+      expect(sOlder.market_calendar?.from_cache).toBe(true);
+      expect(sOlder.market_calendar?.freshness_status).toBe("stale");
+      expect(sOlder.market_calendar?.warning).toContain("stale");
+      expect(sOlder.market_calendar?.warning).toContain("older loadedAt");
+    }
+
+    // 4a. Superseded stale HTTP 404 while newer HTTP 200 cache is FRESH -> returns newer "live" state
+    {
+      let clock = 1_777_640_000_000;
+      let calCall = 0;
+      const r1Entered = createDeferred<void>();
+      const r1Deferred = createDeferred<RawHttp>();
+      const client = new PhoenixPerpsClient({
+        nowMs: () => clock,
+        maxRetries: 0,
+        transport: createM5MockTransport({
+          calendarResponder: async () => {
+            calCall += 1;
+            if (calCall === 1) {
+              r1Entered.resolve();
+              return await r1Deferred.promise;
+            }
+            return {
+              status: 200,
+              bodyText: JSON.stringify({
+                market: "SPY",
+                marketCalendarId: "us-equities-nyse",
+                calendarUri: CALENDAR_URI_SENTINEL,
+                loadedAt: "2026-05-01T15:00:00Z",
+                currentState: "open",
+                nextMarketState: "afterHours",
+                utcNextTransition: "2026-05-01T20:00:00Z",
+              }),
+            };
+          },
+        }),
+      });
+
+      const pOld404 = client.getMarketSnapshot("SPY");
+      await r1Entered.promise;
+
+      // Advance past 60s TTL, newer R2 succeeds with HTTP 200 "open"
+      clock += 65_000;
+      const sNew = await client.getMarketSnapshot("SPY");
+      expect(sNew.market_calendar?.available).toBe(true);
+      expect(sNew.market_calendar?.current_state).toBe("open");
+
+      // Resolve older R1 with HTTP 404 within R2's 60s TTL
+      clock += 10_000;
+      r1Deferred.resolve({
+        status: 404,
+        bodyText: JSON.stringify({ error: "calendar not found" }),
+      });
+      const sSuperseded = await pOld404;
+      expect(sSuperseded.market_calendar?.available).toBe(true);
+      expect(sSuperseded.market_calendar?.status).toBe("available");
+      expect(sSuperseded.market_calendar?.current_state).toBe("open");
+      expect(sSuperseded.market_calendar?.from_cache).toBe(true);
+      expect(sSuperseded.market_calendar?.freshness_status).toBe("live");
+      expect(sSuperseded.market_calendar?.warning).toBeNull();
+
+      // Cache still preserves R2's valid "open" state (not overwritten by stale 404)
+      const sFollowUp = await client.getMarketSnapshot("SPY");
+      expect(sFollowUp.market_calendar?.available).toBe(true);
+      expect(sFollowUp.market_calendar?.current_state).toBe("open");
+    }
+
+    // 4b. Superseded stale HTTP 404 after newer HTTP 200 cache TTL EXPIRED -> returns newer state tagged STALE (never "live")
+    {
+      let clock = 1_777_640_000_000;
+      let calCall = 0;
+      const r1Entered = createDeferred<void>();
+      const r1Deferred = createDeferred<RawHttp>();
+      const client = new PhoenixPerpsClient({
+        nowMs: () => clock,
+        maxRetries: 0,
+        transport: createM5MockTransport({
+          calendarResponder: async () => {
+            calCall += 1;
+            if (calCall === 1) {
+              r1Entered.resolve();
+              return await r1Deferred.promise;
+            }
+            return {
+              status: 200,
+              bodyText: JSON.stringify({
+                market: "SPY",
+                marketCalendarId: "us-equities-nyse",
+                calendarUri: CALENDAR_URI_SENTINEL,
+                loadedAt: "2026-05-01T15:00:00Z",
+                currentState: "open",
+                nextMarketState: "afterHours",
+                utcNextTransition: "2026-05-01T20:00:00Z",
+              }),
+            };
+          },
+        }),
+      });
+
+      const pOld404 = client.getMarketSnapshot("SPY");
+      await r1Entered.promise;
+
+      clock += 65_000;
+      const sNew = await client.getMarketSnapshot("SPY");
+      expect(sNew.market_calendar?.current_state).toBe("open");
+
+      // Advance ANOTHER 65s so R2's cached entry is now expired before R1's stale 404 resolves
+      clock += 65_000;
+      r1Deferred.resolve({
+        status: 404,
+        bodyText: JSON.stringify({ error: "calendar not found" }),
+      });
+      const sSupersededExpired = await pOld404;
+      expect(sSupersededExpired.market_calendar?.available).toBe(true);
+      expect(sSupersededExpired.market_calendar?.status).toBe("available");
+      expect(sSupersededExpired.market_calendar?.current_state).toBe("open");
+      expect(sSupersededExpired.market_calendar?.from_cache).toBe(true);
+      expect(sSupersededExpired.market_calendar?.freshness_status).toBe(
+        "stale",
+      );
+      expect(sSupersededExpired.market_calendar?.warning).toContain("stale");
+    }
+  });
+
+  it("M5A-03: parses partial metadata.calendar objects in exchange/markets defensively while keeping transition marketCalendarId strict", async () => {
+    const partialMarkets = [
+      makeMarketFixture({
+        symbol: "PARTIAL_EMPTY",
+        assetId: 101,
+        metadata: { name: "Empty Calendar Object", assetClass: "crypto", calendar: {} },
+      }),
+      makeMarketFixture({
+        symbol: "PARTIAL_NULL",
+        assetId: 102,
+        metadata: { name: "Null Calendar ID", assetClass: null, calendar: { id: null } },
+      }),
+      makeMarketFixture({
+        symbol: "PARTIAL_BLANK",
+        assetId: 103,
+        metadata: { name: "Blank Calendar ID", assetClass: "crypto", calendar: { id: "" } },
+      }),
+      makeMarketFixture({
+        symbol: "PARTIAL_EQ",
+        assetId: 104,
+        metadata: { name: "Equities With Blank ID", assetClass: "equities", calendar: { id: "   " } },
+      }),
+    ];
+
+    // 1. Exchange-markets array parses without rejecting any market
+    const parsedMarkets = PhoenixMarketsResponseSchema.parse(partialMarkets);
+    expect(parsedMarkets).toHaveLength(4);
+    for (const m of parsedMarkets) {
+      expect(mapPhoenixMarketToListItem(m).has_market_calendar).toBe(false);
+    }
+
+    // 2. Incomplete calendar metadata does NOT trigger calendar requests on crypto or null assetClass
+    const requestedUrls: string[] = [];
+    const client = new PhoenixPerpsClient({
+      nowMs: () => 1_777_640_000_000,
+      transport: async (url) => {
+        requestedUrls.push(url.href);
+        if (url.pathname === "/v1/view/exchange/markets") {
+          return { status: 200, bodyText: JSON.stringify(partialMarkets) };
+        }
+        const obMatch = /^\/v1\/view\/orderbook\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
+        if (obMatch) {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 480_000_010,
+              symbol: obMatch[1],
+              bids: [[99.95, 2000]],
+              asks: [[100.05, 2000]],
+            }),
+          };
+        }
+        const mpMatch = /^\/v1\/market\/([A-Za-z0-9_-]+)\/mark-price$/.exec(url.pathname);
+        if (mpMatch) {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              slot: 480_000_010,
+              symbol: mpMatch[1],
+              markPrice: { price: 100, slot: 480_000_010 },
+            }),
+          };
+        }
+        const frMatch = /^\/v1\/funding\/([A-Za-z0-9_-]+)\/rates$/.exec(url.pathname);
+        if (frMatch) {
+          return { status: 200, bodyText: JSON.stringify({ symbol: frMatch[1], rates: [] }) };
+        }
+        const statsMatch = /^\/v1\/market\/([A-Za-z0-9_-]+)\/stats\/latest$/.exec(url.pathname);
+        if (statsMatch) {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              symbol: statsMatch[1],
+              timestamp_ms: "1777640000000",
+              mark_price: 100,
+              oracle_price: 100,
+              prev_day_mark_price: 99,
+              open_interest: 1000,
+              day_volume_usd: 5_000_000,
+              day_volume_base: 50_000,
+              current_funding_rate: 0.0001,
+              eight_hour_funding_rate: 0.0008,
+              annualized_funding_rate: 0.1,
+            }),
+          };
+        }
+        const fillsMatch = /^\/v1\/trades\/([A-Za-z0-9_-]+)\/fills$/.exec(url.pathname);
+        if (fillsMatch) {
+          return { status: 200, bodyText: JSON.stringify({ data: [], hasMore: false }) };
+        }
+        const calMatch = /^\/v1\/market\/([A-Za-z0-9_-]+)\/next-market-calendar-transition$/.exec(url.pathname);
+        if (calMatch) {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              market: calMatch[1],
+              marketCalendarId: "us-equities-nyse",
+              calendarUri: CALENDAR_URI_SENTINEL,
+              loadedAt: "2026-05-01T14:00:00Z",
+              currentState: "open",
+            }),
+          };
+        }
+        return { status: 404, bodyText: JSON.stringify({ error: "not found" }) };
+      },
+    });
+
+    const list = await client.listMarkets();
+    expect(list.total_markets).toBe(4);
+
+    for (const sym of ["PARTIAL_EMPTY", "PARTIAL_NULL", "PARTIAL_BLANK"]) {
+      const snap = await client.getMarketSnapshot(sym);
+      expect(snap.market_calendar?.available).toBe(false);
+      expect(snap.market_calendar?.status).toBe("not_queried");
+      expect(snap.market_calendar?.current_state).toBeNull();
+    }
+    expect(
+      requestedUrls.filter((u) => u.includes("next-market-calendar-transition")),
+    ).toHaveLength(0);
+
+    // Explicitly non-crypto assetClass ("equities") still independently qualifies
+    const eqSnap = await client.getMarketSnapshot("PARTIAL_EQ");
+    expect(eqSnap.market_calendar?.available).toBe(true);
+    expect(eqSnap.market_calendar?.current_state).toBe("open");
+    expect(
+      requestedUrls.filter((u) =>
+        u.includes("/PARTIAL_EQ/next-market-calendar-transition"),
+      ),
+    ).toHaveLength(1);
+
+    // 3. Transition endpoint response STILL strictly rejects missing, null, or blank marketCalendarId
+    for (const badId of [undefined, null, "", "   "]) {
+      const payload: Record<string, unknown> = {
+        market: "SPY",
+        calendarUri: CALENDAR_URI_SENTINEL,
+        loadedAt: "2026-05-01T14:00:00Z",
+        currentState: "open",
+      };
+      if (badId !== undefined) {
+        payload.marketCalendarId = badId;
+      }
+      expect(() =>
+        PhoenixNextMarketCalendarTransitionResponseSchema.parse(payload),
+      ).toThrow();
+    }
   });
 });

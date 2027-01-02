@@ -6,6 +6,7 @@ import {
 } from "../providers/jupiter.js";
 import {
   PERPS_ASSESSMENT_SCHEMA_VERSION,
+  PERPS_MARKET_CALENDAR_DISCLOSURE,
   PHOENIX_PERPS_BASE_URL,
   SLOT_SKEW_WARNING_THRESHOLD,
   PhoenixFillsResponseSchema,
@@ -14,6 +15,7 @@ import {
   PhoenixMarkPriceResponseSchema,
   PhoenixMarketSymbolSchema,
   PhoenixMarketsResponseSchema,
+  PhoenixNextMarketCalendarTransitionResponseSchema,
   PhoenixOrderbookResponseSchema,
   computeAggregateDepthUsd,
   computeSlotSkewDiagnostics,
@@ -21,11 +23,13 @@ import {
   normalizeOrderbookLevelsWithDiagnostics,
   parseJsSafeUint64TimestampMs,
   parseOpenInterestCapBaseLots,
+  parseStrictIso8601TimestampMs,
   safeRoundFinite,
   type OrderbookSanitizationSummary,
   type PerpsFreshnessStatus,
   type PerpsFundingSummary,
   type PerpsLeverageTier,
+  type PerpsMarketCalendarSummary,
   type PerpsMarketListItem,
   type PerpsMarketSnapshot,
   type PerpsMarketStatsSummary,
@@ -54,6 +58,7 @@ export const ALLOWED_PHOENIX_HOSTNAMES = new Set<string>([
 const DEFAULT_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB hard ceiling
 const MARKETS_FRESH_TTL_MS = 60_000;
+const CALENDAR_FRESH_TTL_MS = 60_000;
 const FUNDING_FRESH_TTL_MS = 30_000;
 const STATS_FRESH_TTL_MS = 15_000;
 const FILLS_FRESH_TTL_MS = 15_000;
@@ -106,6 +111,11 @@ const ALLOWED_PHOENIX_ROUTES: readonly AllowedPhoenixRoute[] = [
     pattern: /^\/v1\/trades\/[A-Za-z0-9_-]{1,24}\/fills$/,
     requiredQuery: `?limit=${RECENT_FILLS_SAMPLE_LIMIT}`,
   },
+  {
+    pattern:
+      /^\/v1\/market\/[A-Za-z0-9_-]{1,24}\/next-market-calendar-transition$/,
+    requiredQuery: null,
+  },
 ];
 
 const FORBIDDEN_SEGMENT_PATTERN =
@@ -127,10 +137,11 @@ export class PhoenixUpstreamError extends Error {
 }
 
 /**
- * Enforces that every Phoenix request is strictly HTTPS GET to one of the six
+ * Enforces that every Phoenix request is strictly HTTPS GET to one of the seven
  * allowlisted read-only public endpoints on `perp-api.phoenix.trade`, with
  * pre-parse smuggling rejection, segment-boundary forbidden-route checks,
- * strict per-route query allowlisting (`?limit=200` on `/fills` only), and
+ * strict per-route query allowlisting (`?limit=200` on `/fills` only; `null` on
+ * all other routes including `/next-market-calendar-transition`), and
  * post-parse exact round-trip verification.
  */
 export function assertReadOnlyPhoenixEndpoint(path: string): URL {
@@ -286,6 +297,7 @@ export interface PhoenixPerpsClientOptions {
   fundingTtlMs?: number;
   statsTtlMs?: number;
   fillsTtlMs?: number;
+  calendarTtlMs?: number;
   maxSymbolCacheEntries?: number;
   maxRetries?: number;
 }
@@ -481,9 +493,58 @@ export function mapPhoenixMarketToListItem(m: PhoenixMarket): PerpsMarketListIte
     isolated_only: m.isolatedOnly === true,
     tick_size:
       Number.isFinite(m.tickSize) && m.tickSize > 0 ? m.tickSize : null,
+    has_market_calendar:
+      typeof m.metadata?.calendar?.id === "string" &&
+      m.metadata.calendar.id.trim().length > 0,
     market_pubkey: m.marketPubkey ?? null,
     slot: m.statsSnapshot?.slot ?? null,
   };
+}
+
+export type MarketCalendarQueryDecision =
+  | {
+      shouldQuery: true;
+      reason: "configured_calendar" | "non_crypto_asset_class";
+    }
+  | {
+      shouldQuery: false;
+      reason: "crypto_without_calendar" | "missing_metadata_no_calendar";
+    };
+
+/**
+ * Determines whether EXITIQ should query `GET /v1/market/{symbol}/next-market-calendar-transition`
+ * using raw Phoenix market metadata (`metadata.calendar` and raw `metadata.assetClass`).
+ *
+ * - Queries when `metadata.calendar.id` is configured OR raw `metadata.assetClass`
+ *   is explicitly non-crypto (`equities`, `commodities`, or `other`).
+ * - Skips (0 requests) when `metadata.calendar.id` is absent AND raw `assetClass`
+ *   is `"crypto"`, `null`, or missing — and NEVER infers market-session state
+ *   (`open` / `24/7` / `afterHours`) when metadata is missing.
+ */
+export function getMarketCalendarQueryDecision(
+  market: Pick<PhoenixMarket, "metadata">,
+): MarketCalendarQueryDecision {
+  const hasConfiguredCalendar =
+    typeof market.metadata?.calendar?.id === "string" &&
+    market.metadata.calendar.id.trim().length > 0;
+  if (hasConfiguredCalendar) {
+    return { shouldQuery: true, reason: "configured_calendar" };
+  }
+  const rawAssetClass =
+    typeof market.metadata?.assetClass === "string"
+      ? market.metadata.assetClass.trim().toLowerCase()
+      : null;
+  if (rawAssetClass === "crypto") {
+    return { shouldQuery: false, reason: "crypto_without_calendar" };
+  }
+  if (
+    rawAssetClass === "equities" ||
+    rawAssetClass === "commodities" ||
+    rawAssetClass === "other"
+  ) {
+    return { shouldQuery: true, reason: "non_crypto_asset_class" };
+  }
+  return { shouldQuery: false, reason: "missing_metadata_no_calendar" };
 }
 
 /**
@@ -552,6 +613,88 @@ function buildUnavailableMarketStatsSummary(
   };
 }
 
+function buildNotQueriedMarketCalendarSummary(): PerpsMarketCalendarSummary {
+  return {
+    available: false,
+    status: "not_queried",
+    freshness_status: "unavailable",
+    from_cache: false,
+    fetched_at_utc: null,
+    market_calendar_id: null,
+    loaded_at_utc: null,
+    current_state: null,
+    next_market_state: null,
+    utc_next_transition: null,
+    disclosure: PERPS_MARKET_CALENDAR_DISCLOSURE,
+    warning: null,
+  };
+}
+
+function buildNotFoundMarketCalendarSummary(
+  fetchedAtUtc: string,
+  fromCache = false,
+): PerpsMarketCalendarSummary {
+  return {
+    available: false,
+    status: "not_found",
+    freshness_status: "unavailable",
+    from_cache: fromCache,
+    fetched_at_utc: fetchedAtUtc,
+    market_calendar_id: null,
+    loaded_at_utc: null,
+    current_state: null,
+    next_market_state: null,
+    utc_next_transition: null,
+    disclosure: PERPS_MARKET_CALENDAR_DISCLOSURE,
+    warning:
+      "Market calendar transition endpoint returned HTTP 404 (not found); session state is unavailable and not inferred.",
+  };
+}
+
+function buildUnavailableMarketCalendarSummary(
+  warning: string,
+): PerpsMarketCalendarSummary {
+  return {
+    available: false,
+    status: "unavailable",
+    freshness_status: "unavailable",
+    from_cache: false,
+    fetched_at_utc: null,
+    market_calendar_id: null,
+    loaded_at_utc: null,
+    current_state: null,
+    next_market_state: null,
+    utc_next_transition: null,
+    disclosure: PERPS_MARKET_CALENDAR_DISCLOSURE,
+    warning,
+  };
+}
+
+function cloneMarketCalendarSummary(
+  summary: PerpsMarketCalendarSummary,
+  overrides?: {
+    fromCache?: boolean;
+    freshnessStatus?: PerpsFreshnessStatus;
+    warning?: string | null;
+  },
+): PerpsMarketCalendarSummary {
+  return {
+    available: summary.available,
+    status: summary.status,
+    freshness_status: overrides?.freshnessStatus ?? summary.freshness_status,
+    from_cache: overrides?.fromCache ?? summary.from_cache,
+    fetched_at_utc: summary.fetched_at_utc,
+    market_calendar_id: summary.market_calendar_id,
+    loaded_at_utc: summary.loaded_at_utc,
+    current_state: summary.current_state,
+    next_market_state: summary.next_market_state,
+    utc_next_transition: summary.utc_next_transition,
+    disclosure: summary.disclosure,
+    warning:
+      overrides?.warning !== undefined ? overrides.warning : summary.warning,
+  };
+}
+
 /**
  * Strictly read-only, TTL-cached Phoenix Perpetuals REST API client with
  * explicit freshness metadata and graceful stale-while-error disclosure.
@@ -565,6 +708,7 @@ export class PhoenixPerpsClient {
   private readonly fundingTtlMs: number;
   private readonly statsTtlMs: number;
   private readonly fillsTtlMs: number;
+  private readonly calendarTtlMs: number;
   private readonly maxSymbolCacheEntries: number;
   private readonly maxRetries: number;
 
@@ -590,6 +734,11 @@ export class PhoenixPerpsClient {
     string,
     CacheEntry<PerpsRecentFillsSummary>
   >();
+  /** Sanitized summary-only 60s calendar cache (never retains `calendarUri` or raw upstream payloads). */
+  private readonly calendarCache = new Map<
+    string,
+    CacheEntry<PerpsMarketCalendarSummary>
+  >();
   private readonly statsInFlight = new Map<
     string,
     InFlightFetch<PhoenixLatestMarketStatsResponse>
@@ -597,6 +746,10 @@ export class PhoenixPerpsClient {
   private readonly fillsInFlight = new Map<
     string,
     InFlightFetch<PerpsRecentFillsSummary>
+  >();
+  private readonly calendarInFlight = new Map<
+    string,
+    InFlightFetch<PerpsMarketCalendarSummary>
   >();
   private nextCacheWriteSeq = 0;
 
@@ -609,6 +762,7 @@ export class PhoenixPerpsClient {
     this.fundingTtlMs = options.fundingTtlMs ?? FUNDING_FRESH_TTL_MS;
     this.statsTtlMs = options.statsTtlMs ?? STATS_FRESH_TTL_MS;
     this.fillsTtlMs = options.fillsTtlMs ?? FILLS_FRESH_TTL_MS;
+    this.calendarTtlMs = options.calendarTtlMs ?? CALENDAR_FRESH_TTL_MS;
     this.maxSymbolCacheEntries = Math.max(
       1,
       Math.floor(
@@ -640,13 +794,17 @@ export class PhoenixPerpsClient {
   public getCacheDiagnostics(): {
     statsKeys: string[];
     fillsKeys: string[];
+    calendarKeys: string[];
     statsSize: number;
     fillsSize: number;
+    calendarSize: number;
     maxSymbolCacheEntries: number;
     fillsCacheContainsRawArrays: boolean;
     fillsCacheMaxSerializedBytes: number;
+    calendarCacheContainsCalendarUri: boolean;
     statsInFlightCount: number;
     fillsInFlightCount: number;
+    calendarInFlightCount: number;
   } {
     let fillsCacheContainsRawArrays = false;
     let fillsCacheMaxSerializedBytes = 0;
@@ -665,17 +823,281 @@ export class PhoenixPerpsClient {
         fillsCacheMaxSerializedBytes = bytes;
       }
     }
+    let calendarCacheContainsCalendarUri = false;
+    for (const entry of this.calendarCache.values()) {
+      const val = entry.value as unknown as Record<string, unknown>;
+      if ("calendarUri" in val || "calendar_uri" in val || "rawJson" in val) {
+        calendarCacheContainsCalendarUri = true;
+      }
+    }
     return {
       statsKeys: [...this.statsCache.keys()],
       fillsKeys: [...this.fillsCache.keys()],
+      calendarKeys: [...this.calendarCache.keys()],
       statsSize: this.statsCache.size,
       fillsSize: this.fillsCache.size,
+      calendarSize: this.calendarCache.size,
       maxSymbolCacheEntries: this.maxSymbolCacheEntries,
       fillsCacheContainsRawArrays,
       fillsCacheMaxSerializedBytes,
+      calendarCacheContainsCalendarUri,
       statsInFlightCount: this.statsInFlight.size,
       fillsInFlightCount: this.fillsInFlight.size,
+      calendarInFlightCount: this.calendarInFlight.size,
     };
+  }
+
+  private async fetchMarketCalendarWithRaceSafeCache(
+    canonicalSymbol: string,
+    calendarPath: string,
+  ): Promise<PerpsMarketCalendarSummary> {
+    const safeKey = PhoenixMarketSymbolSchema.parse(canonicalSymbol);
+    const now = this.nowMs();
+    const cached = this.calendarCache.get(safeKey);
+    if (cached && now - cached.fetchedAtMs <= this.calendarTtlMs) {
+      return cloneMarketCalendarSummary(cached.value, {
+        fromCache: true,
+        freshnessStatus:
+          cached.value.available && cached.value.status === "available"
+            ? "live"
+            : "unavailable",
+      });
+    }
+
+    const existingInFlight = this.calendarInFlight.get(safeKey);
+    if (
+      existingInFlight &&
+      now - existingInFlight.startedAtMs <= this.calendarTtlMs
+    ) {
+      const shared = await existingInFlight.promise;
+      return cloneMarketCalendarSummary(shared.value, {
+        fromCache: shared.fromCache,
+        freshnessStatus: shared.stale
+          ? "stale"
+          : shared.value.available && shared.value.status === "available"
+            ? "live"
+            : "unavailable",
+        warning: shared.warning ?? shared.value.warning,
+      });
+    }
+
+    const seq = ++this.nextCacheWriteSeq;
+    const fetchPromise = (async () => {
+      try {
+        const rawValidated = await this.fetchJsonValidated(
+          calendarPath,
+          (raw) => raw,
+        );
+        const fetchedAtMs = this.nowMs();
+        const parsed =
+          PhoenixNextMarketCalendarTransitionResponseSchema.parse(rawValidated);
+        if (!matchesCanonicalPhoenixSymbol(parsed.market, canonicalSymbol)) {
+          throw new PhoenixUpstreamError(
+            `Phoenix market calendar symbol mismatch: expected "${canonicalSymbol}" (or "${canonicalSymbol}-PERP"), received "${parsed.market}"`,
+            502,
+            calendarPath,
+          );
+        }
+        const loadedAtMs = parseStrictIso8601TimestampMs(parsed.loadedAt);
+        if (loadedAtMs === null) {
+          throw new PhoenixUpstreamError(
+            "Phoenix market calendar loadedAt timestamp is invalid",
+            502,
+            calendarPath,
+          );
+        }
+        if (
+          parsed.utcNextTransition !== undefined &&
+          parsed.utcNextTransition !== null &&
+          parseStrictIso8601TimestampMs(parsed.utcNextTransition) === null
+        ) {
+          throw new PhoenixUpstreamError(
+            "Phoenix market calendar utcNextTransition timestamp is invalid",
+            502,
+            calendarPath,
+          );
+        }
+
+        // Construct strictly sanitized summary — NEVER fetch, store, or expose `calendarUri`
+        const summary: PerpsMarketCalendarSummary = {
+          available: true,
+          status: "available",
+          freshness_status: "live",
+          from_cache: false,
+          fetched_at_utc: new Date(fetchedAtMs).toISOString(),
+          market_calendar_id: parsed.marketCalendarId,
+          loaded_at_utc: parsed.loadedAt,
+          current_state: parsed.currentState,
+          next_market_state: parsed.nextMarketState ?? null,
+          utc_next_transition: parsed.utcNextTransition ?? null,
+          disclosure: PERPS_MARKET_CALENDAR_DISCLOSURE,
+          warning: null,
+        };
+
+        const latestCached = this.calendarCache.get(safeKey);
+        const supersededByNewerSeq =
+          latestCached?.seq !== undefined && latestCached.seq > seq;
+        const supersededByNewerSourceTs =
+          latestCached !== undefined &&
+          latestCached.sourceTimestampMs !== null &&
+          latestCached.sourceTimestampMs !== undefined &&
+          latestCached.sourceTimestampMs > loadedAtMs;
+
+        if (latestCached && (supersededByNewerSeq || supersededByNewerSourceTs)) {
+          const isExpired =
+            fetchedAtMs - latestCached.fetchedAtMs > this.calendarTtlMs;
+          const isLatestAvailable =
+            latestCached.value.available &&
+            latestCached.value.status === "available";
+          const staleWarning =
+            isExpired && isLatestAvailable
+              ? supersededByNewerSourceTs
+                ? "Serving cached Phoenix market calendar data (stale): upstream returned an older loadedAt timestamp than the cached snapshot"
+                : "Serving cached Phoenix market calendar data (stale): cached snapshot TTL expired during concurrent refresh"
+              : latestCached.value.warning;
+          return {
+            value: latestCached.value,
+            fetchedAtMs: latestCached.fetchedAtMs,
+            fromCache: true,
+            stale: isExpired && isLatestAvailable,
+            warning: staleWarning,
+          };
+        }
+
+        this.setBoundedSymbolCache(this.calendarCache, safeKey, {
+          value: summary,
+          fetchedAtMs,
+          seq,
+          sourceTimestampMs: loadedAtMs,
+        });
+        return {
+          value: summary,
+          fetchedAtMs,
+          fromCache: false,
+          stale: false,
+          warning: null,
+        };
+      } catch (err) {
+        if (err instanceof SecurityGuardrailError) {
+          // M5A-01: C-1 guardrail failure (e.g. blocked 3xx redirect) must fail closed
+          // to unavailable without retrying, without serving stale cached calendar data,
+          // without exposing sensitive URL/redirect material, and without breaking core
+          // order-book snapshots or assessments.
+          const isRedirectBlock = /Redirects are disabled/i.test(err.message);
+          const safeReason = isRedirectBlock
+            ? "upstream redirect blocked by read-only transport guardrail"
+            : "blocked by read-only transport guardrail";
+          const unavailableSummary = buildUnavailableMarketCalendarSummary(
+            `Market calendar feed unavailable: ${safeReason}`,
+          );
+          return {
+            value: unavailableSummary,
+            fetchedAtMs: this.nowMs(),
+            fromCache: false,
+            stale: false,
+            warning: unavailableSummary.warning,
+          };
+        }
+        if (err instanceof PhoenixUpstreamError && err.statusCode === 404) {
+          const fetchedAtMs = this.nowMs();
+          const latestCached = this.calendarCache.get(safeKey);
+          const supersededByNewerSeq =
+            latestCached?.seq !== undefined && latestCached.seq > seq;
+          if (latestCached && supersededByNewerSeq) {
+            // M5A-02: Superseded stale 404 must not override or displace a newer cached entry;
+            // return the newer cached entry with consistent TTL-derived freshness.
+            const isExpired =
+              fetchedAtMs - latestCached.fetchedAtMs > this.calendarTtlMs;
+            const isLatestAvailable =
+              latestCached.value.available &&
+              latestCached.value.status === "available";
+            const staleWarning =
+              isExpired && isLatestAvailable
+                ? "Serving cached Phoenix market calendar data (stale): cached snapshot TTL expired during concurrent refresh"
+                : latestCached.value.warning;
+            return {
+              value: latestCached.value,
+              fetchedAtMs: latestCached.fetchedAtMs,
+              fromCache: true,
+              stale: isExpired && isLatestAvailable,
+              warning: staleWarning,
+            };
+          }
+
+          const notFoundSummary = buildNotFoundMarketCalendarSummary(
+            new Date(fetchedAtMs).toISOString(),
+            false,
+          );
+          this.setBoundedSymbolCache(this.calendarCache, safeKey, {
+            value: notFoundSummary,
+            fetchedAtMs,
+            seq,
+            sourceTimestampMs: null,
+          });
+          return {
+            value: notFoundSummary,
+            fetchedAtMs,
+            fromCache: false,
+            stale: false,
+            warning: notFoundSummary.warning,
+          };
+        }
+
+        const warmCached = this.calendarCache.get(safeKey);
+        if (
+          warmCached &&
+          warmCached.value.available &&
+          warmCached.value.status === "available"
+        ) {
+          const reason =
+            err instanceof Error ? err.message : "Phoenix upstream unreachable";
+          return {
+            value: warmCached.value,
+            fetchedAtMs: warmCached.fetchedAtMs,
+            fromCache: true,
+            stale: true,
+            warning: `Serving cached Phoenix market calendar data (stale): ${redactSecrets(reason)}`,
+          };
+        }
+
+        const reason =
+          err instanceof Error ? err.message : String(err);
+        const unavailableSummary = buildUnavailableMarketCalendarSummary(
+          `Market calendar feed unavailable: ${redactSecrets(reason)}`,
+        );
+        return {
+          value: unavailableSummary,
+          fetchedAtMs: this.nowMs(),
+          fromCache: false,
+          stale: false,
+          warning: unavailableSummary.warning,
+        };
+      }
+    })();
+
+    const inFlightEntry: InFlightFetch<PerpsMarketCalendarSummary> = {
+      startedAtMs: now,
+      seq,
+      promise: fetchPromise,
+    };
+    this.calendarInFlight.set(safeKey, inFlightEntry);
+
+    try {
+      const res = await fetchPromise;
+      return cloneMarketCalendarSummary(res.value, {
+        fromCache: res.fromCache,
+        freshnessStatus: res.stale
+          ? "stale"
+          : res.value.available && res.value.status === "available"
+            ? "live"
+            : "unavailable",
+        warning: res.warning ?? res.value.warning,
+      });
+    } finally {
+      if (this.calendarInFlight.get(safeKey) === inFlightEntry) {
+        this.calendarInFlight.delete(safeKey);
+      }
+    }
   }
 
   private async fetchOptionalWithRaceSafeCache<T>(params: {
@@ -1004,9 +1426,11 @@ export class PhoenixPerpsClient {
     const frPath = `/v1/funding/${canonicalSymbol}/rates`;
     const statsPath = `/v1/market/${canonicalSymbol}/stats/latest`;
     const fillsPath = `/v1/trades/${canonicalSymbol}/fills?limit=${RECENT_FILLS_SAMPLE_LIMIT}`;
+    const calendarPath = `/v1/market/${canonicalSymbol}/next-market-calendar-transition`;
+    const calendarQueryDecision = getMarketCalendarQueryDecision(marketObj);
 
-    // 2. Fetch all 5 per-symbol upstream resources concurrently via Promise.all.
-    // Funding, market stats, and recent fills are strictly non-fatal.
+    // 2. Fetch per-symbol upstream resources concurrently via Promise.all.
+    // Funding, market stats, recent fills, and market calendar are strictly non-fatal.
     const orderbookPromise = this.fetchWithCache({
       cached: this.orderbookCache.get(canonicalSymbol),
       setCached: (entry) =>
@@ -1205,13 +1629,22 @@ export class PhoenixPerpsClient {
       }
     })();
 
-    const [obRes, mpRes, funding, statsOutcome, recentFills] =
+    const calendarPromise: Promise<PerpsMarketCalendarSummary> =
+      calendarQueryDecision.shouldQuery
+        ? this.fetchMarketCalendarWithRaceSafeCache(
+            canonicalSymbol,
+            calendarPath,
+          )
+        : Promise.resolve(buildNotQueriedMarketCalendarSummary());
+
+    const [obRes, mpRes, funding, statsOutcome, recentFills, marketCalendar] =
       await Promise.all([
         orderbookPromise,
         markPricePromise,
         fundingPromise,
         statsPromise,
         fillsPromise,
+        calendarPromise,
       ]);
 
     const marketStats: PerpsMarketStatsSummary = (() => {
@@ -1442,6 +1875,7 @@ export class PhoenixPerpsClient {
       funding,
       market_stats: marketStats,
       recent_fills: recentFills,
+      market_calendar: marketCalendar,
       risk_parameters: {
         max_leverage: maxLev,
         initial_margin_rate_pct: initialMarginRatePct,
@@ -1475,6 +1909,7 @@ export class PhoenixPerpsClient {
           frPath,
           statsPath,
           fillsPath,
+          ...(calendarQueryDecision.shouldQuery ? [calendarPath] : []),
         ],
         slot_skew: slotSkewDiag.slot_skew,
         mixed_feed_freshness: slotSkewDiag.mixed_feed_freshness,

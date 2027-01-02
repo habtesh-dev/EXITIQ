@@ -10,6 +10,7 @@ import { z } from "zod";
  *   - GET /v1/funding/{symbol}/rates
  *   - GET /v1/market/{symbol}/stats/latest
  *   - GET /v1/trades/{symbol}/fills?limit=200
+ *   - GET /v1/market/{symbol}/next-market-calendar-transition
  */
 
 export const PHOENIX_PERPS_BASE_URL = "https://perp-api.phoenix.trade";
@@ -149,6 +150,16 @@ export const PhoenixLeverageTierSchema = z
   })
   .passthrough();
 
+export const PhoenixMarketCalendarMetadataSchema = z
+  .object({
+    id: z.string().nullable().optional(),
+    description: z.string().nullable().optional(),
+    calendarUri: z.string().nullable().optional(),
+    contentSha256: z.string().nullable().optional(),
+    nextMarketTransitionUtc: z.string().nullable().optional(),
+  })
+  .passthrough();
+
 export const PhoenixMarketMetadataSchema = z
   .object({
     name: z.string().nullable().optional(),
@@ -156,6 +167,7 @@ export const PhoenixMarketMetadataSchema = z
     assetClass: z.string().nullable().optional(),
     classifications: z.array(z.string()).optional(),
     displayColor: z.string().nullable().optional(),
+    calendar: PhoenixMarketCalendarMetadataSchema.nullable().optional(),
   })
   .passthrough();
 
@@ -174,7 +186,7 @@ export const PhoenixMarketSchema = z
     symbol: z.string().min(1),
     assetId: z.number().int().nonnegative(),
     marketStatus: z.string(),
-    metadata: PhoenixMarketMetadataSchema.optional(),
+    metadata: PhoenixMarketMetadataSchema.nullable().optional(),
     marketPubkey: z.string().optional(),
     splinePubkey: z.string().optional(),
     tickSize: z.number().nonnegative(),
@@ -326,6 +338,108 @@ export const PhoenixFillsResponseSchema = z
   .passthrough();
 
 export type PhoenixFillsResponse = z.infer<typeof PhoenixFillsResponseSchema>;
+
+const STRICT_ISO_8601_DATETIME_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Strict ISO-8601 / RFC-3339 date-time validator and parser.
+ * Requires an explicit timezone (`Z` or `±HH:MM`), rejects rolled-over calendar
+ * dates (e.g. `2026-02-30T00:00:00Z`), and rejects malformed or out-of-range values.
+ */
+export function parseStrictIso8601TimestampMs(raw: unknown): number | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 64) {
+    return null;
+  }
+  const match = STRICT_ISO_8601_DATETIME_PATTERN.exec(raw);
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const tz = match[8];
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+
+  const utcDateCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utcDateCheck.getUTCFullYear() !== year ||
+    utcDateCheck.getUTCMonth() !== month - 1 ||
+    utcDateCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  if (tz && tz !== "Z") {
+    const tzHours = Number(tz.slice(1, 3));
+    const tzMins = Number(tz.slice(4, 6));
+    if (tzHours > 23 || tzMins > 59) {
+      return null;
+    }
+  }
+
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export const PhoenixStrictIso8601DateTimeSchema = z
+  .string()
+  .refine(
+    (val) => parseStrictIso8601TimestampMs(val) !== null,
+    "Expected valid ISO-8601 date-time string with timezone",
+  );
+
+/**
+ * Official OpenAPI 3.1.0 `MarketCalendarStateView` enum.
+ * Strictly `"open" | "afterHours"` — never invents `"closed"`.
+ */
+export const PhoenixMarketCalendarStateViewSchema = z.enum([
+  "open",
+  "afterHours",
+]);
+
+export type PhoenixMarketCalendarStateView = z.infer<
+  typeof PhoenixMarketCalendarStateViewSchema
+>;
+
+/**
+ * Official REST contract for `GET /v1/market/{symbol}/next-market-calendar-transition`
+ * (`NextMarketCalendarTransition` in Phoenix OpenAPI 3.1.0).
+ *
+ * - Required: `market`, `marketCalendarId`, `calendarUri`, `loadedAt`, `currentState`.
+ * - Optional and nullable: `nextMarketState`, `utcNextTransition`.
+ * - `calendarUri` is validated on the wire only; EXITIQ never fetches, caches,
+ *   exposes, or persists `calendarUri`.
+ */
+export const PhoenixNextMarketCalendarTransitionResponseSchema = z
+  .object({
+    market: z.string().trim().min(1),
+    marketCalendarId: z.string().trim().min(1),
+    calendarUri: z.string().trim().min(1),
+    loadedAt: PhoenixStrictIso8601DateTimeSchema,
+    currentState: PhoenixMarketCalendarStateViewSchema,
+    nextMarketState: PhoenixMarketCalendarStateViewSchema.nullable().optional(),
+    utcNextTransition: PhoenixStrictIso8601DateTimeSchema.nullable().optional(),
+  })
+  .passthrough();
+
+export type PhoenixNextMarketCalendarTransitionResponse = z.infer<
+  typeof PhoenixNextMarketCalendarTransitionResponseSchema
+>;
 
 const MAX_DATE_EPOCH_MS_BIGINT = 8_640_000_000_000_000n;
 const MAX_UINT64_BIGINT = 18_446_744_073_709_551_615n;
@@ -993,6 +1107,8 @@ export interface PerpsMarketListItem {
   isolated_only: boolean;
   /** Verified market tick size in quote units per base unit, or `null` when missing/non-positive/non-finite. */
   tick_size?: number | null;
+  /** True when Phoenix market metadata declares a configured `metadata.calendar.id` (never exposes `calendarUri`). */
+  has_market_calendar?: boolean;
   market_pubkey: string | null;
   slot: number | null;
 }
@@ -1015,6 +1131,30 @@ export const PERPS_RECENT_FILLS_DISCLOSURE =
 
 export const PERPS_FILLS_SIGN_CONVENTION_NOTE =
   "Taker sell/buy direction is an unverified empirical inference (not formally guaranteed by Phoenix OpenAPI, which documents baseQty and quoteQty only as human-readable strings). Directional counts and sweep sides are inferred only when negative baseQty values and 100% opposite-sign baseQty/quoteQty pairs are observed (<0 inferred sell, >0 inferred buy); otherwise directional fields remain null/unknown.";
+
+export const PERPS_MARKET_CALENDAR_DISCLOSURE =
+  "Market calendar session status reflects Phoenix's public calendar transition endpoint (open or afterHours). During afterHours periods, Phoenix documents that mark-price movement bounds may tighten relative to internal pricing; EXITIQ never infers session state when calendar data is not queried, not found (HTTP 404), or unavailable.";
+
+export type PerpsMarketCalendarStatus =
+  | "available"
+  | "not_found"
+  | "unavailable"
+  | "not_queried";
+
+export interface PerpsMarketCalendarSummary {
+  available: boolean;
+  status: PerpsMarketCalendarStatus;
+  freshness_status: PerpsFreshnessStatus;
+  from_cache: boolean;
+  fetched_at_utc: string | null;
+  market_calendar_id: string | null;
+  loaded_at_utc: string | null;
+  current_state: PhoenixMarketCalendarStateView | null;
+  next_market_state: PhoenixMarketCalendarStateView | null;
+  utc_next_transition: string | null;
+  disclosure: string;
+  warning: string | null;
+}
 
 export type PerpsFillsSignedConventionObservation =
   | "BOTH_SIGNS_OBSERVED"
@@ -1135,6 +1275,8 @@ export interface PerpsMarketSnapshot {
   market_stats?: PerpsMarketStatsSummary;
   /** Optional compact `< 3 KB` recent fills summary from `GET /v1/trades/{symbol}/fills?limit=200` (non-fatal; never contains raw fill rows). */
   recent_fills?: PerpsRecentFillsSummary;
+  /** Optional sanitized market-calendar transition summary from `GET /v1/market/{symbol}/next-market-calendar-transition` (non-fatal; never fetches or exposes `calendarUri`). */
+  market_calendar?: PerpsMarketCalendarSummary;
   risk_parameters: {
     max_leverage: number;
     /** Initial margin rate (`(1 / max_leverage) * 100`), or `null` if arithmetic overflows. */
